@@ -5,12 +5,15 @@
 # One section per user, named after their Sonarr/Radarr tag. A user's series and movies are the
 # ones carrying that tag and stored on their volume (windarr keeps tags in line with volumes).
 [users.alice]
-volume = "/Volumes/Alice/"        # the user's own volume: their library and Downloads folders
+volume = "/Volumes/Alice/"        # the user's own volume: their library and download folders
+downloads = "/Volumes/Alice/Downloads/"   # where their download clients put their downloads (finished and
+                                          # unfinished; a list for several), on their volume: imports are hardlinks
 jellyfin_user = "alice"           # whose played state counts as watched
 seerr_id = 2                      # their Seerr user id (Settings > Users)
 
 [users.bob]
 volume = "/Volumes/Bob/"
+downloads = ["/Volumes/Bob/Downloads/complete/", "/Volumes/Bob/Downloads/incomplete/"]
 jellyfin_user = "bob"
 seerr_id = 3
 # margin_gb = 5                   # free space kept on this user's volume ([window] margin_gb otherwise)
@@ -19,7 +22,7 @@ seerr_id = 3
 settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Radarr addresses and the API keys
 # url = "http://localhost:5055"
 
-# [jellyfin]
+# [jellyfin]                    # (Emby too)
 # url = "http://localhost:8096"
 
 # [qbittorrent]

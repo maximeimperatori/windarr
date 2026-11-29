@@ -2,8 +2,8 @@
 """windarr: download each user's TV in order, a few episodes ahead, within the room on their volume.
 
 Meant to run every minute (e.g. from launchd or cron, through notify-on-fail). Each user has their
-own volume (an APFS volume with a quota, a disk, ...), a Sonarr/Radarr tag, a Jellyfin account and a
-Seerr account; the config file says which (see Configuration below).
+own volume (an APFS volume with a quota, a disk, ...) with their download folders, a Sonarr/Radarr
+tag, a Jellyfin (or Emby) account and a Seerr account; the config file says which (see Configuration below).
 It works with Sonarr, Radarr or both: whichever Seerr has a default server for. The TV parts
 below need Sonarr, the movie parts Radarr.
 
@@ -42,15 +42,15 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     of their free-space check (pointless for a same-volume hardlink/move) are
     imported via Manual Import; torrents stuck in error after a full volume are
     resumed once what's left fits;
-  - the user's finished torrents are removed (with their files) once their files
+  - with qBittorrent: the user's finished torrents are removed (with their files) once their files
     are no longer hardlinked into the library (watched and deleted by Media
     Cleaner, or never imported), so seeding never holds quota; only torrents in
     the qBittorrent categories Sonarr/Radarr use (never Prowlarr's or manual ones);
-    old _FAILED_ SABnzbd folders in the user's Downloads are removed too. (On every volume: a
+    old _FAILED_ SABnzbd folders in the user's download folders are removed too. (On every volume: a
     re-grab Sonarr/Radarr won't import, grabbed less than 3 days ago for an episode
     or movie with no file on disk and nothing else queued, is kept; a push if it's
     still not imported 3 h after finishing);
-  - "ghost" downloads: Sonarr remembers (in memory, until it restarts) every
+  - "ghost" downloads (with qBittorrent): Sonarr remembers (in memory, until it restarts) every
     download it imported, so when an episode whose file was deleted to make room
     comes back and Sonarr grabs the same release again, that download never shows
     in its queue and is never imported. Such torrents on the user's volume (newest
@@ -60,7 +60,8 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     they're removed through qBittorrent when they fall outside it. One that
     still isn't imported after 3 tries is marked failed in Sonarr (blocklisted,
     so another release gets picked) and removed.
-Watched = played in Jellyfin by the volume's user (Media Cleaner deletes it a day later).
+Watched = played in Jellyfin (or Emby) by the volume's user. Nothing here deletes watched episodes:
+something else must (e.g. Media Cleaner for Jellyfin), or their space never comes back.
 Episodes Sonarr still lists after their file was deleted (Sonarr rescans only every 12 h) are
 treated as watched if that user played them (remembered, since Jellyfin forgets deleted items),
 and Sonarr is asked to rescan that series.
@@ -125,7 +126,8 @@ HOME = os.path.expanduser("~")
 STATE_PATH = os.path.join(HOME, ".local/state/windarr/state.json")
 CONFIG_PATH = os.environ.get("WINDARR_CONFIG") or os.path.join(HOME, ".config/windarr/config.toml")
 # From the config file (load_config(); the values here are its defaults; tests set them directly):
-USERS = {}                     # tag label -> {"volume", "jellyfin_user", "seerr_id", optional "margin" (bytes)}
+USERS = {}                     # tag label -> {"volume", "downloads", "jellyfin_user", "seerr_id",
+                               # optional "margin" (bytes)}
 SEERR_URL = "http://localhost:5055"
 SEERR_SETTINGS = None          # Seerr's settings.json (Sonarr/Radarr addresses, API keys)
 JELLYFIN_URL = "http://localhost:8096"
@@ -277,11 +279,17 @@ def load_config(path):
         raise ConfigError(f"{path}: no [users.<tag>] sections: at least one user is needed")
     new_users = {}
     for label, u in users.items():
-        sec = check(u, f"users.{label}", ("volume", "jellyfin_user", "seerr_id", "margin_gb"),
-                    ("volume", "jellyfin_user", "seerr_id"))
+        sec = check(u, f"users.{label}", ("volume", "downloads", "jellyfin_user", "seerr_id", "margin_gb"),
+                    ("volume", "downloads", "jellyfin_user", "seerr_id"))
         if isinstance(sec["seerr_id"], bool) or not isinstance(sec["seerr_id"], int):
             raise ConfigError(f"{path}: [users.{label}] seerr_id must be a whole number")
-        new_users[label] = {"volume": volume(sec["volume"], f"[users.{label}] volume"),
+        vol = volume(sec["volume"], f"[users.{label}] volume")
+        dls = sec["downloads"] if isinstance(sec["downloads"], list) else [sec["downloads"]]
+        dls = [volume(x, f"[users.{label}] downloads") for x in dls]
+        if not dls or any(not x.casefold().startswith(vol.casefold()) for x in dls):
+            raise ConfigError(f"{path}: [users.{label}] downloads: one or more folders on their volume ({vol}): "
+                              f"imports are hardlinks, so downloads and library share it")
+        new_users[label] = {"volume": vol, "downloads": tuple(dls),
                             "jellyfin_user": text(sec, f"users.{label}", "jellyfin_user"),
                             "seerr_id": sec["seerr_id"]}
         if "margin_gb" in sec:
@@ -421,8 +429,9 @@ def make_apis():
         "radarr": radarr,      # None without Radarr (TV only)
         "seerr": Api("Seerr", f"{SEERR_URL}/api/v1", {"X-Api-Key": seerr["main"]["apiKey"]}),
         "qbit": Api("qBittorrent", f"{QBIT_URL}/api/v2", {}),   # localhost auth bypass
-        "jf": Api("Jellyfin", JELLYFIN_URL,
-                  {"Authorization": f'MediaBrowser Token="{seerr["jellyfin"]["apiKey"]}"'}),
+        "jf": Api("Jellyfin", JELLYFIN_URL,   # Jellyfin reads the first header, Emby the second
+                  {"Authorization": f'MediaBrowser Token="{seerr["jellyfin"]["apiKey"]}"',
+                   "X-Emby-Token": seerr["jellyfin"]["apiKey"]}),
         "cfg": seerr,
     }
 
@@ -511,6 +520,12 @@ def requester(r):
     uid = (r.get("requestedBy") or {}).get("id")
     return next((label for label, cfg in USERS.items() if cfg["seerr_id"] == uid), None) \
         or owner_of(r.get("rootFolder"))
+
+
+def in_folders(path, folders):
+    """Is `path` inside one of `folders` (as config paths: ending in /; macOS names ignore case)?"""
+    p = (path or "").rstrip("/").casefold() + "/"
+    return any(p.startswith(f.casefold()) for f in folders)
 
 
 def owner_of(path):
@@ -1127,7 +1142,10 @@ def clear_seerr(A, d, app, it, dry):
 # ---------------------------------------------------------------- windows
 
 def torrents(A, d):
-    """qBittorrent's torrent list, fetched once per run; None while qBittorrent is unreachable."""
+    """qBittorrent's torrent list, fetched once per run; None while it's unreachable, or when
+    Sonarr/Radarr don't use it (A["qbit"] is None: the torrent extras are off)."""
+    if "_torrents" not in d and A.get("qbit") is None:
+        d["_torrents"] = None
     if "_torrents" not in d:
         try:
             d["_torrents"] = A["qbit"].get("/torrents/info")
@@ -1282,10 +1300,10 @@ def waiting_grab(A, d, h, managed=frozenset(), kept=frozenset()):
     return ""
 
 
-def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset()):
+def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset(), folders=()):
     """Free space from download leftovers on a volume: finished torrents whose files are no longer
     hardlinked into the library (watched and deleted by Media Cleaner, or never imported) and old
-    _FAILED_ SABnzbd folders. Only torrents in `categories`: the qBittorrent categories Sonarr and
+    _FAILED_ SABnzbd folders (in `folders`, the user's download folders, or one level down). Only torrents in `categories`: the qBittorrent categories Sonarr and
     Radarr download into (arr_categories), never manual or Prowlarr ones; None (not known yet): no
     torrent is touched. A torrent that's a re-grab still waiting for its import (waiting_grab) is
     kept: a push once it has been finished for REGRAB_PING_AFTER, removed once its grab is
@@ -1341,8 +1359,13 @@ def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset()
                            form={"hashes": "|".join(t["hash"] for t, _ in gone), "deleteFiles": "true"})
             deleted = {t["hash"] for t, _ in gone}
             d["_torrents"] = [t for t in d["_torrents"] if t["hash"] not in deleted]
-    comp = os.path.join(vol, "Downloads", "complete")
-    for name in (os.listdir(comp) if os.path.isdir(comp) else []):
+    places = []
+    for top in folders:
+        if os.path.isdir(top):
+            places.append(top)
+            places += [os.path.join(top, x) for x in os.listdir(top) if os.path.isdir(os.path.join(top, x))
+                       and not x.startswith("_FAILED_")]
+    for comp, name in [(c, n) for c in places for n in os.listdir(c)]:
         p = os.path.join(comp, name)
         if name.startswith("_FAILED_") and time.time() - os.lstat(p).st_mtime > FAILED_AGE:
             size = tree_bytes(p)
@@ -1699,21 +1722,31 @@ def check_setup(A, st, dry):
     unreachable or answering with an error): with no known problem, an outage is left to the steps
     that follow; otherwise (an outage while a problem is known, or any other error) it's raised: run()
     stops on it, or alerts it after the run when nothing was wrong.
-    It also keeps the qBittorrent categories Sonarr's and Radarr's clients download into (and move
-    imported torrents to) in st["arr_categories"]: the only torrents cleanup_downloads and
+    Any download client Sonarr/Radarr support will do; each user needs one (tagged for them, or an
+    untagged one), and its folder is checked for the clients this script knows (qBittorrent,
+    SABnzbd). st["qbit_in_use"]: whether Sonarr/Radarr use qBittorrent, which switches on the
+    torrent extras (run()); st["arr_categories"]: the qBittorrent categories their clients
+    download into (and move imported torrents to), the only torrents cleanup_downloads and
     resume_errored touch."""
     now = time.time()
     last = st.get("setup_problems") or {}
-    if not dry and not last and now - st.get("setup_checked", 0) < SETUP_CHECK_EVERY and "arr_categories" in st:
+    if not dry and not last and now - st.get("setup_checked", 0) < SETUP_CHECK_EVERY \
+            and "arr_categories" in st and "qbit_in_use" in st:
         return {}
-    problems, arr_cats = {}, set()
+    problems, arr_cats, qbit_used, unchecked = {}, set(), False, set()
+    qb = {}
+
+    def qbit():
+        """qBittorrent's settings, fetched the first time a client needs them."""
+        if not qb:
+            qprefs, qb["cats"] = A["qbit"].get("/app/preferences"), A["qbit"].get("/torrents/categories")
+            if not (qprefs.get("auto_tmm_enabled") or qprefs.get("use_category_paths_in_manual_mode")):
+                problems["qbit:category-paths"] = ("qBittorrent: 'Use Category paths in Manual Mode' is off (Options > "
+                                                   "Downloads): every torrent lands in its default folder")
+            qb["save"], qb["prefs"] = qprefs.get("save_path") or "", qprefs
+            qb["temp"] = (qprefs.get("temp_path") or "") if qprefs.get("temp_path_enabled") else ""
+        return qb
     try:
-        qprefs, qcats = A["qbit"].get("/app/preferences"), A["qbit"].get("/torrents/categories")
-        if not (qprefs.get("auto_tmm_enabled") or qprefs.get("use_category_paths_in_manual_mode")):
-            problems["qbit:category-paths"] = ("qBittorrent: 'Use Category paths in Manual Mode' is off (Options > "
-                                               "Downloads): every torrent lands on the shared drive")
-        qsave = qprefs.get("save_path") or ""
-        qtemp = (qprefs.get("temp_path") or "") if qprefs.get("temp_path_enabled") else ""
         sab = sab_category_dirs()
         for app, noun, catfield in (("sonarr", "Episodes", "tvCategory"), ("radarr", "Movies", "movieCategory")):
             if A.get(app) is None:
@@ -1732,11 +1765,21 @@ def check_setup(A, st, dry):
             clients = [c for c in A[app].get("/downloadclient") if c.get("enable")]
             for c in clients:
                 if c.get("implementation") == "QBittorrent":
+                    qbit_used = True
                     fields = {x.get("name"): x.get("value") for x in c.get("fields") or []}
                     imported = catfield.replace("Category", "ImportedCategory")   # post-import category
                     arr_cats |= {v for v in (fields.get(catfield), fields.get(imported)) if v}
             roots = [r.get("path") or "" for r in A[app].get("/rootfolder")]
             tags = {t.get("label"): t.get("id") for t in A[app].get("/tag")}
+            # whatever the client: every download for a user's title is in one of their folders
+            for q in A[app].get("/queue", pageSize=1000, **({"includeSeries": "true"} if app == "sonarr"
+                                                               else {"includeMovie": "true"}))["records"]:
+                owner = owner_of(((q.get("series") or q.get("movie")) or {}).get("path"))
+                out = q.get("outputPath")
+                if owner and out and not in_folders(out, USERS[owner]["downloads"]):
+                    problems[f"{app}:{owner}:download-folder"] = (
+                        f"{name}: a download for {owner} is in {out[:80]}, not in their download folders: "
+                        f"check which folder that client gives {owner}'s downloads")
             for label, cfg in USERS.items():
                 vol = cfg["volume"]
                 if label not in tags:
@@ -1746,17 +1789,18 @@ def check_setup(A, st, dry):
                 # the clients for a user's titles, per protocol as Sonarr/Radarr pick them: those
                 # tagged for the user, else that protocol's untagged ones
                 mine = []
-                for impl in ("QBittorrent", "Sabnzbd"):
-                    same = [c for c in clients if c.get("implementation") == impl]
+                for proto in {c.get("protocol") for c in clients}:
+                    same = [c for c in clients if c.get("protocol") == proto]
                     mine += [c for c in same if tags[label] in (c.get("tags") or [])] or \
                         [c for c in same if not c.get("tags")]
-                if not any(c.get("implementation") == "QBittorrent" for c in mine):
-                    problems[f"{app}:{label}:client"] = (f"{name}: no enabled qBittorrent download client tagged "
-                                                         f"'{label}' (or untagged, for a user with none of their own)")
+                if not mine:
+                    problems[f"{app}:{label}:client"] = (f"{name}: no enabled download client tagged '{label}' "
+                                                         f"(or untagged, for a user with none of their own)")
                 for c in mine:
                     cat = {x.get("name"): x.get("value") for x in c.get("fields") or []}.get(catfield) or ""
                     if c.get("implementation") == "QBittorrent":
-                        qc = qcats.get(cat) or {}
+                        q = qbit()
+                        qsave, qtemp, qprefs, qc = q["save"], q["temp"], q["prefs"], q["cats"].get(cat) or {}
                         # relative folders lie under qBittorrent's default ones (an unfinished one under
                         # its download-folder setting, on or off); unfinished torrents: the category's
                         # own folder, none (False: straight into the save folder), or unset ("" too):
@@ -1765,15 +1809,19 @@ def check_setup(A, st, dry):
                         dp = qc.get("download_path")
                         unfinished = os.path.join(qprefs.get("temp_path") or qsave, dp) if isinstance(dp, str) and dp \
                             else "" if dp is False else qtemp
-                        if not save.startswith(vol) or (unfinished and not unfinished.startswith(vol)):
+                        if not in_folders(save, cfg["downloads"]) or (unfinished and not in_folders(unfinished, cfg["downloads"])):
                             problems[f"qbit:{cat}"] = (
                                 f"qBittorrent category '{cat}' saves to {save or 'no folder'}"
-                                + (f", unfinished to {unfinished}" if unfinished else "") + f": not on {vol}")
+                                + (f", unfinished to {unfinished}" if unfinished else "")
+                                + f": not in {label}'s download folders")
+                    elif c.get("implementation") not in ("QBittorrent", "Sabnzbd"):
+                        unchecked.add(c.get("implementation") or "?")   # (its folder can't be checked here)
                     elif c.get("implementation") == "Sabnzbd" and sab is not None:
                         where = sab.get(cat.lower(), "")
-                        if not where.startswith(vol):
+                        if not in_folders(where, cfg["downloads"]):
                             problems[f"sab:{cat}"] = (f"SABnzbd category '{cat}' saves to "
-                                                      f"{where or 'no folder (not set up in SABnzbd)'}: not on {vol}")
+                                                      f"{where or 'no folder (not set up in SABnzbd)'}: "
+                                                      f"not in {label}'s download folders")
         if A.get("sonarr") and not default_server(A["cfg"]["sonarr"]).get("preventSearch"):
             problems["seerr:search"] = ("Seerr: 'Enable Automatic Search' is on for Sonarr (Settings > Services): "
                                         "requests get searched all at once")
@@ -1793,7 +1841,12 @@ def check_setup(A, st, dry):
         return {}                      # reported as an outage by the steps that follow
     if SAB_INI and sab is None and not st.get("setup_sab_unreadable"):
         log(f"(SABnzbd's config {SAB_INI} can't be read here: its category folders aren't checked)", dry)
+    if unchecked and st.get("setup_unchecked") != sorted(unchecked):
+        log(f"(download client(s) {', '.join(sorted(unchecked))}: their folders can't be checked here; make sure "
+            f"each user's downloads land on their volume)", dry)
+    st["setup_unchecked"] = sorted(unchecked)
     st["arr_categories"] = sorted(arr_cats)   # (in a dry run too: its cleanup preview needs them)
+    st["qbit_in_use"] = qbit_used
     if not dry:
         st["setup_sab_unreadable"] = sab is None
         st["setup_checked"] = now
@@ -1853,17 +1906,26 @@ def inflight_bytes(A, d, vol):
         dl = (q.get("downloadId") or "").upper()
         if dl:
             tracked.setdefault(dl, q)
-    ts = torrents(A, d)
+    spath = {x["id"]: x.get("path") or "" for x in d["series"]}
+
+    def mine(q):
+        return (spath.get(q.get("seriesId")) or (q.get("movie") or {}).get("path") or "").startswith(vol)
+    total, done = 0, set()
+    if A.get("qbit") is None:
+        # no torrent client to ask: what Sonarr/Radarr report as downloaded so far
+        for dl, q in tracked.items():
+            if q.get("protocol") == "torrent" and mine(q):
+                total += max(0, (q.get("size") or 0) - (q.get("sizeleft") or 0))
+                done.add(dl)
+        ts = []
+    else:
+        ts = torrents(A, d)
     if ts is None:
         # without qBittorrent's numbers, in-flight torrents would count as 0 bytes and the window
         # would delete files and downloads to make room that isn't missing: stop this user's run
-        spath = {x["id"]: x.get("path") or "" for x in d["series"]}
-        if any(q.get("protocol") == "torrent"
-               and (spath.get(q.get("seriesId")) or (q.get("movie") or {}).get("path") or "").startswith(vol)
-               for q in d["queue"] + d["rqueue"]):
+        if any(q.get("protocol") == "torrent" and mine(q) for q in d["queue"] + d["rqueue"]):
             raise Outage("qBittorrent unreachable: can't measure in-flight downloads")
         ts = []
-    total, done = 0, set()
     for t in ts:
         h, content = t["hash"].upper(), t.get("content_path") or ""
         if h not in tracked or not content.startswith(vol):
@@ -2141,7 +2203,8 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None):
         return True
     cats = st.get("arr_categories")
     cats = None if cats is None else set(cats)
-    if cleanup_downloads(A, d, st, vol, dry, label, cats, managed={s["id"] for s in mine}) and not dry:
+    if cleanup_downloads(A, d, st, vol, dry, label, cats, managed={s["id"] for s in mine},
+                         folders=cfg.get("downloads", ())) and not dry:
         return True   # deletions settle in the background: redo this user next run with real numbers
     roots =[r for r in d["roots"] if r["path"].startswith(vol) and r.get("freeSpace") is not None]
     if not roots:
@@ -2843,6 +2906,8 @@ def run(args, st):
                   + str(SetupProblem(problems)))
             return
         raise SetupProblem(problems)
+    if not st.get("qbit_in_use", True):
+        A["qbit"] = None   # Sonarr/Radarr don't use qBittorrent: no torrent extras (check_setup)
     d = gather(A, st)
     fp = fingerprint(d)
     now = time.time()

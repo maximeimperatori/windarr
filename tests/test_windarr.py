@@ -374,9 +374,9 @@ def _t_setup(aw, ver):
     def clients(catfield, prefix):
         out = []
         for tag, u in ((1, "alice"), (2, "bob")):
-            out += [{"name": f"qBittorrent ({u})", "implementation": "QBittorrent", "enable": True, "tags": [tag],
+            out += [{"name": f"qBittorrent ({u})", "implementation": "QBittorrent", "protocol": "torrent", "enable": True, "tags": [tag],
                      "fields": [{"name": catfield, "value": f"{prefix}-{u}"}]},
-                    {"name": f"SABnzbd ({u})", "implementation": "Sabnzbd", "enable": True, "tags": [tag],
+                    {"name": f"SABnzbd ({u})", "implementation": "Sabnzbd", "protocol": "usenet", "enable": True, "tags": [tag],
                      "fields": [{"name": catfield, "value": f"{u}-{'tv' if catfield == 'tvCategory' else 'movies'}"}]}]
         return out
 
@@ -396,10 +396,12 @@ def _t_setup(aw, ver):
     A = apis(aw, qbit={("GET", "/app/preferences"): lambda p, b, f: dict(prefs),
                        ("GET", "/torrents/categories"): cats},
              sonarr={("GET", "/config/mediamanagement"): mm("Episodes"), ("GET", "/tag"): tags,
+                     ("GET", "/queue"): {"records": []},
                      ("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Series"}, {"path": "/Volumes/Bob/Series"}],
                      ("GET", "/config/downloadclient"): {"enableCompletedDownloadHandling": True},
                      ("GET", "/downloadclient"): clients("tvCategory", "tv-sonarr")},
              radarr={("GET", "/config/mediamanagement"): mm("Movies"), ("GET", "/tag"): tags,
+                     ("GET", "/queue"): {"records": []},
                      ("GET", "/config/downloadclient"): {"enableCompletedDownloadHandling": True},
                      ("GET", "/downloadclient"): clients("movieCategory", "radarr"),
                      ("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Movies"}, {"path": "/Volumes/Bob/Movies"}]},
@@ -725,14 +727,14 @@ def t_users(aw, ver):
         for save, want_problem in (("/Volumes/Media/Downloads/complete", False),
                                    ("/Volumes/Alice/Downloads/complete", True)):
             def clients(catfield, cat, sabcat):
-                return [{"implementation": "QBittorrent", "enable": True, "tags": [],
+                return [{"implementation": "QBittorrent", "protocol": "torrent", "enable": True, "tags": [],
                          "fields": [{"name": catfield, "value": cat},
                                     {"name": catfield.replace("Category", "ImportedCategory"), "value": cat + "-done"}]},
-                        {"implementation": "Sabnzbd", "enable": True, "tags": [], "fields": [{"name": catfield, "value": sabcat}]}]
+                        {"implementation": "Sabnzbd", "protocol": "usenet", "enable": True, "tags": [], "fields": [{"name": catfield, "value": sabcat}]}]
             common = lambda noun: {("GET", "/config/mediamanagement"): {"copyUsingHardlinks": True,
                                                                         f"autoUnmonitorPreviouslyDownloaded{noun}": True},
                                    ("GET", "/config/downloadclient"): {"enableCompletedDownloadHandling": True},
-                                   ("GET", "/tag"): [{"label": "carol", "id": 6}]}
+                                   ("GET", "/tag"): [{"label": "carol", "id": 6}], ("GET", "/queue"): {"records": []}}
             A = apis(aw, qbit={("GET", "/app/preferences"): {"use_category_paths_in_manual_mode": True,
                                                              "save_path": "/Volumes/Media/Downloads/complete"},
                                ("GET", "/torrents/categories"): {c: {"savePath": save} for c in ("tv-sonarr", "radarr")}},
@@ -876,7 +878,8 @@ def t_one_app(aw, ver):
              qbit={("GET", "/torrents/info"): []})
     A["sonarr"] = None
     saved_users, saved_shared = aw.USERS, aw.SHARED_VOLUME
-    aw.USERS, aw.SHARED_VOLUME = {"alice": {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}}, None
+    aw.USERS, aw.SHARED_VOLUME = {"alice": {"volume": vol, "downloads": (vol + "Downloads/",),
+                                            "jellyfin_user": "alice", "seerr_id": 3}}, None
     try:
         d, err, out = run_quiet(aw.gather, A, {})
     finally:
@@ -901,13 +904,14 @@ def t_one_app(aw, ver):
              radarr={("GET", "/config/mediamanagement"): {"copyUsingHardlinks": True,
                                                           "autoUnmonitorPreviouslyDownloadedMovies": True},
                      ("GET", "/config/downloadclient"): {"enableCompletedDownloadHandling": True},
-                     ("GET", "/downloadclient"): [{"implementation": "QBittorrent", "enable": True, "tags": [],
+                     ("GET", "/downloadclient"): [{"implementation": "QBittorrent", "protocol": "torrent", "enable": True, "tags": [],
                                                    "fields": [{"name": "movieCategory", "value": "radarr"}]}],
-                     ("GET", "/rootfolder"): [{"path": vol + "Movies"}], ("GET", "/tag"): [{"label": "alice", "id": 5}]},
+                     ("GET", "/rootfolder"): [{"path": vol + "Movies"}], ("GET", "/tag"): [{"label": "alice", "id": 5}],
+                     ("GET", "/queue"): {"records": []}},
              seerr={("GET", f"/user/{c['seerr_id']}"): {"jellyfinUsername": c["jellyfin_user"]} for c in aw.USERS.values()})
     A["sonarr"], A["cfg"] = None, {"radarr": A["cfg"]["radarr"]}
     saved_users, saved_ini = aw.USERS, aw.SAB_INI
-    aw.USERS, aw.SAB_INI = {"alice": dict(aw.USERS["alice"], volume=vol)}, None
+    aw.USERS, aw.SAB_INI = {"alice": dict(aw.USERS["alice"], volume=vol, downloads=(vol + "Downloads/",))}, None
     try:
         st = {}
         probs, err, out = run_quiet(aw.check_setup, A, st, False)
@@ -944,17 +948,18 @@ def t_config(aw, ver):
               f"err={err!r} users={aw.USERS}")
         path = os.path.join(WORK, ver + "-config.toml")
         with open(path, "w") as f:
-            f.write('[users.x]\nvolume = "/Volumes/X"\njellyfin_user = "x"\nseerr_id = 4\nmargin_gb = 60\n'
+            f.write('[users.x]\nvolume = "/Volumes/X"\ndownloads = "/Volumes/X/Downloads"\njellyfin_user = "x"\nseerr_id = 4\nmargin_gb = 60\n'
                     '[seerr]\nsettings = "~/s.json"\n[ntfy]\nurl = "https://ntfy.sh/t"\n'
                     '[window]\nahead = 5\n[prune]\nafter_days = 0\n[size_estimates]\nprofiles = { 7 = 250 }\n')
         _, err, _ = run_quiet(load_config, path)
         check(ver, "config: values and units (GB, days, MB/min, a trailing / on volumes, ~ expanded)",
-              err is None and aw.USERS == {"x": {"volume": "/Volumes/X/", "jellyfin_user": "x", "seerr_id": 4, "margin": 60e9}}
+              err is None and aw.USERS == {"x": {"volume": "/Volumes/X/", "downloads": ("/Volumes/X/Downloads/",),
+                                                 "jellyfin_user": "x", "seerr_id": 4, "margin": 60e9}}
               and aw.AHEAD == 5 and aw.PRUNE_AFTER == 0 and aw.EST_PER_MIN == {7: 250e6}
               and aw.SEERR_SETTINGS == os.path.expanduser("~/s.json") and aw.NTFY_URL == "https://ntfy.sh/t",
               f"err={err!r} users={aw.USERS} ahead={aw.AHEAD}")
         with open(path, "w") as f:
-            f.write('[users.x]\nvolume = "/Volumes/X"\njellyfin_user = "x"\nseerr_id = 4\nmargn_gb = 60\n'
+            f.write('[users.x]\nvolume = "/Volumes/X"\ndownloads = "/Volumes/X/Downloads"\njellyfin_user = "x"\nseerr_id = 4\nmargn_gb = 60\n'
                     '[seerr]\nsettings = "s"\n')
         _, err, _ = run_quiet(load_config, path)
         check(ver, "config: a typo is refused, not ignored", isinstance(err, aw.ConfigError) and "margn_gb" in str(err),
@@ -974,7 +979,7 @@ def t_review5(aw, ver):
              "EST_PER_MIN", "EST_PER_MIN_DEFAULT", "STATE_PATH", "load_state", "save_state", "run", "load_config")
     saved = {k: getattr(aw, k) for k in names}
     path = os.path.join(WORK, ver + "-review5.toml")
-    user = '[users.{0}]\nvolume = "{1}"\njellyfin_user = "{0}"\nseerr_id = {2}\n'
+    user = '[users.{0}]\nvolume = "{1}"\ndownloads = "{1}/Downloads"\njellyfin_user = "{0}"\nseerr_id = {2}\n'
     seerr = '[seerr]\nsettings = "s.json"\n'
 
     def try_config(text):
@@ -1074,7 +1079,7 @@ def t_review6(aw, ver):
              "EST_PER_MIN", "EST_PER_MIN_DEFAULT", "STATE_PATH", "load_state", "save_state", "run", "load_config")
     saved = {k: getattr(aw, k) for k in names}
     path = os.path.join(WORK, ver + "-review6.toml")
-    user = '[users.{0}]\nvolume = "{1}"\njellyfin_user = "{2}"\nseerr_id = {3}\n'
+    user = '[users.{0}]\nvolume = "{1}"\ndownloads = "{1}/Downloads"\njellyfin_user = "{2}"\nseerr_id = {3}\n'
     seerr = '[seerr]\nsettings = "s.json"\n'
 
     def try_config(text):
@@ -1188,16 +1193,16 @@ def t_review6(aw, ver):
     path = os.path.join(WORK, ver + "-review7.toml")
     try:
         with open(path, "w") as f:
-            f.write('[users.a]\nvolume = "/Volumes/A"\njellyfin_user = "Alice"\nseerr_id = 1\n'
-                    '[users.b]\nvolume = "/Volumes/B"\njellyfin_user = "alice"\nseerr_id = 2\n[seerr]\nsettings = "s"\n')
+            f.write('[users.a]\nvolume = "/Volumes/A"\ndownloads = "/Volumes/A/Downloads"\njellyfin_user = "Alice"\nseerr_id = 1\n'
+                    '[users.b]\nvolume = "/Volumes/B"\ndownloads = "/Volumes/B/Downloads"\njellyfin_user = "alice"\nseerr_id = 2\n[seerr]\nsettings = "s"\n')
         _, err, _ = run_quiet(load_config, path)
         check(ver, "review 7: the same Jellyfin user in another case is refused", isinstance(err, aw.ConfigError), f"err={err!r}")
         with open(path, "w") as f:
-            f.write('[users.a]\nvolume = "/Volumes/A"\njellyfin_user = "a"\nseerr_id = 1\n[seerr]\nsettings = "s"\n'
+            f.write('[users.a]\nvolume = "/Volumes/A"\ndownloads = "/Volumes/A/Downloads"\njellyfin_user = "a"\nseerr_id = 1\n[seerr]\nsettings = "s"\n'
                     '[shared_volume]\npath = "/Volumes/A"\nalert_below_gb = 80\nclear_above_gb = 90\n[window]\nahead = 5\n')
         _, e1, _ = run_quiet(load_config, path)
         with open(path, "w") as f:
-            f.write('[users.a]\nvolume = "/Volumes/A"\njellyfin_user = "a"\nseerr_id = 1\n[seerr]\nsettings = "s"\n'
+            f.write('[users.a]\nvolume = "/Volumes/A"\ndownloads = "/Volumes/A/Downloads"\njellyfin_user = "a"\nseerr_id = 1\n[seerr]\nsettings = "s"\n'
                     '[shared_volume]\npath = "/Volumes/A"\n')
         _, e2, _ = run_quiet(load_config, path)
         check(ver, "review 7: a later load uses the built-in defaults, not the earlier config's",
@@ -1206,6 +1211,87 @@ def t_review6(aw, ver):
     finally:
         for k, v in saved.items():
             setattr(aw, k, v)
+
+
+# ------------------------------------------------------------------ any download client (2026-11-29)
+def t_clients(aw, ver):
+    if not hasattr(aw, "in_folders"):
+        return check(ver, "clients: download folders in the config", False, "not in this version")
+    # config: one or more download folders, on the user's volume
+    load_config = aw.real_load_config
+    names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "SAB_INI", "NTFY_URL", "SHARED_VOLUME",
+             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
+             "EST_PER_MIN", "EST_PER_MIN_DEFAULT")
+    saved = {k: getattr(aw, k) for k in names}
+    path = os.path.join(WORK, ver + "-clients.toml")
+    try:
+        results = []
+        for dl in ('', 'downloads = "/Volumes/Other/Downloads"\n', 'downloads = []\n',
+                   'downloads = ["/Volumes/A/Downloads/complete", "/Volumes/A/Downloads/incomplete/"]\n'):
+            with open(path, "w") as f:
+                f.write('[users.a]\nvolume = "/Volumes/A"\n' + dl + 'jellyfin_user = "a"\nseerr_id = 1\n[seerr]\nsettings = "s"\n')
+            _, err, _ = run_quiet(load_config, path)
+            results.append(err)
+        check(ver, "clients: download folders are required, on the user's volume, one or several",
+              all(isinstance(e, aw.ConfigError) for e in results[:3]) and results[3] is None
+              and aw.USERS["a"]["downloads"] == ("/Volumes/A/Downloads/complete/", "/Volumes/A/Downloads/incomplete/"),
+              f"{results} {aw.USERS}")
+    finally:
+        for k, v in saved.items():
+            setattr(aw, k, v)
+
+    # setup: any client will do (no qBittorrent needed: it isn't even asked); none at all is a problem;
+    # a queued download outside the user's folders is one too, whatever the client
+    def setup(clients, queue):
+        A = apis(aw, sonarr={("GET", "/config/mediamanagement"): {"copyUsingHardlinks": True,
+                                                                 "autoUnmonitorPreviouslyDownloadedEpisodes": True},
+                             ("GET", "/config/downloadclient"): {"enableCompletedDownloadHandling": True},
+                             ("GET", "/downloadclient"): clients, ("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Series"}],
+                             ("GET", "/tag"): [{"label": "alice", "id": 1}], ("GET", "/queue"): {"records": queue}},
+                 seerr={("GET", f"/user/{c['seerr_id']}"): {"jellyfinUsername": c["jellyfin_user"]} for c in aw.USERS.values()})
+        A["radarr"], A["cfg"] = None, {"sonarr": [{"isDefault": True, "preventSearch": True}]}
+        saved_ini, aw.SAB_INI = aw.SAB_INI, None
+        st = {}
+        try:
+            probs, err, out = run_quiet(aw.check_setup, A, st, False)
+        finally:
+            aw.SAB_INI = saved_ini
+        return probs, err, out, st, A
+    transmission = [{"implementation": "Transmission", "protocol": "torrent", "enable": True, "tags": [],
+                     "fields": [{"name": "tvCategory", "value": "tv"}]}]
+    probs, err, out, st, A = setup(transmission, [])
+    check(ver, "clients: a Transmission user passes; qBittorrent isn't asked; its folder can't be checked (said once)",
+          err is None and probs == {} and not A["qbit"].calls and st.get("qbit_in_use") is False and "Transmission" in out,
+          f"err={err!r} problems={probs} out={out}")
+    probs, err, out, st, A = setup([], [])
+    check(ver, "clients: a user without any download client is a setup problem",
+          err is None and "sonarr:alice:client" in (probs or {}), f"err={err!r} problems={probs}")
+    q = {"series": {"path": "/Volumes/Alice/Series/S"}, "outputPath": "/Volumes/Media/Downloads/complete/S.E01.mkv"}
+    probs, err, out, st, A = setup(transmission, [q])
+    probs2, err2, _, _, _ = setup(transmission, [dict(q, outputPath="/Volumes/Alice/Downloads/complete/S.E01.mkv")])
+    check(ver, "clients: a download outside the user's download folders is a setup problem (any client)",
+          err is None and "sonarr:alice:download-folder" in (probs or {}) and err2 is None and probs2 == {},
+          f"err={err!r} problems={probs} {probs2}")
+
+    # without qBittorrent: no torrent calls, and in-flight bytes come from the queue
+    vol = os.path.join(WORK, ver, "noqbit") + "/"
+    d = {"series": [{"id": 10, "path": vol + "Series/S"}], "queue": [
+            {"downloadId": "T1", "seriesId": 10, "protocol": "torrent", "size": 10e9, "sizeleft": 4e9}], "rqueue": []}
+    A = apis(aw)
+    A["qbit"] = None
+    total, err, _ = run_quiet(aw.inflight_bytes, A, d, vol)
+    check(ver, "clients: without qBittorrent, in-flight bytes come from Sonarr's queue",
+          err is None and total == 6e9 and aw.torrents(A, d) is None, f"err={err!r} total={total}")
+
+    # failed SABnzbd leftovers are found in the user's download folders (and one level down)
+    top = os.path.join(WORK, ver, "dl") + "/"
+    os.makedirs(top + "complete/_FAILED_job", exist_ok=True)
+    old = time.time() - aw.FAILED_AGE - 60
+    os.utime(top + "complete/_FAILED_job", (old, old))
+    _, err, out = run_quiet(aw.cleanup_downloads, apis(aw), {"queue": [], "rqueue": [], "_torrents": []}, {},
+                            os.path.join(WORK, ver) + "/", False, "alice", set(), frozenset(), (top,))
+    check(ver, "clients: failed SABnzbd leftovers in a download folder's subfolder are removed",
+          err is None and not os.path.exists(top + "complete/_FAILED_job"), f"err={err!r}\n{out}")
 
 
 # ------------------------------------------------------------------ window (fixes 3, 5, 9)
@@ -1379,7 +1465,7 @@ def t_jf(aw, ver):
 
 
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_window, t_jf)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_window, t_jf)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")
@@ -1388,9 +1474,12 @@ try:
         if hasattr(aw, "load_config"):   # main() must never read the real config file
             aw.real_load_config, aw.load_config = aw.load_config, lambda path: None
         # the setup the tests are written for (what a config file sets: load_config)
-        aw.USERS = {"alice": {"volume": "/Volumes/Alice/", "jellyfin_user": "alice", "seerr_id": 3},
-                    "bob": {"volume": "/Volumes/Bob/", "jellyfin_user": "bob", "seerr_id": 2},
-                    "carol": {"volume": "/Volumes/Media/", "jellyfin_user": "carol", "seerr_id": 1, "margin": 60e9}}
+        aw.USERS = {"alice": {"volume": "/Volumes/Alice/", "downloads": ("/Volumes/Alice/Downloads/",),
+                              "jellyfin_user": "alice", "seerr_id": 3},
+                    "bob": {"volume": "/Volumes/Bob/", "downloads": ("/Volumes/Bob/Downloads/",),
+                            "jellyfin_user": "bob", "seerr_id": 2},
+                    "carol": {"volume": "/Volumes/Media/", "downloads": ("/Volumes/Media/Downloads/",),
+                              "jellyfin_user": "carol", "seerr_id": 1, "margin": 60e9}}
         aw.SHARED_VOLUME = "/Volumes/Media/"
         aw.EST_PER_MIN = {7: 250e6, 10: 130e6}
         aw.notify = lambda title, body: None    # tests that check pushes replace it

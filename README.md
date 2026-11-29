@@ -2,7 +2,7 @@
 
 Keeps every user's TV a few episodes ahead in Sonarr, in order, within the space on their own
 volume, and manages requested movies the same way in Radarr. Meant for a small home media server
-with a few people, each with their own Jellyfin account and Seerr requests.
+with a few people, each with their own Jellyfin (or Emby) account and Seerr requests.
 
 Sonarr downloads everything that's monitored, as soon as it can. On a volume with limited space
 that means one big request can fill it, a season pack lands where one episode was wanted, and
@@ -15,14 +15,15 @@ Sonarr may download for each user right now:
   Nothing past the window is downloaded: free space stays free.
 - **Monitoring is the switch.** Episodes inside the window are monitored and searched once when
   they enter it; the rest are unmonitored and remembered, and come back as you watch.
-- **Watched = played in Jellyfin.** Pair it with something that deletes watched files, such as
-  the Jellyfin Media Cleaner plugin. Delete everything a show has on disk while some of it is
-  unwatched, and it counts as dropped: nothing more of it comes.
+- **Watched = played in Jellyfin (or Emby).** windarr never deletes watched episodes itself: it
+  needs something that does, such as the Media Cleaner plugin for Jellyfin, or the space never
+  comes back. Delete everything a show has on disk while some of it is unwatched, and it counts
+  as dropped: nothing more of it comes.
 - **Seerr requests decide what's wanted.** The seasons someone requested (all seasons: new ones
   too). Shows without a request follow Sonarr's monitoring. Requested movies get space right
   after every show's next episodes and are searched once there's room.
-- **Housekeeping.** Finished torrents are removed once their files aren't hardlinked into the
-  library anymore (watched and deleted); downloads Sonarr/Radarr refuse to import only because of
+- **Housekeeping.** With qBittorrent, finished torrents are removed once their files aren't
+  hardlinked into the library anymore (watched and deleted); downloads Sonarr/Radarr refuse to import only because of
   their free-space check (a pointless check for a hardlink on the same volume) are imported via
   Manual Import; "ghost" re-grabs Sonarr never imports are handled; titles that stayed empty for
   a week are removed from Sonarr/Radarr; tags are kept in line with whose volume a title is on;
@@ -37,19 +38,24 @@ Sonarr may download for each user right now:
 
 - Python 3.11 or newer (standard library only).
 - [Seerr](https://github.com/seerr-team/seerr) (or Jellyseerr) with a default Sonarr server, a
-  default Radarr server, or both. windarr reads their addresses and API keys, and the Jellyfin
-  API key, from Seerr's `settings.json`.
-- Sonarr v4 and/or Radarr v5, Jellyfin, qBittorrent (Web UI with "Bypass authentication for
-  clients on localhost"), and optionally SABnzbd.
+  default Radarr server, or both. windarr reads their addresses and API keys, and the media
+  server's API key, from Seerr's `settings.json`.
+- Sonarr v4 and/or Radarr v5, and Jellyfin or Emby.
+- Something that deletes watched files (e.g. Media Cleaner for Jellyfin; see above).
+- Any download client Sonarr/Radarr support. With qBittorrent (Web UI with "Bypass
+  authentication for clients on localhost") windarr also does the torrent housekeeping: removing
+  seeding copies of watched episodes, handling re-grabs Sonarr never imports, and resuming
+  torrents stuck after a full disk. Without it, those are left to you or the client.
 - One volume per user, holding that user's library and download folders (hardlinks need both on
   the same volume). APFS volumes with a quota on one drive work well; so do separate disks.
-- Per user: a Sonarr/Radarr tag with the user's name, download clients (or qBittorrent/SABnzbd
-  categories) saving to their volume, and Seerr override rules that give their requests their
-  root folder, quality profile and tag. A user without download clients of their own uses the
-  untagged ones.
+- Per user: a Sonarr/Radarr tag with the user's name, a download client (or category) saving to
+  their download folders, and Seerr override rules that give their requests their root folder,
+  quality profile and tag. A user without download clients of their own uses the untagged ones.
 - Settings windarr checks for you: Sonarr/Radarr "Use Hardlinks instead of Copy", "Unmonitor
-  Deleted Episodes/Movies" and "Completed Download Handling" on; qBittorrent "Use Category paths
-  in Manual Mode" on; Seerr's Sonarr "Enable Automatic Search" off (windarr does the searching).
+  Deleted Episodes/Movies" and "Completed Download Handling" on; Seerr's Sonarr "Enable Automatic
+  Search" off (windarr does the searching); every queued download in its user's download folders.
+  For qBittorrent and SABnzbd it also checks each category's folder ahead of time, and
+  qBittorrent's "Use Category paths in Manual Mode".
 
 ## Setup
 
