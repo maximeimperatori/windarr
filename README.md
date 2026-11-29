@@ -42,10 +42,8 @@ Sonarr may download for each user right now:
   server's API key, from Seerr's `settings.json`.
 - Sonarr v4 and/or Radarr v5, and Jellyfin or Emby.
 - Something that deletes watched files (e.g. Media Cleaner for Jellyfin; see above).
-- Any download client Sonarr/Radarr support. With qBittorrent (Web UI with "Bypass
-  authentication for clients on localhost") windarr also does the torrent housekeeping: removing
-  seeding copies of watched episodes, handling re-grabs Sonarr never imports, and resuming
-  torrents stuck after a full disk. Without it, those are left to you or the client.
+- Any download client Sonarr/Radarr support. For some, windarr has an adapter with extras
+  (see [Download clients](#download-clients)).
 - One volume per user, holding that user's library and download folders (hardlinks need both on
   the same volume). APFS volumes with a quota on one drive work well; so do separate disks.
 - Per user: a Sonarr/Radarr tag with the user's name, a download client (or category) saving to
@@ -56,6 +54,26 @@ Sonarr may download for each user right now:
   Search" off (windarr does the searching); every queued download in its user's download folders.
   For qBittorrent and SABnzbd it also checks each category's folder ahead of time, and
   qBittorrent's "Use Category paths in Manual Mode".
+
+## Download clients
+
+windarr works with any client Sonarr and Radarr can use: what it needs to know about downloads it
+gets from their queues. An adapter adds what only the client itself can do:
+
+- **qBittorrent** (Web UI with "Bypass authentication for clients on localhost"): removes seeding
+  copies once the library copy is deleted (and downloads that were never imported), imports
+  re-grabs Sonarr/Radarr won't import by themselves, resumes torrents stuck after a full disk,
+  measures in-flight downloads exactly, and checks its category folders ahead of time.
+- **SABnzbd**: removes failed jobs' `_FAILED_` folders, and checks its category folders ahead of
+  time (from `sabnzbd.ini`, see `[sabnzbd]` in the config).
+
+With another torrent client, a re-grab Sonarr/Radarr won't import (they remember every download
+they've imported until they restart, and a torrent of the same release has the same id) is
+pushed once, so you can import it by hand; usenet doesn't have that problem.
+
+An adapter is one class in `windarr` (see `QBittorrent` and `SABnzbd`, and the notes above them):
+it gives torrents in qBittorrent's shape and can list, delete and resume them, and check a
+category's folder. Add it to `CLIENTS` under the implementation name Sonarr/Radarr report.
 
 ## Setup
 

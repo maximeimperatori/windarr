@@ -84,6 +84,9 @@ class Fake:
 
 def apis(aw, **routes):
     A = {k: Fake(aw, k, routes.get(k)) for k in ("sonarr", "radarr", "qbit", "jf", "seerr")}
+    if hasattr(aw, "CLIENTS"):   # the client adapters, on the fake qBittorrent (A["qbit"] keeps its calls)
+        A["clients"] = {"QBittorrent": aw.QBittorrent(A["qbit"]), "Sabnzbd": aw.SABnzbd()}
+        A["torrent"], A["usenet"] = A["clients"]["QBittorrent"], A["clients"]["Sabnzbd"]
     A["cfg"] = {"sonarr": [{"isDefault": True, "activeDirectory": "/Volumes/Media/Series",
                             "activeProfileId": 7}],
                 "radarr": [{"isDefault": True, "activeDirectory": "/Volumes/Media/Movies",
@@ -1261,7 +1264,8 @@ def t_clients(aw, ver):
                      "fields": [{"name": "tvCategory", "value": "tv"}]}]
     probs, err, out, st, A = setup(transmission, [])
     check(ver, "clients: a Transmission user passes; qBittorrent isn't asked; its folder can't be checked (said once)",
-          err is None and probs == {} and not A["qbit"].calls and st.get("qbit_in_use") is False and "Transmission" in out,
+          err is None and probs == {} and not A["qbit"].calls and st.get("clients_in_use") == ["Transmission"]
+          and st.get("torrents_in_use") is True and "Transmission" in out,
           f"err={err!r} problems={probs} out={out}")
     probs, err, out, st, A = setup([], [])
     check(ver, "clients: a user without any download client is a setup problem",
@@ -1278,7 +1282,7 @@ def t_clients(aw, ver):
     d = {"series": [{"id": 10, "path": vol + "Series/S"}], "queue": [
             {"downloadId": "T1", "seriesId": 10, "protocol": "torrent", "size": 10e9, "sizeleft": 4e9}], "rqueue": []}
     A = apis(aw)
-    A["qbit"] = None
+    A["qbit"] = A["torrent"] = None
     total, err, _ = run_quiet(aw.inflight_bytes, A, d, vol)
     check(ver, "clients: without qBittorrent, in-flight bytes come from Sonarr's queue",
           err is None and total == 6e9 and aw.torrents(A, d) is None, f"err={err!r} total={total}")
@@ -1292,6 +1296,87 @@ def t_clients(aw, ver):
                             os.path.join(WORK, ver) + "/", False, "alice", set(), frozenset(), (top,))
     check(ver, "clients: failed SABnzbd leftovers in a download folder's subfolder are removed",
           err is None and not os.path.exists(top + "complete/_FAILED_job"), f"err={err!r}\n{out}")
+
+
+# ------------------------------------------------------------------ client adapters (2026-11-29)
+def t_adapters(aw, ver):
+    if not hasattr(aw, "CLIENTS"):
+        return check(ver, "adapters: download client adapters", False, "not in this version")
+    # run() picks the adapters of the clients in use
+    picked = []
+    for used in (["Transmission"], ["QBittorrent", "Sabnzbd"], None):
+        A = apis(aw)
+        aw.client_adapters(A, {"clients_in_use": used} if used is not None else {})
+        picked.append((A["torrent"] and A["torrent"].name, A["usenet"] and A["usenet"].name))
+    check(ver, "adapters: only the adapters of the clients in use (all before the first setup check)",
+          picked == [(None, None), ("qBittorrent", "SABnzbd"), ("qBittorrent", "SABnzbd")], f"{picked}")
+
+    # another torrent client is one class: its torrents (qBittorrent's shape) and delete() are used
+    class Other:
+        kind, name, partial_suffix = "torrent", "Other", ".part"
+
+        def __init__(self, rows):
+            self.rows, self.deleted, self.checked = rows, [], []
+
+        def begin_check(self):
+            pass
+
+        def torrents(self):
+            return self.rows
+
+        def files(self, h):
+            return [{"name": "t1/ep.mkv", "size": 1, "priority": 1}]
+
+        def delete(self, hashes):
+            self.deleted += list(hashes)
+
+        def resume(self, h):
+            pass
+
+        def check(self, label, cfg, cat, problems):
+            self.checked.append((label, cat))
+    vol = os.path.join(WORK, ver, "other") + "/"
+    os.makedirs(vol + "Downloads/t1", exist_ok=True)
+    open(vol + "Downloads/t1/ep.mkv", "w").close()   # one link: not in the library anymore
+    row = {"hash": "abc1", "content_path": vol + "Downloads/t1", "progress": 1, "state": "stalledUP", "category": "tv",
+           "completion_on": time.time() - 86400, "save_path": vol + "Downloads", "name": "Show S01E01"}
+    other = Other([row])
+    A = apis(aw, sonarr={("GET", "/history"): {"records": [{"eventType": "downloadFolderImported",
+                                                            "date": iso(time.time() - 3600)}]}},
+             radarr={("GET", "/history"): {"records": []}})
+    A["torrent"] = other
+    d = {"queue": [], "rqueue": [], "series": [], "movies": []}
+    _, err, out = run_quiet(aw.cleanup_downloads, A, d, {}, vol, False, "alice", {"tv"})
+    check(ver, "adapters: another torrent client's adapter is used for cleanup (no qBittorrent call)",
+          err is None and other.deleted == ["abc1"] and not A["qbit"].calls, f"err={err!r} deleted={other.deleted}\n{out}")
+
+    # without an adapter: a stuck re-grab is found from Sonarr's history alone, pushed once
+    now = time.time()
+    grab = {"eventType": "grabbed", "date": iso(now - 3600), "downloadId": "H1", "seriesId": 10, "episodeId": 101,
+            "sourceTitle": "Show.S01E01.1080p"}
+
+    def history(p, b, f):
+        if p.get("downloadId") == "H1":
+            return {"records": [grab, {"eventType": "downloadFolderImported", "date": iso(now - 86400)},
+                                dict(grab, date=iso(now - 90000))]}
+        return {"records": [{"eventType": "downloadFolderImported", "date": iso(now - 60)}]}
+    sent = []
+    aw.notify = lambda title, body: sent.append(body)
+    try:
+        A = apis(aw, sonarr={("GET", "/history/since"): [grab, dict(grab, downloadId="H2"),
+                                                         dict(grab, downloadId="H3", date=iso(now - 60))],
+                             ("GET", "/history"): history,
+                             ("GET", "/episode"): [{"id": 101, "hasFile": False, "monitored": True}]})
+        A["radarr"], A["torrent"] = None, None
+        d = {"queue": [], "rqueue": [], "series": [{"id": 10}], "movies": []}
+        st = {}
+        _, err, out = run_quiet(aw.stuck_regrabs, A, d, st, False)
+        _, err2, _ = run_quiet(aw.stuck_regrabs, A, dict(d), st, False)
+    finally:
+        aw.notify = lambda title, body: None
+    check(ver, "adapters: without one, a re-grab Sonarr won't import is pushed once (a new grab, or a young one, isn't)",
+          err is None and err2 is None and len(sent) == 1 and "Show.S01E01" in sent[0] and "H3" not in st.get("stuck_seen", {}),
+          f"err={err!r} sent={sent} seen={st.get('stuck_seen')}")
 
 
 # ------------------------------------------------------------------ window (fixes 3, 5, 9)
@@ -1465,7 +1550,7 @@ def t_jf(aw, ver):
 
 
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_window, t_jf)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_window, t_jf)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")
