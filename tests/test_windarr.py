@@ -1235,8 +1235,14 @@ def t_clients(aw, ver):
                 f.write('[users.a]\nvolume = "/Volumes/A"\n' + dl + 'jellyfin_user = "a"\nseerr_id = 1\n[seerr]\nsettings = "s"\n')
             _, err, _ = run_quiet(load_config, path)
             results.append(err)
-        check(ver, "clients: download folders are required, on the user's volume, one or several",
+        with open(path, "w") as f:
+            f.write('[users.a]\nvolume = "/Volumes/A"\ndownloads = "/volumes/a/Downloads"\njellyfin_user = "a"\n'
+                    'seerr_id = 1\n[seerr]\nsettings = "s"\n')
+        _, err_case, _ = run_quiet(load_config, path)
+        results.append(err_case)
+        check(ver, "clients: download folders are required, on the user's volume (exactly), one or several",
               all(isinstance(e, aw.ConfigError) for e in results[:3]) and results[3] is None
+              and isinstance(results[4], aw.ConfigError)
               and aw.USERS["a"]["downloads"] == ("/Volumes/A/Downloads/complete/", "/Volumes/A/Downloads/incomplete/"),
               f"{results} {aw.USERS}")
     finally:
@@ -1260,22 +1266,47 @@ def t_clients(aw, ver):
         finally:
             aw.SAB_INI = saved_ini
         return probs, err, out, st, A
-    transmission = [{"implementation": "Transmission", "protocol": "torrent", "enable": True, "tags": [],
+    transmission = [{"name": "Transmission", "implementation": "Transmission", "protocol": "torrent", "enable": True, "tags": [],
                      "fields": [{"name": "tvCategory", "value": "tv"}]}]
     probs, err, out, st, A = setup(transmission, [])
     check(ver, "clients: a Transmission user passes; qBittorrent isn't asked; its folder can't be checked (said once)",
           err is None and probs == {} and not A["qbit"].calls and st.get("clients_in_use") == ["Transmission"]
-          and st.get("torrents_in_use") is True and "Transmission" in out,
+          and st.get("torrents_in_use") is True and st.get("torrent_clients_without_adapter") == ["sonarr:Transmission"]
+          and "Transmission" in out,
           f"err={err!r} problems={probs} out={out}")
     probs, err, out, st, A = setup([], [])
     check(ver, "clients: a user without any download client is a setup problem",
           err is None and "sonarr:alice:client" in (probs or {}), f"err={err!r} problems={probs}")
-    q = {"series": {"path": "/Volumes/Alice/Series/S"}, "outputPath": "/Volumes/Media/Downloads/complete/S.E01.mkv"}
-    probs, err, out, st, A = setup(transmission, [q])
-    probs2, err2, _, _, _ = setup(transmission, [dict(q, outputPath="/Volumes/Alice/Downloads/complete/S.E01.mkv")])
-    check(ver, "clients: a download outside the user's download folders is a setup problem (any client)",
-          err is None and "sonarr:alice:download-folder" in (probs or {}) and err2 is None and probs2 == {},
-          f"err={err!r} problems={probs} {probs2}")
+    # a download outside its user's folders is pushed once (any client; not a setup problem)
+    sent = []
+    aw.notify = lambda title, body: sent.append(body)
+    try:
+        q = {"downloadId": "Q1", "seriesId": 10, "title": "S.E01", "outputPath": "/Volumes/Media/Downloads/complete/S.E01.mkv"}
+        d = {"series": [{"id": 10, "path": "/Volumes/Alice/Series/S"}], "queue": [q,
+             dict(q, downloadId="Q2", outputPath="/Volumes/Alice/Downloads/complete/S.E02.mkv")], "rqueue": []}
+        st = {}
+        _, e1, _ = run_quiet(aw.misplaced_downloads, d, st, False)
+        _, e2, _ = run_quiet(aw.misplaced_downloads, d, st, False)
+    finally:
+        aw.notify = lambda title, body: None
+    check(ver, "clients: a download outside its user's download folders is pushed once (any client)",
+          e1 is None and e2 is None and len(sent) == 1 and "S.E01" in sent[0] and "S.E02" not in sent[0], f"sent={sent}")
+    # with an adapter, a torrent it doesn't list (another client, another instance) counts by the queue
+    vol2 = os.path.join(WORK, ver, "mixed") + "/"
+    d = {"series": [{"id": 10, "path": vol2 + "Series/S"}], "rqueue": [], "_torrents": [],
+         "queue": [{"downloadId": "T2", "seriesId": 10, "protocol": "torrent", "size": 8e9, "sizeleft": 2e9}]}
+    total, err, _ = run_quiet(aw.inflight_bytes, apis(aw), d, vol2)
+    check(ver, "clients: a torrent the adapter doesn't list is counted from the queue", err is None and total == 6e9,
+          f"err={err!r} total={total}")
+    # failed leftovers: each once even with nested download folders; hidden folders aren't read
+    top = os.path.join(WORK, ver, "dl2") + "/"
+    os.makedirs(top + "complete/_FAILED_two", exist_ok=True)
+    os.makedirs(top + ".Spotlight-V100/_FAILED_hidden", exist_ok=True)
+    old = time.time() - aw.FAILED_AGE - 60
+    os.utime(top + "complete/_FAILED_two", (old, old))
+    found, err, _ = run_quiet(aw.SABnzbd().leftovers, [top, top + "complete/"])
+    check(ver, "clients: failed leftovers are found once with nested folders, hidden folders skipped",
+          err is None and len(found) == 1 and found[0].endswith("_FAILED_two"), f"err={err!r} found={found}")
 
     # without qBittorrent: no torrent calls, and in-flight bytes come from the queue
     vol = os.path.join(WORK, ver, "noqbit") + "/"
@@ -1310,6 +1341,27 @@ def t_adapters(aw, ver):
         picked.append((A["torrent"] and A["torrent"].name, A["usenet"] and A["usenet"].name))
     check(ver, "adapters: only the adapters of the clients in use (all before the first setup check)",
           picked == [(None, None), ("qBittorrent", "SABnzbd"), ("qBittorrent", "SABnzbd")], f"{picked}")
+
+    # make_apis builds an adapter for every entry in CLIENTS
+    class Extra:
+        kind, name = "torrent", "Extra"
+
+        @classmethod
+        def create(cls):
+            return cls()
+    settings = os.path.join(WORK, ver + "-seerr-clients.json")
+    with open(settings, "w") as f:
+        json.dump({"sonarr": [{"isDefault": True, "hostname": "h", "port": 1, "apiKey": "k"}], "radarr": [],
+                   "main": {"apiKey": "k"}, "jellyfin": {"apiKey": "k"}}, f)
+    real_settings, aw.SEERR_SETTINGS = aw.SEERR_SETTINGS, settings
+    aw.CLIENTS["Extra"] = Extra
+    try:
+        A2, err, _ = run_quiet(aw.real_make_apis)
+    finally:
+        aw.SEERR_SETTINGS = real_settings
+        aw.CLIENTS.pop("Extra")
+    check(ver, "adapters: make_apis builds every adapter listed in CLIENTS",
+          err is None and isinstance(A2["clients"].get("Extra"), Extra) and "QBittorrent" in A2["clients"], f"err={err!r}")
 
     # another torrent client is one class: its torrents (qBittorrent's shape) and delete() are used
     class Other:
@@ -1352,8 +1404,8 @@ def t_adapters(aw, ver):
 
     # without an adapter: a stuck re-grab is found from Sonarr's history alone, pushed once
     now = time.time()
-    grab = {"eventType": "grabbed", "date": iso(now - 3600), "downloadId": "H1", "seriesId": 10, "episodeId": 101,
-            "sourceTitle": "Show.S01E01.1080p"}
+    grab = {"eventType": "grabbed", "date": iso(now - 4 * 3600), "downloadId": "H1", "seriesId": 10, "episodeId": 101,
+            "sourceTitle": "Show.S01E01.1080p", "data": {"downloadClientName": "Transmission", "protocol": "2"}}
 
     def history(p, b, f):
         if p.get("downloadId") == "H1":
@@ -1364,19 +1416,58 @@ def t_adapters(aw, ver):
     aw.notify = lambda title, body: sent.append(body)
     try:
         A = apis(aw, sonarr={("GET", "/history/since"): [grab, dict(grab, downloadId="H2"),
-                                                         dict(grab, downloadId="H3", date=iso(now - 60))],
+                                                         dict(grab, downloadId="H3", date=iso(now - 3600))],
                              ("GET", "/history"): history,
                              ("GET", "/episode"): [{"id": 101, "hasFile": False, "monitored": True}]})
         A["radarr"], A["torrent"] = None, None
         d = {"queue": [], "rqueue": [], "series": [{"id": 10}], "movies": []}
-        st = {}
+        st = {"torrent_clients_without_adapter": ["sonarr:Transmission"]}
         _, err, out = run_quiet(aw.stuck_regrabs, A, d, st, False)
         _, err2, _ = run_quiet(aw.stuck_regrabs, A, dict(d), st, False)
     finally:
         aw.notify = lambda title, body: None
-    check(ver, "adapters: without one, a re-grab Sonarr won't import is pushed once (a new grab, or a young one, isn't)",
-          err is None and err2 is None and len(sent) == 1 and "Show.S01E01" in sent[0] and "H3" not in st.get("stuck_seen", {}),
+    check(ver, "adapters: without one, a re-grab Sonarr won't import is pushed once, 3 h after the grab "
+               "(a first grab, or a younger one, isn't)",
+          err is None and err2 is None and len(sent) == 1 and "Show.S01E01" in sent[0]
+          and not any(":H3:" in k for k in st.get("stuck_seen", {})),
           f"err={err!r} sent={sent} seen={st.get('stuck_seen')}")
+
+    # a grab sent to a client with an adapter isn't judged here (the windows handle it)
+    sent = []
+    aw.notify = lambda title, body: sent.append(body)
+    try:
+        q_grab = dict(grab, downloadId="H5", data={"downloadClientName": "qBittorrent", "protocol": "2"})
+        A = apis(aw, sonarr={("GET", "/history/since"): [q_grab], ("GET", "/history"): history,
+                             ("GET", "/episode"): [{"id": 101, "hasFile": False, "monitored": True}]})
+        A["radarr"] = None
+        _, err, _ = run_quiet(aw.stuck_regrabs, A, {"queue": [], "rqueue": [], "series": [{"id": 10}], "movies": []},
+                              {"torrent_clients_without_adapter": ["sonarr:Transmission"]}, False)
+    finally:
+        aw.notify = lambda title, body: None
+    check(ver, "adapters: a grab sent to a client with an adapter isn't judged by the history check",
+          err is None and not sent and not [c for c in A["sonarr"].calls if c[1] == "/history"], f"sent={sent}")
+
+    # the same release grabbed again later is judged again: a first grab (fine) becomes a stuck re-grab
+    first = dict(grab, downloadId="H4", date=iso(now - 50 * 3600))
+    again = dict(first, date=iso(now - 4 * 3600))
+    events = {"H4": [first]}
+
+    def history4(p, b, f):
+        return {"records": events.get(p.get("downloadId"), [])}
+    sent = []
+    aw.notify = lambda title, body: sent.append(body)
+    try:
+        A = apis(aw, sonarr={("GET", "/history/since"): lambda p, b, f: [events["H4"][0]], ("GET", "/history"): history4,
+                             ("GET", "/episode"): [{"id": 101, "hasFile": False, "monitored": True}]})
+        A["radarr"], A["torrent"] = None, None
+        st = {"torrent_clients_without_adapter": ["sonarr:Transmission"]}
+        run_quiet(aw.stuck_regrabs, A, {"queue": [], "rqueue": [], "series": [{"id": 10}], "movies": []}, st, False)
+        events["H4"] = [again, {"eventType": "downloadFolderImported", "date": iso(now - 40 * 3600)}, first]
+        run_quiet(aw.stuck_regrabs, A, {"queue": [], "rqueue": [], "series": [{"id": 10}], "movies": []}, st, False)
+    finally:
+        aw.notify = lambda title, body: None
+    check(ver, "adapters: a later re-grab of a download id judged before is judged again",
+          len(sent) == 1 and "Show.S01E01" in sent[0], f"sent={sent} seen={st.get('stuck_seen')}")
 
 
 # ------------------------------------------------------------------ window (fixes 3, 5, 9)
