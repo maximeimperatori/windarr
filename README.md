@@ -1,104 +1,166 @@
 # windarr
 
-Keeps every user's TV a few episodes ahead in Sonarr, in order, within the space on their own
-volume, and manages requested movies the same way in Radarr. Meant for a small home media server
-with a few people, each with their own Jellyfin (or Emby) account and Seerr requests.
+windarr makes Sonarr download each user's shows a few episodes at a time, in order, within the
+space on that user's own volume. It does the same for requested movies in Radarr. It's meant for
+a small home media server shared by a few people, each with their own Jellyfin (or Emby) account
+and Seerr requests.
 
-Sonarr downloads everything that's monitored, as soon as it can. On a volume with limited space
-that means one big request can fill it, a season pack lands where one episode was wanted, and
-seeding copies of watched episodes keep taking space. windarr runs every minute and decides what
-Sonarr may download for each user right now:
+**The problem it solves.** Sonarr downloads everything that's monitored, as soon as it can. On a
+volume with limited space, one big request fills the disk, and a season pack lands where only
+one episode was wanted. Meanwhile seeding copies of watched episodes keep taking up room.
 
-- **A window per user.** Every show keeps its next 3 unwatched episodes ready (on disk or
-  downloading), filled one episode per show at a time, so a new request doesn't push out the
-  show someone is in the middle of. The next season joins once the current one is nearly done.
-  Nothing past the window is downloaded: free space stays free.
-- **Monitoring is the switch.** Episodes inside the window are monitored and searched once when
-  they enter it; the rest are unmonitored and remembered, and come back as you watch.
-- **Watched = played in Jellyfin (or Emby).** windarr never deletes watched episodes itself: it
-  needs something that does, such as the Media Cleaner plugin for Jellyfin, or the space never
-  comes back. Delete everything a show has on disk while some of it is unwatched, and it counts
-  as dropped: nothing more of it comes.
-- **Seerr requests decide what's wanted.** The seasons someone requested (all seasons: new ones
-  too). Shows without a request follow Sonarr's monitoring. Requested movies get space right
-  after every show's next episodes and are searched once there's room.
-- **Housekeeping.** With qBittorrent, finished torrents are removed once their files aren't
-  hardlinked into the library anymore (watched and deleted); downloads Sonarr/Radarr refuse to import only because of
-  their free-space check (a pointless check for a hardlink on the same volume) are imported via
-  Manual Import; "ghost" re-grabs Sonarr never imports are handled; titles that stayed empty for
-  a week are removed from Sonarr/Radarr; tags are kept in line with whose volume a title is on;
-  a title requested by someone whose library it isn't in is moved to them when it has nothing
-  on disk.
-- **Checks and pushes.** Before changing anything, it checks the settings of the other apps it
-  relies on and stops if one is wrong. Problems are pushed through [ntfy](https://ntfy.sh).
+**What windarr does instead.** It runs every minute and decides what Sonarr may download right
+now: the next few unwatched episodes of every show you're watching, and the movies you
+requested, as long as they fit. As you watch, the next episodes come in.
 
-`windarr --dry-run` shows every user's window and what it would do, without changing anything.
+## How it works
 
-## Requirements
+- **A window per user.** Every show keeps its next 3 unwatched episodes ready, on disk or
+  downloading. Each show gets its next episode before any show gets two, so a new request can't
+  push out a show someone is in the middle of. The next season joins once the current one is
+  nearly done. Nothing past the window is downloaded, so free space stays free.
+- **Monitoring is the switch.** windarr monitors episodes once they're in the window, and
+  searches for each one once when it enters. It unmonitors the rest and remembers them. They
+  come back as you watch.
+- **Seerr requests decide what's wanted.** The seasons someone requested are fetched, and new
+  seasons too if they asked for all of them. Shows nobody requested follow Sonarr's own
+  monitoring. Requested movies get space right after every show's next episodes, and are
+  searched once there's room.
+- **Watched means played in Jellyfin or Emby.** windarr never deletes watched episodes itself.
+  Something else has to, such as the [Media Cleaner](https://github.com/shemanaev/jellyfin-plugin-media-cleaner)
+  plugin for Jellyfin, or the space never comes back.
+- **Dropped shows.** If someone deletes everything a show has on disk while some of it is still
+  unwatched, windarr treats the show as dropped and fetches nothing more of it.
+  `windarr --undrop TITLE` undoes that.
+- **Housekeeping.**
+  - With qBittorrent, it removes finished torrents once the library copy is gone (watched and
+    deleted).
+  - It imports downloads that Sonarr/Radarr refuse only because of their free-space check. That
+    check is pointless for a hardlink on the same volume.
+  - It handles re-grabs that Sonarr/Radarr won't import (see [Download clients](#download-clients)).
+  - It removes titles that stayed empty for a week from Sonarr/Radarr, and clears them in Seerr.
+  - It keeps each title's tag in line with whose volume the title is on.
+  - When someone requests a title that's in another user's library and has nothing on disk,
+    it moves the title to them.
+- **Checks and pushes.** Every hour it checks the settings it relies on in the other apps (see
+  [Settings windarr checks](#settings-windarr-checks)). While one is wrong, it changes nothing,
+  and it sends a push about each problem once, through [ntfy](https://ntfy.sh).
 
-- Python 3.11 or newer (standard library only).
-- [Seerr](https://github.com/seerr-team/seerr) (or Jellyseerr) with a default Sonarr server, a
-  default Radarr server, or both. windarr reads their addresses and API keys, and the media
-  server's API key, from Seerr's `settings.json`.
-- Sonarr v4 and/or Radarr v5, and Jellyfin or Emby.
-- Something that deletes watched files (e.g. Media Cleaner for Jellyfin; see above).
-- Any download client Sonarr/Radarr support. For some, windarr has an adapter with extras
-  (see [Download clients](#download-clients)).
-- One volume per user, holding that user's library and download folders (hardlinks need both on
-  the same volume). APFS volumes with a quota on one drive work well; so do separate disks.
-- Per user: a Sonarr/Radarr tag with the user's name, a download client (or category) saving to
-  their download folders, and Seerr override rules that give their requests their root folder,
-  quality profile and tag. A user without download clients of their own uses the untagged ones.
-- Settings windarr checks for you: Sonarr/Radarr "Use Hardlinks instead of Copy", "Unmonitor
-  Deleted Episodes/Movies" and "Completed Download Handling" on; Seerr's Sonarr "Enable Automatic
-  Search" off (windarr does the searching); every queued download in its user's download folders.
-  For qBittorrent and SABnzbd it also checks each category's folder ahead of time, and
-  qBittorrent's "Use Category paths in Manual Mode".
+`windarr --dry-run` shows every user's window and what windarr would do, without changing
+anything:
 
-## Download clients
+```
+alice: 120.0 GB free, 3.2 GB in Downloads, 0.0 GB other downloads queued; 140.0 GB usable for requested movies + series, window uses 46.1 GB
+  Some Show (fetching season 1, ~2.5 GB/ep): S1E4F S1E5Q S1E6M S1E7M- S1E8M- S1E9M-
+  Another Show (fetching season 2, ~1.4 GB/ep): S2E1F S2E2F S2E3F S2E4M-
+  (F on disk, Q queued, M missing; '-' = outside the window)
+```
 
-windarr works with any client Sonarr and Radarr can use: what it needs to know about downloads it
-gets from their queues. An adapter adds what only the client itself can do:
+The full rules are described at the top of [`src/windarr/cli.py`](src/windarr/cli.py).
 
-- **qBittorrent** (the one at `[qbittorrent] url`, Web UI with "Bypass authentication for
-  clients on localhost"; another instance counts as a client without an adapter): removes seeding
-  copies once the library copy is deleted (and downloads that were never imported), imports
-  re-grabs Sonarr/Radarr won't import by themselves, resumes torrents stuck after a full disk,
-  measures in-flight downloads exactly, and checks its category folders ahead of time.
-- **SABnzbd**: removes failed jobs' `_FAILED_` folders, and checks its category folders ahead of
-  time (from `sabnzbd.ini`, see `[sabnzbd]` in the config).
+## What you need
 
-With another torrent client, a re-grab Sonarr/Radarr won't import (they remember every download
-they've imported until they restart, and a torrent of the same release has the same id) is
-pushed once, so you can import it by hand; usenet doesn't have that problem.
+- **Python 3.11 or newer.** windarr uses only the standard library.
+- **Sonarr v4, Radarr v5, or both.** The TV parts need Sonarr and the movie parts need Radarr.
+- **[Seerr](https://github.com/seerr-team/seerr)** (or Jellyseerr), with a default server for
+  Sonarr, Radarr or both. windarr reads their addresses and API keys, and the media server's API
+  key, from Seerr's `settings.json`. So the machine running windarr must be able to read that
+  file.
+- **Jellyfin or Emby**, with one account per user.
+- **Something that deletes watched files**, such as Media Cleaner for Jellyfin.
+- **Any download client** Sonarr/Radarr support. qBittorrent and SABnzbd get extras (see
+  [Download clients](#download-clients)).
+- **One volume per user**, holding that user's library and download folders. They must be on
+  the same volume, because imports are hardlinks. APFS volumes with a quota on one drive work
+  well, and so do separate disks.
 
-An adapter is one class in `windarr` (see `QBittorrent` and `SABnzbd`, and the notes above them):
-it gives torrents in qBittorrent's shape and can list, delete and resume them, and check a
-category's folder. Add it to `CLIENTS` under the implementation name Sonarr/Radarr report.
+## Install
 
-## Setup
+```
+pipx install git+https://gitlab.com/mimperatori/windarr.git
+```
 
-1. Put `windarr` (and `notify-on-fail` if you want pushes when a run fails) somewhere on your
-   PATH, e.g. `~/.local/bin`.
-2. Copy `config.example.toml` to `~/.config/windarr/config.toml` and fill in your users, the path
-   to Seerr's `settings.json` and whatever differs from the defaults. Every option is documented
-   in that file. Write paths exactly as Sonarr, Radarr and your clients report them (letter case
-   included): windarr compares them as written. Keep it readable only by you (`chmod 600`) if it holds your ntfy topic.
-3. Run `windarr --dry-run` and read what it would do.
-4. Run it every minute. On macOS with launchd, see `examples/windarr.plist`; with cron (whose
-   PATH is short: point it at a Python 3.11+, which on macOS isn't `/usr/bin/python3`):
+[pipx](https://pipx.pypa.io) puts windarr in its own environment and links the `windarr` command
+into `~/.local/bin`. To upgrade, use `pipx upgrade windarr`. You can also use plain pip:
+`python3 -m pip install --user git+https://gitlab.com/mimperatori/windarr.git`.
 
-   ```
-   PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
-   * * * * * $HOME/.local/bin/notify-on-fail windarr python3 -I $HOME/.local/bin/windarr >> $HOME/windarr.log 2>&1
-   ```
+## Set up the other apps
 
-   For pushes, put `NTFY_URL=https://ntfy.sh/<your-topic>` in `~/.config/notify-on-fail/config`.
-   windarr uses the same topic for its own pushes unless `[ntfy]` in its config says otherwise.
+windarr only steers Sonarr and Radarr. Each user's downloads still have to land on that user's
+volume, which is set up in the apps themselves:
 
-On macOS, a launchd job may only read external volumes if the program itself (here: the Python
-binary it starts) was given access to removable volumes; approve the prompt on the screen, or
-add it under System Settings > Privacy & Security > Files and Folders.
+1. **Volumes and folders.** Each user gets a volume with a library folder (as a Sonarr/Radarr
+   root folder) and one or more download folders.
+2. **Tags.** In Sonarr and Radarr, create a tag named after each user. A user's titles are the
+   ones that carry their tag and are stored on their volume.
+3. **Download clients.** Give each user a download client, or a category in a shared one, that
+   saves to their download folders and carries their tag in Sonarr/Radarr. A user without
+   download clients of their own uses the untagged ones.
+4. **Seerr.** Add override rules that give each user's requests their root folder, quality
+   profile and tag. Admins skip override rules, so give each person a normal (non-admin) Seerr
+   account. Turn off "Enable Automatic Search" for Sonarr in Seerr, because windarr does the
+   searching.
+5. **Deleting watched files.** Set up Media Cleaner (or similar) to delete what each user has
+   watched on their volume.
+
+### Settings windarr checks
+
+windarr checks these settings every hour, and stops changing anything while one is wrong:
+
+- In Sonarr/Radarr: "Use Hardlinks instead of Copy", "Unmonitor Deleted Episodes/Movies" and
+  "Completed Download Handling" are on.
+- In Seerr: "Enable Automatic Search" is off for Sonarr, and each user's `seerr_id` is the Seerr
+  account of their Jellyfin user.
+- For qBittorrent and SABnzbd: each category's folder is on the right volume. For qBittorrent,
+  "Use Category paths in Manual Mode" is on too.
+
+Separately, windarr sends a push once about each queued download that isn't in its user's
+download folders. That one doesn't stop it: importing it would copy it across volumes.
+
+## Configure
+
+Copy [`config.example.toml`](config.example.toml) to `~/.config/windarr/config.toml` and fill it
+in. Every option is documented in that file. Only the users and Seerr's `settings.json` are
+required:
+
+```toml
+[users.alice]                      # named after alice's Sonarr/Radarr tag
+volume = "/Volumes/Alice/"
+downloads = "/Volumes/Alice/Downloads/"
+jellyfin_user = "alice"
+seerr_id = 2
+
+[seerr]
+settings = "~/.config/seerr/settings.json"
+```
+
+- Write paths exactly as Sonarr, Radarr and your download clients report them, letter case
+  included. windarr compares them as written.
+- If the file holds your ntfy topic, make it readable only by you (`chmod 600`).
+
+Then run `windarr --dry-run` and read what it would do.
+
+## Run it every minute
+
+windarr is meant to run every minute. A run prints only what it changes, so a log stays short.
+
+[`examples/notify-on-fail`](examples/notify-on-fail) is an optional wrapper that sends an ntfy
+push when a run fails. To use it, copy it into `~/.local/bin` (`install -m 755
+examples/notify-on-fail ~/.local/bin/`) and put `NTFY_URL=https://ntfy.sh/<your-topic>` in
+`~/.config/notify-on-fail/config`. windarr uses the same topic for its own pushes, unless its
+config's `[ntfy]` section says otherwise.
+
+**macOS (launchd):** edit and load [`examples/windarr.plist`](examples/windarr.plist); its
+comment says how. A launchd job may only read external volumes if the program itself was given
+access to removable volumes. Here that program is the Python of windarr's pipx environment (a
+link to the Python pipx used). If macOS shows a prompt on the Mac's screen, approve it; otherwise
+grant access under System Settings > Privacy & Security (Files and Folders, or Full Disk Access).
+
+**cron:**
+
+```
+* * * * * $HOME/.local/bin/notify-on-fail windarr $HOME/.local/bin/windarr >> $HOME/windarr.log 2>&1
+```
 
 ## Usage
 
@@ -111,20 +173,82 @@ windarr --undrop TITLE   stop treating a show as dropped
 windarr --config FILE    another config file (or set $WINDARR_CONFIG)
 ```
 
-Tag a series or movie `no-window` in Sonarr/Radarr to keep windarr away from it.
+- Tag a series or movie `no-window` in Sonarr/Radarr to keep windarr away from it.
+- windarr keeps its state in `~/.local/state/windarr/state.json`. Deleting that file starts
+  over, but it also forgets what was held back, so run `windarr --release` first.
+- To stop using windarr, run `windarr --release` and stop running it. Sonarr then downloads
+  everything that's monitored again.
 
-State is kept in `~/.local/state/windarr/state.json`; delete it to start over (what was held back
-is then forgotten: run `windarr --release` first).
+## Download clients
 
-## Tests
+windarr works with any download client Sonarr and Radarr can use. It learns what it needs about
+downloads from their queues. An adapter adds what only the client itself can do:
+
+- **qBittorrent** (the instance at `[qbittorrent] url`, with the Web UI's "Bypass authentication
+  for clients on localhost" on; another instance counts as a client without an adapter):
+  - removes seeding copies once the library copy is deleted, and downloads that were never
+    imported
+  - imports re-grabs Sonarr/Radarr won't import by themselves
+  - resumes torrents stuck after a full disk
+  - measures in-flight downloads exactly
+  - checks its category folders ahead of time
+- **SABnzbd:** removes failed jobs' `_FAILED_` folders, and checks its category folders ahead of
+  time, read from `sabnzbd.ini` (see `[sabnzbd]` in the config).
+
+**Re-grabs with another torrent client.** Sonarr/Radarr remember every download they've imported
+until they restart, and a torrent of the same release has the same id. So when one is grabbed
+again, they won't import it. Without an adapter, windarr sends a push about each such re-grab
+once, so you can import it by hand. Usenet doesn't have this problem.
+
+### Writing an adapter
+
+An adapter is a class; the built-in ones are in
+[`src/windarr/clients/`](src/windarr/clients/), and
+[`clients/__init__.py`](src/windarr/clients/__init__.py) describes the methods one needs.
+windarr uses one adapter per kind (torrent and usenet). With two torrent clients that both have
+an adapter, the second one is handled like a client without an adapter.
+A separate package can add one for another client through the `windarr.clients` entry point
+group. The entry point's name is the implementation name Sonarr/Radarr report for that client:
+
+```toml
+# the adapter package's pyproject.toml
+[project.entry-points."windarr.clients"]
+Transmission = "windarr_transmission:Transmission"
+```
+
+Install it into windarr's environment with `pipx inject windarr windarr-transmission`. Its
+settings go in windarr's config, in a section named after it, and are passed to the adapter:
+
+```toml
+[clients.Transmission]
+url = "http://localhost:9091"
+```
+
+## Development
 
 ```
-tests/test_windarr.py              scenario tests against fake Sonarr/Radarr/qBittorrent/Jellyfin/Seerr
-tests/test_windarr.py --base REV   also run them on an older git revision, to see what a change fixes
-tests/namecheck.py                 undefined names (what pyflakes would catch, standard library only)
+git clone https://gitlab.com/mimperatori/windarr.git && cd windarr
+python3 tests/test_windarr.py              # scenario tests against fake Sonarr/Radarr/qBittorrent/Jellyfin/Seerr
+python3 tests/test_windarr.py --base REV   # also run them on an older git revision, to see what a change fixes
+python3 tests/namecheck.py                 # undefined names (what pyflakes would catch, standard library only)
+pipx install --force .                     # install this checkout
 ```
 
 The tests never touch a real app, config, state file or push.
+
+The code is in [`src/windarr/`](src/windarr/):
+
+| module | what's in it |
+| --- | --- |
+| `cli.py` | the command line, and a run from start to finish |
+| `settings.py` | the config file and the constants |
+| `apps.py` | connecting to Sonarr, Radarr, Seerr and Jellyfin, and what a run reads from them |
+| `titles.py` | Seerr requests and seasons, shared titles, pruning empty titles |
+| `window.py` | the windows: each user's next episodes, dropped shows, season packs, the report |
+| `downloads.py` | queues and history, cleanup, re-grabs, imports refused for free space |
+| `checks.py` | the hourly setup check |
+| `clients/` | the download client adapters |
+| `state.py`, `util.py` | the state file; logging, pushes, the API client |
 
 ## License
 

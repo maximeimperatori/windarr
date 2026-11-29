@@ -32,6 +32,11 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
 # [sabnzbd]
 # config = "~/Library/Application Support/SABnzbd/sabnzbd.ini"   # to check its category folders
 
+# The settings of a download client adapter another package adds (see the README), named after the
+# client's implementation name in Sonarr/Radarr; what goes in it is up to that adapter.
+# [clients.Transmission]
+# url = "http://localhost:9091"
+
 # Pushes for things that need a look. Without [ntfy] url: $NTFY_URL, or the NTFY_URL= line in
 # notify-on-fail's config (~/.config/notify-on-fail/config); without any of those, only the log.
 # url = "" turns windarr's own pushes off (notify-on-fail still pushes runs that fail).

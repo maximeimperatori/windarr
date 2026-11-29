@@ -1,0 +1,225 @@
+"""windarr's settings: the config file (load_config) and the constants."""
+
+import os
+import re
+
+HOME = os.path.expanduser("~")
+
+CONFIG_PATH = os.environ.get("WINDARR_CONFIG") or os.path.join(HOME, ".config/windarr/config.toml")
+# From the config file (load_config(); the values here are its defaults; tests set them directly):
+USERS = {}                     # tag label -> {"volume", "downloads", "jellyfin_user", "seerr_id",
+                               # optional "margin" (bytes)}
+SEERR_URL = "http://localhost:5055"
+SEERR_SETTINGS = None          # Seerr's settings.json (Sonarr/Radarr addresses, API keys)
+JELLYFIN_URL = "http://localhost:8096"
+QBIT_URL = "http://localhost:8080"   # needs "Bypass authentication for clients on localhost"
+SAB_INI = None                 # SABnzbd's sabnzbd.ini: its category folders are checked when it's set
+
+CLIENT_OPTIONS = {}            # [clients.<name>] sections: the settings of adapters other packages add
+
+NTFY_URL = None                # pushes go to this ntfy topic URL ([ntfy] url, $NTFY_URL or
+                               # notify-on-fail's); None: logged only
+SHARED_VOLUME = None           # push when this volume's free space drops below LOW_SPACE_ALERT...
+LOW_SPACE_ALERT = 50e9
+LOW_SPACE_CLEAR = 60e9         # ...and again only after it went back above this
+MARGIN = 5e9                   # bytes kept free on a user's volume (a user's "margin" overrides it)
+AHEAD = 3                      # every series keeps its next this-many unwatched episodes ready
+                               # (they go before movies); nothing past them is fetched
+NEXT_SEASON_AT = 2             # start on the next season when this many unwatched are left
+FUTURE_DAYS = 7                # unaired episodes hold space only once they air within this many days
+PRUNE_AFTER = 7 * 86400        # empty entries are removed from Radarr/Sonarr after this (0: never)
+# size estimate for missing episodes when a series has no files yet: bytes per minute of runtime by
+# Sonarr quality profile id; the default suits 1080p WEB
+EST_PER_MIN = {}
+EST_PER_MIN_DEFAULT = 60e6
+SKIP_TAG = "no-window"
+# load_config's defaults: the values above, as they were before any config was read
+CONFIG_DEFAULTS = {k: globals()[k] for k in (
+    "SEERR_URL", "JELLYFIN_URL", "QBIT_URL", "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD",
+    "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER", "EST_PER_MIN_DEFAULT")}
+TOO_BIG = 1.5                  # a dropped release this much above a series' usual episode size is blocklisted
+KEEP_SLACK = 2e9               # of that margin, episodes already on disk, queued or searched may
+                               # use this much before being dropped (stops flip-flopping when a
+                               # real release turns out bigger than the estimate)
+PACK_AFTER = 3 * 86400         # in-window episode still not found this long after its search: try a pack
+PACK_RETRY = 7 * 86400         # look for a season pack again this often while episodes stay unfound
+PACK_STALL = 3 * 86400         # a grabbed pack with no progress this long is removed and blocklisted
+PACK_OK_REJECTIONS = ("monitored", "free space", "disk space", "existing file", "upgrade")
+MAX_PRUNE_PER_RUN = 10
+MAX_EVICT_PER_RUN = 10
+FULL_RUN_EVERY = 30 * 60       # full run at least this often even if nothing seems changed
+RECENT_AIR = 48 * 3600         # don't search episodes that aired this recently (RSS gets them)
+SEASON_FALLBACK = 3600         # after a season search, episodes still missing get their own search
+OUTAGE_ALERT_AFTER = 15 * 60   # only alert when an app has been unreachable this long
+REQUEST_GIVEUP = 3600          # how long to wait for a Seerr request's series to show up in Sonarr
+ORPHAN_AGE = 15 * 60           # finished torrents must be this old before cleanup looks at them
+GRAB_PROTECT = 3 * 86400       # cleanup keeps an untracked torrent this long after its Sonarr/Radarr grab
+REGRAB_PING_AFTER = 3 * 3600   # ...and pushes once if it's still not imported this long after finishing
+LOOKUP_ALERT_RUNS = 3          # full runs in a row with a failed history lookup before a push
+GHOST_BLOCKLIST_GIVEUP = 86400  # a ghost whose grab still can't be marked failed this long after it: removed
+SETUP_CHECK_EVERY = 3600       # how often the settings of other apps windarr relies on are checked
+MEDIA_EXT = (".mkv", ".mp4", ".m4v", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".webm", ".mpg", ".mpeg",
+             ".divx", ".flv", ".ogm", ".mk3d")     # (no .vob: DVD folders aren't imported)
+# a Sample folder, or "sample" right before the extension: sample.mkv, x-sample.mkv, sample1.mkv. Kept
+# narrow on purpose: a missed sample only costs the quick "every video file linked" check (the
+# episode check decides then), but an episode taken for a sample ("Sample Size.mkv", "The.Sample.
+# S01E01.mkv", "Show - S01E05 - Sample.mkv": no space before it) could let a pack ghost count as
+# imported without it
+SAMPLE_RE = re.compile(r"(^|/)samples?/|(^|/|[-._])sample\d*\.[a-z0-9]{2,4}$", re.I)
+GHOST_TRIES = 3                # Manual Import attempts for a ghost download before giving up on it
+GHOST_MIN_AGE = 5 * 60         # a ghost added this recently may be a grab Sonarr's queue doesn't show yet:
+                               # its space counts, but it's neither removed nor imported before that
+UNSETTLED = ("missingFiles", "error", "checkingUP", "checkingDL", "checkingResumeData", "moving")
+FAILED_AGE = 3600              # _FAILED_ SABnzbd folders must be this old before they're removed
+PLAYED_MEMORY = 30 * 86400     # how long a played file is remembered after Jellyfin stops listing it
+DELETED_MAX_BACK = 2 * 86400   # Sonarr's MissingFromDisk history is never read further back than this
+# how often to look up releases for a requested movie that's out but still missing: often right
+# after release (when releases appear), weekly after that (Radarr's RSS sync still grabs a new
+# release on its own when there's room; the lookup only matters when space is tight)
+MOVIE_NEW_DAYS = 30
+MOVIE_LOOKUP_NEW = 6 * 3600
+MOVIE_LOOKUP_OLD = 7 * 86400
+MOVIE_LOOKUP_RETRY = 3600      # after a failed lookup
+
+
+class ConfigError(Exception):
+    pass
+
+
+def load_config(path):
+    """Read this setup's settings from the TOML file at `path` (see config.example.toml) into the
+    module's globals. Unknown keys are refused (a typo would otherwise be ignored silently)."""
+    import tomllib
+    D = CONFIG_DEFAULTS
+    try:
+        with open(path, "rb") as f:
+            c = tomllib.load(f)
+    except FileNotFoundError:
+        raise ConfigError(f"no config file at {path} (copy config.example.toml there and fill it in)") from None
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path}: {e}") from None
+
+    def section(name, keys, required=()):
+        return check(c.get(name, {}), name, keys, required)
+
+    def check(sec, name, keys, required=()):
+        if not isinstance(sec, dict):
+            raise ConfigError(f"{path}: [{name}] must be a table")
+        unknown = set(sec) - set(keys)
+        missing = [k for k in required if k not in sec]
+        if unknown or missing:
+            raise ConfigError(f"{path}: [{name}]: " + "; ".join(
+                ([f"unknown key(s) {', '.join(sorted(unknown))}"] if unknown else [])
+                + ([f"missing {', '.join(missing)}"] if missing else [])))
+        return sec
+
+    def num(sec, name, key, default, scale=1, minimum=0):
+        """sec[key] in the config's unit (GB, days, MB per minute) times `scale`; `default` is
+        already in windarr's unit (bytes, seconds) and returned as is."""
+        v = sec.get(key)
+        if v is None:
+            return default
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v < minimum:
+            raise ConfigError(f"{path}: [{name}] {key} must be a number >= {minimum}")
+        return v * scale
+
+    def text(sec, name, key, default=None, as_path=False):
+        v = sec.get(key, default)
+        if v is not None and (not isinstance(v, str) or not v):
+            raise ConfigError(f"{path}: [{name}] {key} must be a non-empty string")
+        return os.path.expanduser(v) if as_path and v else v
+
+    def volume(v, where):
+        if not isinstance(v, str) or not v.startswith("/"):
+            raise ConfigError(f"{path}: {where} must be an absolute path")
+        return v.rstrip("/") + "/"
+
+    unknown = set(c) - {"users", "seerr", "jellyfin", "qbittorrent", "sabnzbd", "clients", "ntfy", "shared_volume",
+                        "window", "prune", "size_estimates"}
+    if unknown:
+        raise ConfigError(f"{path}: unknown section(s) {', '.join(sorted(unknown))}")
+    users = c.get("users")
+    if not isinstance(users, dict) or not users:
+        raise ConfigError(f"{path}: no [users.<tag>] sections: at least one user is needed")
+    new_users = {}
+    for label, u in users.items():
+        sec = check(u, f"users.{label}", ("volume", "downloads", "jellyfin_user", "seerr_id", "margin_gb"),
+                    ("volume", "downloads", "jellyfin_user", "seerr_id"))
+        if isinstance(sec["seerr_id"], bool) or not isinstance(sec["seerr_id"], int):
+            raise ConfigError(f"{path}: [users.{label}] seerr_id must be a whole number")
+        vol = volume(sec["volume"], f"[users.{label}] volume")
+        dls = sec["downloads"] if isinstance(sec["downloads"], list) else [sec["downloads"]]
+        dls = [volume(x, f"[users.{label}] downloads") for x in dls]
+        if not dls or any(not x.startswith(vol) for x in dls):
+            raise ConfigError(f"{path}: [users.{label}] downloads: one or more folders on their volume ({vol}): "
+                              f"imports are hardlinks, so downloads and library share it")
+        new_users[label] = {"volume": vol, "downloads": tuple(dls),
+                            "jellyfin_user": text(sec, f"users.{label}", "jellyfin_user"),
+                            "seerr_id": sec["seerr_id"]}
+        if "margin_gb" in sec:
+            new_users[label]["margin"] = num(sec, f"users.{label}", "margin_gb", None, 1e9)
+    vols = [u["volume"] for u in new_users.values()]
+    for i, a in enumerate(vols):           # (macOS volume names ignore case)
+        if any(j != i and b.casefold().startswith(a.casefold()) for j, b in enumerate(vols)):
+            raise ConfigError(f"{path}: user volumes can't be the same or contain one another ({a})")
+    for key in ("seerr_id", "jellyfin_user"):   # (Jellyfin user names ignore case)
+        values = [u[key].casefold() if isinstance(u[key], str) else u[key] for u in new_users.values()]
+        if len(set(values)) != len(values):
+            raise ConfigError(f"{path}: two users have the same {key}")
+    seerr = section("seerr", ("url", "settings"), ("settings",))
+    jf, qb = section("jellyfin", ("url",)), section("qbittorrent", ("url",))
+    sab, ntfy = section("sabnzbd", ("config",)), section("ntfy", ("url",))
+    shared = section("shared_volume", ("path", "alert_below_gb", "clear_above_gb"), ("path",) if "shared_volume" in c else ())
+    win = section("window", ("ahead", "next_season_at", "margin_gb", "future_days"))
+    prune = section("prune", ("after_days",))
+    sizes = section("size_estimates", ("default_mb_per_min", "profiles"))
+    client_opts = c.get("clients", {})
+    if not isinstance(client_opts, dict) or any(not isinstance(v, dict) for v in client_opts.values()):
+        raise ConfigError(f"{path}: [clients] holds one table per adapter: [clients.<name>]")
+    for name in client_opts:               # (one no installed adapter is called: reported by run())
+        if name in ("QBittorrent", "Sabnzbd"):
+            raise ConfigError(f"{path}: [clients.{name}]: a built-in adapter, set up in [{name.lower()}]")
+    if ntfy.get("url") == "":
+        ntfy_url = None                    # url = "": none of windarr's own pushes (notify-on-fail, if
+                                           # it wraps the job, still pushes failed runs to its topic)
+    else:
+        ntfy_url = text(ntfy, "ntfy", "url") or os.environ.get("NTFY_URL") or notify_on_fail_url()
+    alert = num(shared, "shared_volume", "alert_below_gb", D["LOW_SPACE_ALERT"], 1e9)
+    clear = num(shared, "shared_volume", "clear_above_gb", D["LOW_SPACE_CLEAR"], 1e9)
+    if shared and clear < alert:
+        raise ConfigError(f"{path}: [shared_volume] clear_above_gb must be at least alert_below_gb")
+    profiles = sizes.get("profiles", {})
+    if not isinstance(profiles, dict) or any(not k.isdigit() or isinstance(v, bool) or not isinstance(v, (int, float))
+                                             for k, v in profiles.items()):
+        raise ConfigError(f"{path}: [size_estimates] profiles must map Sonarr quality profile ids to MB per minute")
+
+    # everything is checked before anything is set: a refused config changes nothing
+    new = {"USERS": new_users,
+           "SEERR_URL": text(seerr, "seerr", "url", D["SEERR_URL"]).rstrip("/"),
+           "SEERR_SETTINGS": text(seerr, "seerr", "settings", as_path=True),
+           "JELLYFIN_URL": text(jf, "jellyfin", "url", D["JELLYFIN_URL"]).rstrip("/"),
+           "QBIT_URL": text(qb, "qbittorrent", "url", D["QBIT_URL"]).rstrip("/"),
+           "SAB_INI": text(sab, "sabnzbd", "config", as_path=True),
+           "CLIENT_OPTIONS": {name: dict(v) for name, v in client_opts.items()},
+           "NTFY_URL": ntfy_url,
+           "SHARED_VOLUME": volume(shared["path"], "[shared_volume] path") if shared else None,
+           "LOW_SPACE_ALERT": alert, "LOW_SPACE_CLEAR": clear,
+           "MARGIN": num(win, "window", "margin_gb", D["MARGIN"], 1e9),
+           "AHEAD": int(num(win, "window", "ahead", D["AHEAD"], minimum=1)),
+           "NEXT_SEASON_AT": int(num(win, "window", "next_season_at", D["NEXT_SEASON_AT"])),
+           "FUTURE_DAYS": num(win, "window", "future_days", D["FUTURE_DAYS"]),
+           "PRUNE_AFTER": num(prune, "prune", "after_days", D["PRUNE_AFTER"], 86400),
+           "EST_PER_MIN": {int(k): v * 1e6 for k, v in profiles.items()},
+           "EST_PER_MIN_DEFAULT": num(sizes, "size_estimates", "default_mb_per_min", D["EST_PER_MIN_DEFAULT"], 1e6)}
+    globals().update(new)
+
+
+def notify_on_fail_url():
+    """The ntfy topic URL in notify-on-fail's config (NTFY_URL=...), so it can live in one place."""
+    path = os.environ.get("NOTIFY_ON_FAIL_CONFIG") or os.path.join(HOME, ".config/notify-on-fail/config")
+    try:
+        with open(path) as f:
+            urls = [line.strip()[len("NTFY_URL="):] for line in f if line.startswith("NTFY_URL=")]
+    except OSError:
+        return None
+    return urls[-1] if urls and urls[-1] else None

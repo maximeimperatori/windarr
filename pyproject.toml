@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "windarr"
+description = "Keeps every user's TV a few episodes ahead in Sonarr, within the space on their own volume"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Maxime Imperatori" }]
+requires-python = ">=3.11"
+dependencies = []
+dynamic = ["version"]
+keywords = ["sonarr", "radarr", "seerr", "jellyfin", "emby", "media-server"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Video",
+]
+
+[project.urls]
+Repository = "https://gitlab.com/mimperatori/windarr"
+
+[project.scripts]
+windarr = "windarr.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "windarr.__version__" }

@@ -2,20 +2,23 @@
 """Scenario tests for windarr, against fake Sonarr/Radarr/qBittorrent/Jellyfin/Seerr APIs. No real
 app, state file, push or download is touched; test files go in a temporary folder.
 
-  tests/test_windarr.py               test ../windarr
+  tests/test_windarr.py               test ../src/windarr
   tests/test_windarr.py --base REV    also run them on windarr as of git REV (e.g. HEAD~1): the
                                          tests failing there show which bugs a change fixes
-  tests/test_windarr.py --base FILE   the same with another copy of the script
+  tests/test_windarr.py --base PATH   the same with another copy (a package folder, or an old
+                                         single-file script)
   -v                                     details for passing tests too
 
-Exit code 1 when a test fails on the script under test. The script is loaded as a module (its main()
-doesn't run, no bytecode is written); os.path.ismount is faked so the temporary folders pass for
-mounted volumes. Written for the 2026-11-27 review: cleanup's re-grab protection, ghost settling,
+Exit code 1 when a test fails on the version under test. Its modules are imported from a copy, under
+a name of its own (main() doesn't run, no bytecode is written), and seen through a Facade: one
+namespace, as the tests were written for the single-file script; os.path.ismount is faked so the
+temporary folders pass for mounted volumes. Written for the 2026-11-27 review: cleanup's re-grab protection, ghost settling,
 the import retry throttle, shared-title moves, window reshuffles (kept/dropped downloads, too-big
 and young ghosts), deferred state on a failing call, the unreadable-volume guard, Jellyfin id
 refetch. A dry run (windarr --dry-run) reaches little of this: add a scenario here when
 changing these paths."""
 import argparse
+import ast
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -28,38 +31,96 @@ import sys
 import tempfile
 import time
 
-sys.dont_write_bytecode = True      # before loading the script: no __pycache__ in ~/.local/bin
+sys.dont_write_bytecode = True      # before loading windarr: no __pycache__ in the repo
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
 ap.add_argument("--base", help="git revision (or file) of windarr to compare with")
 ap.add_argument("-v", action="store_true", help="details for passing tests too")
 args = ap.parse_args()
-NEW = os.path.join(REPO, "windarr")
+NEW = os.path.join(REPO, "src", "windarr")
 WORK = tempfile.mkdtemp(prefix="windarr-tests-")
 os.environ["NOTIFY_ON_FAIL_CONFIG"] = os.path.join(WORK, "no-notify-on-fail-config")   # (doesn't exist)
 os.environ.pop("NTFY_URL", None)
 BASE = None
 if args.base:
-    if os.path.isfile(args.base):
+    if os.path.exists(args.base):
         BASE = args.base
     else:
-        BASE = os.path.join(WORK, "windarr.base")
-        def show(name):
-            return subprocess.run(["git", "-C", REPO, "show", f"{args.base}:{name}"], capture_output=True, text=True)
-        r = show("windarr")
-        if r.returncode:
-            r = show("arr-window")      # a revision from before the rename (2026-11-29)
-        r.check_returncode()
-        with open(BASE, "w") as f:
-            f.write(r.stdout)
+        tar = subprocess.run(["git", "-C", REPO, "archive", args.base, "src/windarr"], capture_output=True)
+        if tar.returncode == 0:         # a revision with the package
+            out = os.path.join(WORK, "base-rev")
+            os.makedirs(out)
+            subprocess.run(["tar", "-x", "-C", out], input=tar.stdout, check=True)
+            BASE = os.path.join(out, "src", "windarr")
+        else:                           # before the package: the single-file script
+            BASE = os.path.join(WORK, "windarr.base")
+
+            def show(name):
+                return subprocess.run(["git", "-C", REPO, "show", f"{args.base}:{name}"], capture_output=True, text=True)
+            r = show("windarr")
+            if r.returncode:
+                r = show("arr-window")      # a revision from before the rename (2026-11-29)
+            r.check_returncode()
+            with open(BASE, "w") as f:
+                f.write(r.stdout)
 
 
 def forbid(*a, **k):
     raise AssertionError("a test reached a real API, the state file or ntfy")
 
 
+class Facade:
+    """A package's modules as one namespace, as the tests were written for the single-file script:
+    reading a name gets it from the module that defines it, and setting it sets it there (so a
+    function the tests replace is replaced where windarr calls it). Names no module defines are
+    kept here."""
+    def __init__(self, modules):
+        where = {}
+        for m in modules:
+            for n in ast.parse(open(m.__file__).read()).body:
+                if isinstance(n, (ast.FunctionDef, ast.ClassDef)):
+                    names = [n.name]
+                elif isinstance(n, (ast.Assign, ast.AnnAssign)):
+                    names = [t.id for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) if isinstance(t, ast.Name)]
+                else:
+                    names = []
+                for x in names:
+                    where.setdefault(x, m)
+        object.__setattr__(self, "_where", where)
+        object.__setattr__(self, "_own", {})
+
+    def __getattr__(self, name):
+        if name in self._own:
+            return self._own[name]
+        if name not in self._where:
+            raise AttributeError(name)
+        return getattr(self._where[name], name)
+
+    def __setattr__(self, name, value):
+        if name in self._where:
+            setattr(self._where[name], name, value)
+        else:
+            self._own[name] = value
+
+    def __dir__(self):
+        return sorted(set(self._where) | set(self._own))
+
+
 def load(path, name):
+    """windarr at `path`: a package folder (seen through a Facade) or an old single-file script."""
+    if os.path.isdir(path):
+        pkgs = os.path.join(WORK, "pkgs")
+        shutil.copytree(path, os.path.join(pkgs, name), ignore=shutil.ignore_patterns("__pycache__"))
+        if pkgs not in sys.path:
+            sys.path.insert(0, pkgs)
+        modules = []
+        for dp, _, fs in sorted(os.walk(os.path.join(pkgs, name))):
+            for f in sorted(fs):
+                if f.endswith(".py") and f != "__main__.py":          # (__main__ would run windarr)
+                    rel = os.path.relpath(os.path.join(dp, f), pkgs)[:-3].replace(os.sep, ".")
+                    modules.append(importlib.import_module(rel.removesuffix(".__init__")))
+        return Facade(modules)
     loader = importlib.machinery.SourceFileLoader(name, path)
     spec = importlib.util.spec_from_loader(name, loader)
     mod = importlib.util.module_from_spec(spec)
@@ -1274,6 +1335,60 @@ def t_clients(aw, ver):
           and st.get("torrents_in_use") is True and st.get("torrent_clients_without_adapter") == ["sonarr:Transmission"]
           and "Transmission" in out,
           f"err={err!r} problems={probs} out={out}")
+    if hasattr(aw, "build"):        # (the plugin version)
+        class Plugin:
+            kind, name = "torrent", "Transmission"
+
+            def begin_check(self):
+                pass
+
+            def covers(self, c):
+                return True
+
+            def check(self, label, cfg, cat, problems):
+                pass
+        qb = {"name": "qBittorrent", "implementation": "QBittorrent", "protocol": "torrent", "enable": True,
+              "tags": [], "fields": [{"name": "host", "value": "localhost"}, {"name": "port", "value": 8080},
+                                     {"name": "tvCategory", "value": "tv-qb"}]}
+        real = apis
+
+        def with_plugin(aw_, **routes):
+            A = real(aw_, **routes)
+            A["clients"]["Transmission"] = Plugin()
+            A["qbit"].routes.update({("GET", "/app/preferences"): {"use_category_paths_in_manual_mode": True,
+                                                                    "save_path": "/Volumes/Alice/Downloads/"},
+                                     ("GET", "/torrents/categories"): {"tv-qb": {"savePath": "/Volumes/Alice/Downloads/tv"}}})
+            return A
+        globals()["apis"] = with_plugin
+        try:
+            probs, err, out, st, A = setup([qb] + transmission, [])
+        finally:
+            globals()["apis"] = real
+        check(ver, "clients: one torrent adapter is used; another adapter's torrent client counts as one without "
+                   "an adapter (its re-grabs are pushed)",
+              err is None and st.get("torrent_clients_without_adapter") == ["sonarr:Transmission"]
+              and st.get("arr_categories") == ["tv-qb"]
+              and st.get("adapters_in_use") == {"torrent": "QBittorrent", "usenet": None}, f"err={err!r} st={st}")
+        remote = dict(qb, fields=[{"name": "host", "value": "nas.local"}, {"name": "port", "value": 8080},
+                                  {"name": "tvCategory", "value": "tv-qb"}])
+
+        def with_plugin_only(aw_, **routes):   # (no local qBittorrent: the adapter mustn't ask it)
+            A = real(aw_, **routes)
+            A["clients"]["Transmission"] = Plugin()
+            return A
+        globals()["apis"] = with_plugin_only
+        try:
+            probs, err, out, st, A = setup([remote] + transmission, [])
+        finally:
+            globals()["apis"] = real
+        A2 = {"clients": A["clients"]}
+        aw.client_adapters(A2, st)
+        check(ver, "clients: the adapter used is one that covers a client in use (a remote qBittorrent isn't: "
+                   "the Transmission adapter is used)",
+              err is None and st.get("adapters_in_use") == {"torrent": "Transmission", "usenet": None}
+              and st.get("torrent_clients_without_adapter") == ["sonarr:qBittorrent"] and st.get("arr_categories") == ["tv"]
+              and isinstance(A2["torrent"], Plugin) and A2["usenet"] is None and not A["qbit"].calls
+              and st.get("setup_unchecked") == ["qBittorrent"], f"err={err!r} st={st} qbit calls={A['qbit'].calls}")
     probs, err, out, st, A = setup([], [])
     check(ver, "clients: a user without any download client is a setup problem",
           err is None and "sonarr:alice:client" in (probs or {}), f"err={err!r} problems={probs}")
@@ -1335,33 +1450,47 @@ def t_adapters(aw, ver):
         return check(ver, "adapters: download client adapters", False, "not in this version")
     # run() picks the adapters of the clients in use
     picked = []
-    for used in (["Transmission"], ["QBittorrent", "Sabnzbd"], None):
+    if hasattr(aw, "build"):            # (the plugin version: the setup check records the adapters used)
+        states = ({"adapters_in_use": {"torrent": None, "usenet": None}},
+                  {"adapters_in_use": {"torrent": "QBittorrent", "usenet": "Sabnzbd"}}, {})
+        expected = [(None, None), ("qBittorrent", "SABnzbd"), (None, None)]
+    else:
+        states = ({"clients_in_use": ["Transmission"]}, {"clients_in_use": ["QBittorrent", "Sabnzbd"]}, {})
+        expected = [(None, None), ("qBittorrent", "SABnzbd"), ("qBittorrent", "SABnzbd")]
+    for st in states:
         A = apis(aw)
-        aw.client_adapters(A, {"clients_in_use": used} if used is not None else {})
+        aw.client_adapters(A, st)
         picked.append((A["torrent"] and A["torrent"].name, A["usenet"] and A["usenet"].name))
-    check(ver, "adapters: only the adapters of the clients in use (all before the first setup check)",
-          picked == [(None, None), ("qBittorrent", "SABnzbd"), ("qBittorrent", "SABnzbd")], f"{picked}")
+    check(ver, "adapters: only the adapters the setup check found in use (none before it got through)",
+          picked == expected, f"{picked}")
 
     # make_apis builds an adapter for every entry in CLIENTS
     class Extra:
         kind, name = "torrent", "Extra"
 
         @classmethod
-        def create(cls):
-            return cls()
+        def create(cls, options=None):
+            x = cls()
+            x.options = options
+            return x
     settings = os.path.join(WORK, ver + "-seerr-clients.json")
     with open(settings, "w") as f:
         json.dump({"sonarr": [{"isDefault": True, "hostname": "h", "port": 1, "apiKey": "k"}], "radarr": [],
                    "main": {"apiKey": "k"}, "jellyfin": {"apiKey": "k"}}, f)
     real_settings, aw.SEERR_SETTINGS = aw.SEERR_SETTINGS, settings
+    real_options = getattr(aw, "CLIENT_OPTIONS", None)
+    aw.CLIENT_OPTIONS = {"Extra": {"url": "http://x"}}
     aw.CLIENTS["Extra"] = Extra
     try:
         A2, err, _ = run_quiet(aw.real_make_apis)
     finally:
-        aw.SEERR_SETTINGS = real_settings
+        aw.SEERR_SETTINGS, aw.CLIENT_OPTIONS = real_settings, real_options
         aw.CLIENTS.pop("Extra")
     check(ver, "adapters: make_apis builds every adapter listed in CLIENTS",
           err is None and isinstance(A2["clients"].get("Extra"), Extra) and "QBittorrent" in A2["clients"], f"err={err!r}")
+    check(ver, "adapters: an adapter gets its [clients.<name>] settings",
+          err is None and A2["clients"]["Extra"].options == {"url": "http://x"},
+          f"err={err!r} options={getattr(A2['clients'].get('Extra') if A2 else None, 'options', None)}")
 
     # another torrent client is one class: its torrents (qBittorrent's shape) and delete() are used
     class Other:
@@ -1533,6 +1662,130 @@ def t_review9(aw, ver):
 
 
 # ------------------------------------------------------------------ window (fixes 3, 5, 9)
+def t_plugins(aw, ver):
+    """Adapters other packages add: found through entry points, set up in [clients.<name>]."""
+    if not hasattr(aw, "available"):
+        return check(ver, "plugins: adapters from other packages (entry points)", False, "no clients.available")
+    mod = aw._where["available"]          # (the clients module: its `metadata` is replaced below)
+
+    class Adapter:                         # the methods every adapter has
+        def begin_check(self): pass
+        def covers(self, client): return True
+        def check(self, label, cfg, cat, problems): pass
+
+    class Plugin(Adapter):
+        kind, name, partial_suffix = "torrent", "Transmission", ".part"
+        def torrents(self): return []
+        def files(self, h): return []
+        def delete(self, hashes): pass
+        def resume(self, h): pass
+
+        @classmethod
+        def create(cls, options):
+            x = cls()
+            x.options = options
+            return x
+
+    class Failing(Adapter):
+        kind, name = "usenet", "Failing"
+        def leftovers(self, folders): return []
+
+        @classmethod
+        def create(cls, options):
+            raise KeyError("url")
+
+    class Incomplete(Adapter):             # a torrent adapter without delete(), name and partial_suffix
+        kind = "torrent"
+        def torrents(self): return []
+        def files(self, h): return []
+        def resume(self, h): pass
+
+        @classmethod
+        def create(cls, options):
+            return cls()
+
+    class EP:
+        def __init__(self, name, value, obj=None, error=None):
+            self.name, self.value, self.obj, self.error = name, value, obj, error
+
+        def load(self):
+            if self.error:
+                raise self.error
+            return self.obj
+
+    eps = [EP("Transmission", "windarr_transmission:Transmission", Plugin),
+           EP("QBittorrent", "other:QB", object),          # a built-in's name: the built-in stays
+           EP("Broken", "broken:Adapter", error=ImportError("No module named 'broken'")),
+           EP("NotOne", "notone:thing", object),
+           EP("Half", "half:Half", Incomplete),
+           EP("Failing", "failing:Failing", Failing)]
+
+    class Metadata:
+        @staticmethod
+        def entry_points(group):
+            return eps if group == "windarr.clients" else []
+    names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "SAB_INI", "NTFY_URL", "SHARED_VOLUME",
+             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
+             "EST_PER_MIN", "EST_PER_MIN_DEFAULT", "CLIENT_OPTIONS", "log", "notify")
+    saved = {k: getattr(aw, k) for k in names}
+    real_metadata, mod.metadata = mod.metadata, Metadata
+    logged = []
+    aw.log = lambda msg, dry=False: logged.append(msg)
+    pushed = []
+    aw.notify = lambda title, body: pushed.append(body)
+    try:
+        found, broken = aw.available()
+        check(ver, "plugins: an installed adapter is found, a built-in's name stays built-in, one that can't be "
+                   "loaded, isn't an adapter or lacks a method is left out",
+              found.get("Transmission") is Plugin and found.get("QBittorrent") is aw.CLIENTS["QBittorrent"]
+              and sorted(broken) == ["Broken", "Half", "NotOne"] and "Broken" not in found and not logged
+              and "delete, name, partial_suffix" in broken["Half"], f"found={found} broken={broken} logged={logged}")
+        built, problems = aw.build({"Transmission": {"url": "u"}, "Transmision": {"url": "u"}})
+        check(ver, "plugins: build() gives each adapter its settings; one whose create() fails, and settings no "
+                   "installed adapter is for (a typo), are problems, not a crash",
+              built["Transmission"].options == {"url": "u"} and "QBittorrent" in built and "Failing" not in built
+              and sorted(problems) == ["Broken", "Failing", "Half", "NotOne", "Transmision"]
+              and "KeyError" in problems["Failing"], f"built={built} problems={problems}")
+        st = {}
+        aw.report(st, problems, False)
+        first = (list(logged), list(pushed))
+        aw.report(st, problems, False)
+        again = (len(logged), len(pushed))
+        aw.report(st, {}, False)
+        check(ver, "plugins: an adapter problem is logged and pushed once, and forgotten once it's gone",
+              len(first[0]) == 5 and len(first[1]) == 5 and again == (5, 5) and "adapter_problems" not in st,
+              f"first={first} again={again} st={st}")
+        logged.clear()
+        pushed.clear()
+        path = os.path.join(WORK, ver + "-plugin-config.toml")
+
+        def load(extra):
+            with open(path, "w") as f:
+                f.write('[users.x]\nvolume = "/Volumes/X"\ndownloads = "/Volumes/X/Downloads"\njellyfin_user = "x"\n'
+                        'seerr_id = 4\n[seerr]\nsettings = "s"\n' + extra)
+            return run_quiet(aw.real_load_config, path)[1]
+        err = load('[clients.Transmission]\nurl = "http://localhost:9091"\n')
+        check(ver, "plugins: [clients.<name>] holds that adapter's settings",
+              err is None and aw.CLIENT_OPTIONS == {"Transmission": {"url": "http://localhost:9091"}},
+              f"err={err!r} options={aw.CLIENT_OPTIONS}")
+        err = load('[clients.Transmision]\nurl = "x"\n[clients.Broken]\nurl = "x"\n')
+        check(ver, "plugins: [clients.<name>] for an adapter that isn't there or can't be loaded doesn't stop "
+                   "windarr (build() reports it)", err is None and sorted(aw.CLIENT_OPTIONS) == ["Broken", "Transmision"],
+              f"err={err!r}")
+        err = load('[clients.QBittorrent]\nurl = "x"\n')
+        check(ver, "plugins: a built-in adapter's settings stay in its own section",
+              isinstance(err, aw.ConfigError) and "[qbittorrent]" in str(err), f"err={err!r}")
+        err = load('[clients]\nurl = "x"\n')
+        check(ver, "plugins: [clients] without an adapter's name is refused", isinstance(err, aw.ConfigError), f"err={err!r}")
+        err = load('')
+        check(ver, "plugins: without [clients], no adapter settings", err is None and aw.CLIENT_OPTIONS == {},
+              f"err={err!r} options={aw.CLIENT_OPTIONS}")
+    finally:
+        mod.metadata = real_metadata
+        for k, v in saved.items():
+            setattr(aw, k, v)
+
+
 def window_setup(aw, ver, name, free, queue, searched, eps_spec):
     vol = os.path.join(WORK, ver, name) + "/"
     os.makedirs(vol + "Series/S", exist_ok=True)
@@ -1703,7 +1956,7 @@ def t_jf(aw, ver):
 
 
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_review9, t_window, t_jf)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_review9, t_window, t_jf)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")

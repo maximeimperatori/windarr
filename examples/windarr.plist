@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Replace YOU with your user name (and the Python path if yours differs), save as
+<!-- Runs windarr every minute, through notify-on-fail (a push when a run fails; see that file).
+     Replace YOU with your user name (and the paths, if windarr or notify-on-fail are elsewhere:
+     `command -v windarr` shows where pipx put it), save as
      ~/Library/LaunchAgents/org.example.windarr.plist, then:
      launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.example.windarr.plist -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -18,8 +20,6 @@
 	<array>
 		<string>/Users/YOU/.local/bin/notify-on-fail</string>
 		<string>windarr</string>
-		<string>/opt/homebrew/bin/python3</string>
-		<string>-I</string>
 		<string>/Users/YOU/.local/bin/windarr</string>
 	</array>
 	<key>RunAtLoad</key>

@@ -1,0 +1,678 @@
+"""Downloads: queues and history, cleanup, re-grabs Sonarr/Radarr won't import, imports they refuse for free space, in-flight space, downloads in the wrong place."""
+
+import os
+import shutil
+import time
+from datetime import datetime, timezone
+from . import settings, util, apps
+
+
+def movie_lookup_interval(m):
+    dates = [util.parse_ts(m.get(k)) for k in ("digitalRelease", "physicalRelease")]
+    dates = [x for x in dates if x] or [x for x in [util.parse_ts(m.get("inCinemas"))] if x]
+    released = min(dates) if dates else None
+    recent = released and (datetime.now(timezone.utc) - released).days < settings.MOVIE_NEW_DAYS
+    return settings.MOVIE_LOOKUP_NEW if recent else settings.MOVIE_LOOKUP_OLD
+
+
+def misplaced_downloads(d, st, dry):
+    """Whatever the client: a download for a user's title that isn't in their download folders
+    (its import would be a copy, on someone else's volume). Pushed once per download, not a setup
+    problem: one download can land there without the setup being wrong (a title moved to another
+    user while it was downloading), and windarr can't move it."""
+    seen = st.get("misplaced_seen")
+    seen = seen if isinstance(seen, dict) else {}
+    now = time.time()
+    path_of = {s["id"]: s.get("path") for s in d["series"]}
+    msgs = []
+    for q in d["queue"] + d["rqueue"]:
+        dl, out = (q.get("downloadId") or "").upper(), q.get("outputPath")
+        owner = util.owner_of(path_of.get(q.get("seriesId")) or (q.get("movie") or {}).get("path"))
+        if not dl or q.get("ghost") or not owner or not out:
+            continue
+        if not util.in_folders(out, settings.USERS[owner]["downloads"]) and dl not in seen:
+            seen[dl] = int(now)
+            msgs.append(f"{q.get('title', dl)[:70]} is for {owner} but downloads to {out[:80]}, outside their "
+                        f"download folders: its import would be a copy, on another volume. Check which folder "
+                        f"that client gives {owner}'s downloads.")
+    st["misplaced_seen"] = {k: v for k, v in seen.items() if now - v < 7 * 86400}   # (a week: not again on a blip)
+    for m in msgs:
+        util.log(m, dry)
+    if msgs and not dry:
+        util.notify("windarr: a download is in the wrong place", "\n".join(msgs))
+
+
+def stuck_regrabs(A, d, st, dry, which=("sonarr", "radarr")):
+    """For torrent clients without an adapter: re-grabs Sonarr/Radarr won't import, found from
+    their history alone, and pushed once each with what to do. They remember every download id
+    they've imported (until they restart), so a torrent of the same release grabbed again is never
+    queued or imported. Here: a grab sent to a torrent client without an adapter
+    (st["torrent_clients_without_adapter"], by the name it has in Sonarr/Radarr) that their queue
+    doesn't show REGRAB_PING_AFTER later (time for it to finish), of a download id they imported
+    before, for an episode or movie still waiting for it (regrab_needed). (A client with an adapter
+    is the windows' job: add_ghost_downloads, cleanup_downloads.) Each grab is judged once (st["stuck_seen"], by download
+    id and grab time: the same release grabbed again later is judged again). A history that
+    can't be read is tried again next run."""
+    seen = st.setdefault("stuck_seen", {})
+    now = time.time()
+    for k in [k for k, ts in seen.items() if now - ts > settings.GRAB_PROTECT + 86400]:
+        seen.pop(k)
+    queued, judged = tracked_hashes(d), set()
+    clients = set(st.get("torrent_clients_without_adapter") or [])
+    msgs = []
+    for app in which:
+        if A.get(app) is None:
+            continue
+        for g in A[app].get("/history/since", date=util.utc_iso(now - settings.GRAB_PROTECT - settings.REGRAB_PING_AFTER), eventType=1):
+            h, when = (g.get("downloadId") or "").upper(), util.parse_ts(g.get("date"))
+            key = f"{app}:{h}:{g.get('date')}"
+            if f"{app}:{(g.get('data') or {}).get('downloadClientName')}" not in clients:
+                continue                   # another client's (usenet, or one with an adapter)
+            if not h or h in queued or (app, h) in judged or key in seen or when is None \
+                    or now - when.timestamp() < settings.REGRAB_PING_AFTER:
+                continue
+            try:
+                recs = download_history(A, d, app, h)
+            except (RuntimeError, util.Outage):
+                continue                   # (noted for run()'s alert; tried again next run)
+            judged.add((app, h))
+            grabs = grab_run(A, d, app, h)
+            for r in grabs + [g]:          # (a pack's grab has a record per episode, each its own date)
+                seen[f"{app}:{h}:{r.get('date')}"] = int(now)
+            imported_before = any(r.get("eventType") == "downloadFolderImported" for r in recs)
+            if not grabs or not imported_before or not regrab_needed(A, d, app, grabs):
+                continue                   # imported since, a first grab, or nothing waits for it
+            name = app.capitalize()
+            msgs.append(f"{name} grabbed {(g.get('sourceTitle') or h)[:80]} again after importing that same "
+                        f"release before, so it won't import it by itself (it remembers imported downloads "
+                        f"until it restarts). Once it has finished, import it with {name}'s Manual Import, "
+                        f"or remove it in the client.")
+    for m in msgs:
+        util.log(m, dry)
+    if msgs and not dry:
+        util.notify("windarr: a download won't be imported", "\n".join(msgs))
+
+
+def torrents(A, d):
+    """The torrent adapter's torrent list, fetched once per run; None while it's unreachable, or when
+    there's no adapter for the torrent client in use (A["torrent"] is None: the torrent extras are off)."""
+    if "_torrents" not in d and A.get("torrent") is None:
+        d["_torrents"] = None
+    if "_torrents" not in d:
+        try:
+            d["_torrents"] = A["torrent"].torrents()
+        except util.Outage:
+            d["_torrents"] = None
+    return d["_torrents"]
+
+
+def torrent_files(A, d, h):
+    cache = d.setdefault("_tfiles", {})
+    if h not in cache:
+        cache[h] = A["torrent"].files(h)
+    return cache[h]
+
+
+def tracked_hashes(d):
+    """Download hashes a queue tracks (Sonarr's, Radarr's, and the ghosts added to Sonarr's)."""
+    return {(q.get("downloadId") or "").upper() for q in d["queue"] + d["rqueue"]}
+
+
+def is_media(name, size=None, largest=None):
+    """A video file Sonarr/Radarr would import (not a sample, .nfo, subtitle, artwork, ...). With
+    sizes, a file named like a sample is one only if it's also small (under a tenth of the torrent's
+    largest video): an episode titled "Sample" ("Show.S01E05.Sample.mkv") stays an episode."""
+    if not name.lower().endswith(settings.MEDIA_EXT):
+        return False
+    if not settings.SAMPLE_RE.search(name):
+        return True
+    return size is not None and largest is not None and size >= largest / 10
+
+
+def torrent_links(A, d, t, media_only=False):
+    """(highest and lowest hardlink count, bytes on disk, a file is missing) over a torrent's files;
+    files set to "do not download" in qBittorrent are never on disk and don't count. media_only:
+    only its video files (what an import links into the library)."""
+    hi, lo, size, missing = 0, None, 0, False
+    files = torrent_files(A, d, t["hash"])
+    largest = max((f.get("size") or 0 for f in files if f["name"].lower().endswith(settings.MEDIA_EXT)), default=0)
+    for f in files:
+        if f.get("priority", 1) == 0 or (media_only and not is_media(f["name"], f.get("size"), largest)):
+            continue
+        try:
+            sb = os.lstat(os.path.join(t["save_path"], f["name"]))
+        except FileNotFoundError:
+            missing = True
+            continue
+        hi, lo = max(hi, sb.st_nlink), sb.st_nlink if lo is None else min(lo, sb.st_nlink)
+        size += sb.st_blocks * 512
+    return hi, lo or 0, size, missing
+
+
+def download_history(A, d, app, h):
+    """An app's whole history for download `h`, newest first. Fetched once per run, in one request
+    (a big pack grabbed a few times has hundreds of records, many with the same date: paging by
+    date wouldn't be stable). Raises RuntimeError/Outage when the history can't be read (not cached:
+    tried again, except after a timeout: that app isn't asked again this run);
+    d["_lookup_ok"] / d["_lookup_error"] (the run's first error) feed run()'s alert."""
+    cache = d.setdefault("_history", {})
+    key = (app, h.upper())
+    if key not in cache:
+        if app in d.get("_hist_down", ()):
+            raise util.Outage(f"{app} history didn't answer earlier in this run")
+        try:
+            cache[key] = A[app].get("/history", timeout=90, downloadId=h.upper(), pageSize=2000, sortKey="date",
+                                    sortDirection="descending")["records"]
+        except (RuntimeError, util.Outage) as e:
+            d.setdefault("_lookup_error", f"{app} history: {e}"[:200])
+            if isinstance(e, util.Outage):      # a hanging app would cost 90 s per torrent
+                d.setdefault("_hist_down", set()).add(app)
+            raise
+        d["_lookup_ok"] = True
+    return cache[key]
+
+
+def grab_run(A, d, app, h):
+    """The grabs at the top of an app's history for download `h`: newest first, back to its newest
+    other event (one record per episode; re-grabs of the same release repeat them). Raises like
+    download_history."""
+    recs = download_history(A, d, app, h)
+    other = next((i for i, r in enumerate(recs) if r.get("eventType") != "grabbed"), None)
+    return recs if other is None else recs[:other]
+
+
+def regrab_needed(A, d, app, grabs):
+    """Of a download's latest grabs, the ones still waiting for their episode or movie: it's still
+    in Sonarr/Radarr, has no file on disk (they notice a deleted one only at their next rescan) and
+    no other download queued for it."""
+    if "_wait_ctx" not in d:      # the same for every download of the run
+        d["_wait_ctx"] = {"real_eps": {q.get("episodeId") for q in d["queue"] if not q.get("ghost")},
+                          "real_movies": {q.get("movieId") for q in d["rqueue"]},
+                          "movie_of": {m["id"]: m for m in d["movies"]},
+                          "series_ids": {s["id"] for s in d["series"]}}
+    ctx = d["_wait_ctx"]
+    if app == "sonarr":
+        return [r for r in grabs if r.get("episodeId") and r.get("seriesId") in ctx["series_ids"]
+                and r["episodeId"] not in ctx["real_eps"] and r["episodeId"] not in apps.eps_on_disk(A, d, r["seriesId"])]
+    return [r for r in grabs if r.get("movieId") in ctx["movie_of"] and r["movieId"] not in ctx["real_movies"]
+            and not apps.movie_on_disk(ctx["movie_of"][r["movieId"]])]
+
+
+def waiting_grab(A, d, h, managed=frozenset(), kept=frozenset()):
+    """Is download `h` a Sonarr/Radarr grab still waiting for an import? A re-grab of a release the
+    app imported once before: it remembers those until it restarts and never queues or imports them
+    again. Yes when its newest events are grabs, the first of them less than GRAB_PROTECT ago (more
+    re-grabs of the same release don't restart the clock), for an episode or movie that has no file
+    on disk (Sonarr/Radarr notice a deleted one only at their next rescan) and no other download
+    queued, and, in a series a window manages (`managed`), that the window still wants (monitored,
+    or `kept`: as add_ghost_downloads sees it) or that someone picked by hand (Sonarr's interactive
+    search: a re-grab to rewatch something is for an episode Sonarr unmonitored when its file
+    went). Elsewhere (no-window series) any such episode counts.
+    Returns that app's name, "" if not, None when that can't be told (a failed lookup is noted in
+    d["_lookup_error"]: run() pushes when that keeps happening)."""
+    for app in ("sonarr", "radarr"):
+        if A.get(app) is None:
+            continue
+        try:
+            grabs = grab_run(A, d, app, h)
+            first = util.parse_ts(grabs[-1].get("date")) if grabs else None
+            if first is None or time.time() - first.timestamp() >= settings.GRAB_PROTECT:
+                continue          # no recent grab (one without a date counts as old)
+            # (a series or movie that's no longer in Sonarr/Radarr has nothing to import into)
+            needed = regrab_needed(A, d, app, grabs)
+            if app == "sonarr":
+                needed = [r for r in needed
+                          if r["seriesId"] not in managed or r["episodeId"] in kept
+                          or (r.get("data") or {}).get("releaseSource") == "InteractiveSearch"
+                          or (apps.ep_map(A, d, r["seriesId"]).get(r["episodeId"]) or {}).get("monitored")]
+        except (RuntimeError, util.Outage) as e:   # (a timeout counts too: it keeps the torrent just the same)
+            d.setdefault("_lookup_error", f"{app}: {e}"[:200])
+            return None
+        if needed:
+            return app
+    return ""
+
+
+def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset(), folders=()):
+    """Free space from download leftovers on a volume: finished torrents whose files are no longer
+    hardlinked into the library (watched and deleted by Media Cleaner, or never imported) and old
+    _FAILED_ SABnzbd folders (in `folders`, the user's download folders, or one level down). Only torrents in `categories`: the qBittorrent categories Sonarr and
+    Radarr download into (arr_categories), never manual or Prowlarr ones; None (not known yet): no
+    torrent is touched. A torrent that's a re-grab still waiting for its import (waiting_grab) is
+    kept: a push once it has been finished for REGRAB_PING_AFTER, removed once its grab is
+    GRAB_PROTECT old. One that can't be told is kept too. Returns bytes freed."""
+    freed = 0
+    if not os.path.ismount(vol.rstrip("/")):
+        return 0                      # volume gone: its torrents' files would all look "missing"
+    tracked = tracked_hashes(d)
+    ghosts_done, kept = st.get("ghosts_done", {}), util.kept_ids(st)
+    pinged = st.setdefault("regrab_pinged", {})
+    gone, msgs = [], []
+    ts = torrents(A, d)
+    for t in ts or []:                 # qBittorrent unreachable: nothing to clean up this run
+        if not (t.get("content_path") or "").startswith(vol) or t.get("progress", 0) < 1:
+            continue
+        if categories is None or t.get("category") not in categories:
+            continue
+        if t.get("state") in settings.UNSETTLED:
+            continue
+        if t["hash"].upper() in tracked or time.time() - (t.get("completion_on") or 0) < settings.ORPHAN_AGE:
+            continue
+        links, _, size, missing = torrent_links(A, d, t)
+        if missing or links != 1:      # a missing file: can't verify it, leave the torrent alone
+            continue
+        h = t["hash"].upper()
+        # a ghost we imported or gave up on is settled (an import by its files leaves the grab newest)
+        app = "" if h in ghosts_done else waiting_grab(A, d, h, managed, kept)
+        if app is None:
+            continue                   # can't tell whether it still waits for its import: keep it
+        if app:
+            if time.time() - (t.get("completion_on") or 0) > settings.REGRAB_PING_AFTER and h not in pinged:
+                msgs.append(f"{app.capitalize()} grabbed {t['name'][:80]} again after importing it once "
+                            f"before, so it won't import it by itself. Import it by hand with "
+                            f"{app.capitalize()}'s Manual Import; windarr removes it "
+                            f"{settings.GRAB_PROTECT // 86400} days after the grab otherwise.")
+                pinged[h] = int(time.time())
+            continue
+        gone.append((t, size))
+    if ts is not None:                 # forget pushes for torrents qBittorrent no longer has
+        present = {t["hash"].upper() for t in ts}
+        for h in [h for h in pinged if h not in present]:
+            pinged.pop(h)
+    for m in msgs:
+        util.log(f"{label}: {m}", dry)
+    if msgs and not dry:
+        util.notify("windarr: download won't be imported", "\n".join(msgs))
+    if gone:
+        freed += sum(s for _, s in gone)
+        util.log(f"{label}: remove finished torrents that aren't in the library ({freed / 1e9:.1f} GB): "
+            + "; ".join(t["name"][:70] for t, _ in gone), dry)
+        if not dry:
+            A["torrent"].delete([t["hash"] for t, _ in gone])
+            deleted = {t["hash"] for t, _ in gone}
+            d["_torrents"] = [t for t in d["_torrents"] if t["hash"] not in deleted]
+    for p in A["usenet"].leftovers(folders) if A.get("usenet") else []:   # failed usenet jobs
+        size = util.tree_bytes(p)
+        util.log(f"{label}: remove failed {A['usenet'].name} leftover {os.path.basename(p)[8:70]} ({size / 1e9:.1f} GB)", dry)
+        if not dry:
+            shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+        freed += size
+    return freed
+
+
+def movie_lookup(A, m, dry, label):
+    """Ask Radarr which releases exist for a movie (interactive search, no grab). Returns the size
+    of its preferred release that is either allowed now or rejected only for lack of disk space;
+    size 0 when there's nothing usable, so no space gets reserved for it."""
+    now = time.time()
+    try:
+        rel = A["radarr"].call("GET", "/release", {"movieId": m["id"]}, timeout=180) or []
+    except (util.Outage, RuntimeError) as e:
+        util.log(f"{label}: release lookup for {m['title']} failed ({e}), retrying in an hour", dry)
+        return {"ts": now, "size": 0, "error": True}
+
+    ok = [r for r in rel if not r.get("rejected")]
+    tight = [r for r in rel if r.get("rejected") and space_only(r.get("rejections"))]
+    pick = (ok or tight or [None])[0]
+    if not pick:
+        util.log(f"{label}: no usable release for movie {m['title']} ({len(rel)} found), "
+            f"not reserving space; looking again in {movie_lookup_interval(m) / 86400:g} days", dry)
+        return {"ts": now, "size": 0}
+    return {"ts": now, "size": pick.get("size") or 0, "fits": bool(ok)}
+
+
+def space_only(msgs):
+    return bool(msgs) and all(("free space" in m.lower() or "disk space" in m.lower()) for m in msgs)
+
+
+def manual_import_files(A, app, folder, dl):
+    """Manual Import's candidates for a download, minus files rejected for anything but free space
+    (a hardlink/move on the same volume needs none), ready for the ManualImport command. dl=None:
+    look the folder up by its files alone."""
+    files = []
+    params = {"folder": folder, "filterExistingFiles": "false"}
+    if dl:
+        params["downloadId"] = dl
+    for it in A[app].get("/manualimport", **params):
+        if not space_only([r.get("reason", "") for r in it.get("rejections") or []]) and it.get("rejections"):
+            continue
+        f = {k: it.get(k) for k in ("path", "quality", "languages", "releaseGroup", "indexerFlags")}
+        if dl:
+            f["downloadId"] = dl
+        if app == "sonarr":
+            if not it.get("series") or not it.get("episodes"):
+                continue
+            f.update(seriesId=it["series"]["id"], episodeIds=[e["id"] for e in it["episodes"]],
+                     releaseType=it.get("releaseType"))
+        else:
+            if not it.get("movie"):
+                continue
+            f["movieId"] = it["movie"]["id"]
+        files.append(f)
+    return files
+
+
+def add_ghost_downloads(A, d, st, vol, mine):
+    """Sonarr keeps every download hash it imported marked "imported" in memory (until it restarts),
+    so a release grabbed again (an episode whose file was deleted to make room came back into the
+    window) never shows in its queue and is never imported. Add such "ghost" downloads on `vol` to
+    d["queue"] as queue-like records (one per episode, trackedDownloadState "ghost"): the window
+    then counts their space, unblock_imports imports them once finished, and remove_download()
+    removes them through qBittorrent. A ghost: a torrent on the volume that no queue tracks, isn't
+    hardlinked into the library (not all of its video files), and whose newest
+    Sonarr history event is a grab for one of this user's series, for episodes no real queued
+    download is for. A ghost we imported (all its video files in the library now, or every
+    episode it was grabbed for that the window still wants has a file on disk) or gave up on is
+    remembered (ghosts_done): an import we ran by hand leaves Sonarr's newest event for the hash a
+    grab, so it would look like a ghost again once its library copy is deleted. Returns True when a
+    history lookup timed out (the window then waits a run: it can't see every ghost)."""
+    ts = torrents(A, d)
+    if not ts or A.get("sonarr") is None:
+        return
+    known, done = st.setdefault("ghosts", {}), st.setdefault("ghosts_done", {})
+    present = {t["hash"].upper() for t in ts}
+    for lst in (known, done):              # forget hashes qBittorrent no longer has
+        for h in [h for h in lst if h not in present]:
+            lst.pop(h)
+    tracked = tracked_hashes(d)
+    real_eps = {q.get("episodeId") for q in d["queue"] if not q.get("ghost")}
+    sids = {s["id"] for s in mine}
+    now = time.time()
+    kept = util.kept_ids(st)                    # deferred or upgrades paused: unmonitored, still wanted
+    unsure = False
+
+    def lacking(grabs):
+        """Grabbed episodes the window still wants (monitored, or kept) that have no file on disk."""
+        mon = {e["id"] for sid in {r["seriesId"] for r in grabs} for e in apps.episodes(A, d, sid) if e["monitored"]}
+        return [r for r in grabs if (r["episodeId"] in mon or r["episodeId"] in kept)
+                and r["episodeId"] not in apps.eps_on_disk(A, d, r["seriesId"])]
+
+    for t in ts:
+        h = t["hash"].upper()
+        if h in tracked or h in done or not (t.get("content_path") or "").startswith(vol):
+            continue
+        if t.get("state") in settings.UNSETTLED:
+            continue
+        finished = t.get("progress", 0) >= 1
+        if finished:
+            _, lowest, _, missing = torrent_links(A, d, t, media_only=True)
+            if lowest > 1 and not missing:
+                # every video file is in the library (samples by name and size, see is_media):
+                # an imported download, seeding; a known ghost we imported (also when its grab named
+                # an episode the pack lacks). No history lookup needed
+                if h in known:
+                    done[h] = int(now)
+                    known.pop(h)
+                continue
+        try:
+            grabs = grab_run(A, d, "sonarr", h)
+        except RuntimeError:
+            continue                        # can't tell: not a ghost this run
+        except util.Outage:
+            unsure = True                   # a timeout: the window can't trust its picture this run
+            continue
+        mine_grabs = [r for r in grabs if r.get("seriesId") in sids and r.get("episodeId")]
+        if not grabs or (finished and mine_grabs and not lacking(mine_grabs)):
+            # settled: its newest event isn't a grab any more (imported by its download id, failed),
+            # or every episode it was grabbed for that the window still wants has a file on disk
+            # (whatever of it isn't linked doesn't matter: .nfo files, samples, extras, episodes whose
+            # library file is another release, watched ones). Known: a ghost we imported. Not known:
+            # a re-grab with nothing left to import (cleanup decides). Grabs for a series that left
+            # this window (e.g. tagged no-window) aren't settled here: below
+            if h in known:
+                done[h] = int(now)
+                known.pop(h)
+            continue
+        per_ep = {r["episodeId"]: r for r in mine_grabs if r["episodeId"] not in real_eps}
+        if not per_ep:
+            # not (or no longer) a ghost of this window: its series left it, or real downloads cover
+            # its episodes. Forget it (a later sighting starts with fresh tries); cleanup decides
+            known.pop(h, None)
+            continue
+        known.setdefault(h, {"tries": 0})
+        for r in per_ep.values():           # one record per episode (re-grabs repeat the same episodes)
+            d["queue"].append({
+                "id": f"ghost:{h}", "ghost": True, "downloadId": h, "seriesId": r["seriesId"],
+                "episodeId": r["episodeId"], "size": t.get("size") or 0, "sizeleft": t.get("amount_left") or 0,
+                "title": t["name"], "protocol": "torrent", "status": "ghost", "grabId": grabs[0]["id"],
+                "releaseSource": (grabs[0].get("data") or {}).get("releaseSource"),
+                "grabbedAt": (util.parse_ts(grabs[-1].get("date")) or datetime.now(timezone.utc)).timestamp(),
+                "young": now - (t.get("added_on") or 0) < settings.GHOST_MIN_AGE,
+                "trackedDownloadState": "ghost", "outputPath": t.get("content_path")})
+    return unsure
+
+
+def remove_download(A, d, q, label, blocklist=False):
+    """Remove a queued download (with its files): through Sonarr's queue (told not to search a
+    replacement), or for a ghost straight from qBittorrent, its grab marked failed first when
+    `blocklist` (fail_grab: its queue doesn't track it). A young ghost is left for the next run.
+    Returns whether Sonarr searches its (monitored) episodes itself: True for a blocklisted ghost
+    with Redownload Failed on, None when it can't be blocklisted any more (removed anyway), RETRY
+    when that failed for now (not removed: the next run tries again), False otherwise (our own
+    search must run)."""
+    if q.get("ghost"):
+        if q.get("young"):
+            return False    # may be a grab Sonarr's queue doesn't show yet: next run decides
+        res = fail_grab(A, d, q, label) if blocklist else False
+        if res == RETRY:
+            return RETRY
+        A["torrent"].delete([q["downloadId"]])
+        return res
+    dequeue(A["sonarr"], q["id"], blocklist)
+    return False
+
+
+def research_marks(st, eids, sonarr_searches, monitored=frozenset()):
+    """After removing a download, its episodes that are still wanted: our own search runs again
+    (marks cleared), except for monitored ones Sonarr searches itself (sonarr_searches True: its
+    search skips unmonitored ones), and for all of them when the release couldn't be blocklisted
+    (None: a search would just grab it again). Those are marked searched: no search of ours, only
+    the season-pack lookup later if they stay missing. Returns the ones marked."""
+    searched, season_searched = st.setdefault("searched", {}), st.setdefault("season_searched", {})
+    marked = set()
+    for e in eids:
+        season_searched.pop(str(e), None)
+        if sonarr_searches is None or (sonarr_searches is True and e in monitored):
+            searched[str(e)] = time.time()
+            marked.add(e)
+        else:
+            searched.pop(str(e), None)
+    return marked
+
+
+def unblock_imports(A, d, st, vol, dry, label):
+    """Sonarr/Radarr refuse an import when the volume has less free space than the file, even for
+    a hardlink or a move within the same volume, which needs no space. For the user's downloads
+    that sit on their volume and are blocked only by that check, run the import via Manual Import."""
+    tried = st.setdefault("manual_import", {})
+    path_of = {s["id"]: s["path"] for s in d["series"]}
+    live = set()
+    for app, recs in (("sonarr", d["queue"]), ("radarr", d["rqueue"])):
+        done = set()
+        for q in recs:
+            dl = q.get("downloadId")
+            live.add(dl)
+            target = path_of.get(q.get("seriesId"), "") if app == "sonarr" else \
+                ((q.get("movie") or {}).get("path") or "")
+            if not dl or dl in done or not target.startswith(vol) or \
+                    not (q.get("outputPath") or "").startswith(vol):
+                continue
+            done.add(dl)
+            msgs = [m for sm in q.get("statusMessages") or [] for m in sm.get("messages") or []]
+            if q.get("ghost"):
+                # finished, and the window wants it (monitored): Sonarr won't import it by itself
+                wanted = {r.get("episodeId") for r in recs if r.get("downloadId") == dl}
+                if q.get("sizeleft") or q.get("young") or not any(e["id"] in wanted and e["monitored"]
+                                                for e in apps.episodes(A, d, q["seriesId"])):
+                    continue
+            elif q.get("trackedDownloadState") not in ("importPending", "importBlocked") or not space_only(msgs):
+                continue
+            if time.time() - tried.get(dl, 0) < 1800:
+                continue
+            tried[dl] = time.time()
+            if q.get("ghost"):
+                g = st.setdefault("ghosts", {}).setdefault(dl, {"tries": 0})
+                if g["tries"] >= settings.GHOST_TRIES:
+                    give_up_ghost(A, d, st, q, [r for r in recs if r.get("downloadId") == dl], dry, label)
+                    continue
+                g["tries"] += 1
+            try:
+                # a ghost's hash can come back empty (Sonarr thinks it's imported): by its files then
+                files = manual_import_files(A, app, q["outputPath"], dl) or \
+                    (manual_import_files(A, app, q["outputPath"], None) if q.get("ghost") else [])
+            except (RuntimeError, util.Outage) as e:
+                util.log(f"{label}: manual import lookup for {q.get('title', dl)[:60]} failed, retrying in "
+                    f"30 min: {str(e)[:150]}", dry)
+                continue
+            if files:
+                why = "Sonarr grabbed it again after importing it once, so it won't import it by itself" \
+                    if q.get("ghost") else \
+                    f"{app.capitalize()} blocked it only for free space; it's a hardlink/move on the same volume"
+                util.log(f"{label}: import {q.get('title', dl)[:70]} ({why})", dry)
+                if not dry:
+                    A[app].call("POST", "/command", body={"name": "ManualImport", "files": files,
+                                                          "importMode": "copy" if q.get("ghost") else "auto"})
+    live |= set(st.get("ghosts", {}))   # a later user's ghosts join d["queue"] only in their window
+    for dl in list(tried):
+        if dl not in live:
+            tried.pop(dl)
+
+
+RETRY = "retry"    # fail_grab/remove_download: didn't work for now, the next run tries again
+
+
+def fail_grab(A, d, q, label):
+    """Mark a ghost's grab failed in Sonarr: it blocklists that release, so the next search picks
+    another one (its queue doesn't track a ghost, so DELETE /queue can't blocklist it). Returns
+    whether Sonarr then searches the grab's (monitored) episodes itself: its Redownload Failed
+    settings (read once per run; unreadable: assumed off, at worst our search duplicates Sonarr's),
+    the one for interactive searches if that's how it was grabbed. None when it can't be blocklisted:
+    its grab is gone from Sonarr's history, or the call has kept failing for GHOST_BLOCKLIST_GIVEUP
+    since the grab (the ghost is removed anyway); RETRY when the call failed for now."""
+    try:
+        A["sonarr"].call("POST", f"/history/failed/{q['grabId']}")
+    except (RuntimeError, util.Outage) as e:
+        gone = isinstance(e, RuntimeError) and "HTTP 404" in str(e)
+        stale = time.time() - (q.get("grabbedAt") or time.time()) > settings.GHOST_BLOCKLIST_GIVEUP
+        util.log(f"{label}:   (marking {q.get('title', '')[:50]} failed in Sonarr didn't work"
+            + (": its grab is gone, removing it anyway" if gone else
+               ": still failing a day after its grab, removing it anyway" if stale else ", trying again next run")
+            + f": {str(e)[:120]})")
+        return None if gone or stale else RETRY
+    if "_dl_config" not in d:
+        try:
+            d["_dl_config"] = A["sonarr"].get("/config/downloadclient")
+        except (RuntimeError, util.Outage):
+            d["_dl_config"] = {}
+    c = d["_dl_config"]
+    return bool(c.get("autoRedownloadFailed")) and (
+        q.get("releaseSource") != "InteractiveSearch" or bool(c.get("autoRedownloadFailedFromInteractiveSearch")))
+
+
+def give_up_ghost(A, d, st, q, recs, dry, label):
+    """A ghost download Manual Import won't take: mark its grab failed in Sonarr (it blocklists the
+    release, so the next search picks another one), remove it; its episodes get searched again."""
+    util.log(f"{label}: {q['title'][:70]} still not imported after {settings.GHOST_TRIES} tries: marking it failed in "
+        f"Sonarr (blocklisted) and removing it, so another release gets picked", dry)
+    if dry:
+        return
+    res = remove_download(A, d, q, label, blocklist=True)
+    if res == RETRY:
+        return                       # still a ghost: tried again after unblock_imports' 30-min wait
+    st.setdefault("ghosts_done", {})[q["downloadId"]] = int(time.time())
+    st.setdefault("ghosts", {}).pop(q["downloadId"], None)
+    eids = [r.get("episodeId") for r in recs if r.get("episodeId")]
+    mon = {e["id"] for e in apps.episodes(A, d, q["seriesId"]) if e.get("monitored")}
+    research_marks(st, eids, res, mon)
+
+
+def resume_errored(A, d, st, vol, free, dry, label, categories):
+    """Torrents that hit a full volume sit in qBittorrent's error state; resume them once
+    what's left of them fits. Only Sonarr's/Radarr's (`categories`, as in cleanup_downloads)."""
+    ts = torrents(A, d)
+    if ts is None:
+        return
+    tried = st.setdefault("resumed", {})
+    for t in ts:
+        if t.get("state") != "error" or not (t.get("content_path") or "").startswith(vol):
+            continue
+        if categories is None or t.get("category") not in categories:
+            continue
+        if free < (t.get("amount_left") or 0) + 1e9 or time.time() - tried.get(t["hash"], 0) < 900:
+            continue
+        util.log(f"{label}: resume torrent stuck in error: {t['name'][:70]}", dry)
+        if not dry:
+            A["torrent"].resume(t["hash"])
+        tried[t["hash"]] = time.time()
+    hashes = {t["hash"] for t in ts}
+    for h in list(tried):
+        if h not in hashes:
+            tried.pop(h)
+
+
+def inflight_bytes(A, d, vol):
+    """What downloads tracked by Sonarr/Radarr already occupy on the volume. Each queued download
+    is charged at its full size, so this part is added back to capacity. Anything else in
+    Downloads (seeding leftovers, failed jobs) isn't, so it counts as used space."""
+    tracked = {}
+    for q in d["queue"] + d["rqueue"]:
+        dl = (q.get("downloadId") or "").upper()
+        if dl:
+            tracked.setdefault(dl, q)
+    spath = {x["id"]: x.get("path") or "" for x in d["series"]}
+
+    def mine(q):
+        return (spath.get(q.get("seriesId")) or (q.get("movie") or {}).get("path") or "").startswith(vol)
+    total, done = 0, set()
+    ts = [] if A.get("torrent") is None else torrents(A, d)
+    if ts is None:
+        # without the torrent client's numbers, in-flight torrents would count as 0 bytes and the window
+        # would delete files and downloads to make room that isn't missing: stop this user's run
+        if any(q.get("protocol") == "torrent" and mine(q) for q in d["queue"] + d["rqueue"]):
+            raise util.Outage(f"{A['torrent'].name} unreachable: can't measure in-flight downloads")
+        ts = []
+    for t in ts:
+        h, content = t["hash"].upper(), t.get("content_path") or ""
+        if h not in tracked:
+            continue
+        done.add(h)                    # the adapter's: measured here, or on another volume (0 here)
+        if not content.startswith(vol):
+            continue
+        dpath = t.get("download_path") or ""
+        base = dpath if dpath and content.startswith(dpath) else t["save_path"]
+        for f in torrent_files(A, d, t["hash"]):
+            path = os.path.join(base, f["name"])
+            total += util.tree_bytes(path if os.path.exists(path) else path + A["torrent"].partial_suffix)
+    for dl, q in tracked.items():
+        out = q.get("outputPath") or ""
+        if dl in done:
+            continue
+        if q.get("protocol") == "usenet" and out.startswith(vol) and os.path.exists(out):
+            total += util.tree_bytes(out)          # unpacked onto the volume, waiting for import
+        elif q.get("protocol") == "torrent" and mine(q):
+            # a torrent the adapter doesn't list (no adapter for its client, or another instance):
+            # what Sonarr/Radarr report as downloaded so far
+            total += max(0, (q.get("size") or 0) - (q.get("sizeleft") or 0))
+    return total
+
+
+def delete_episode_file(S, file_id):
+    """DELETE an episode file; already gone (HTTP 404) is fine."""
+    try:
+        S.call("DELETE", f"/episodefile/{file_id}")
+    except RuntimeError as e:
+        if "HTTP 404" not in str(e):
+            raise
+
+
+def dequeue(S, qid, blocklist=False):
+    """Remove a download from Sonarr's queue and the download client (files too), without letting
+    Sonarr search a replacement right away; optionally blocklist the release."""
+    S.call("DELETE", f"/queue/{qid}", {"removeFromClient": "true", "blocklist": "true" if blocklist else "false",
+                                        "skipRedownload": "true"})
+
+
+def dl_key(q):
+    """A queue record's download: its downloadId, or for a release Sonarr holds back (delay
+    profile: pending, no downloadId yet) its own queue id. The keys of window()'s `downloads`."""
+    return q.get("downloadId") or q["id"]
