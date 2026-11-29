@@ -1,0 +1,4 @@
+# the source archive: the package and README/LICENSE/pyproject (included anyway), plus these
+include config.example.toml
+recursive-include examples *
+include tests/*.py

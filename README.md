@@ -57,7 +57,7 @@ alice: 120.0 GB free, 3.2 GB in Downloads, 0.0 GB other downloads queued; 140.0 
   (F on disk, Q queued, M missing; '-' = outside the window)
 ```
 
-The full rules are described at the top of [`src/windarr/cli.py`](src/windarr/cli.py).
+The full rules are described at the top of [`src/windarr/cli.py`](https://gitlab.com/mimperatori/windarr/-/blob/main/src/windarr/cli.py).
 
 ## What you need
 
@@ -82,12 +82,15 @@ The full rules are described at the top of [`src/windarr/cli.py`](src/windarr/cl
 ## Install
 
 ```
-pipx install git+https://gitlab.com/mimperatori/windarr.git
+pipx install windarr
 ```
 
 [pipx](https://pipx.pypa.io) puts windarr in its own environment and links the `windarr` command
-into `~/.local/bin`. To upgrade, use `pipx upgrade windarr`. You can also use plain pip:
-`python3 -m pip install --user git+https://gitlab.com/mimperatori/windarr.git`.
+into `~/.local/bin`. To upgrade, use `pipx upgrade windarr`. You can also install the latest
+code from the repository: `pipx install git+https://gitlab.com/mimperatori/windarr.git`.
+
+The source is on [GitLab](https://gitlab.com/mimperatori/windarr), with a mirror on
+[GitHub](https://github.com/maximeimperatori/windarr).
 
 ## Set up the other apps
 
@@ -125,8 +128,13 @@ hardlinked. That one doesn't stop it.
 
 ## Configure
 
-Copy [`config.example.toml`](config.example.toml) to `~/.config/windarr/config.toml` and fill it
-in. Every option is documented in that file. Only the users and Seerr's `settings.json` are
+Copy [`config.example.toml`](https://gitlab.com/mimperatori/windarr/-/blob/main/config.example.toml)
+to `~/.config/windarr/config.toml` and fill it in. Every option is documented in that file:
+
+```
+mkdir -p ~/.config/windarr
+curl -o ~/.config/windarr/config.toml https://gitlab.com/mimperatori/windarr/-/raw/main/config.example.toml
+``` Only the users and Seerr's `settings.json` are
 required:
 
 ```toml
@@ -166,22 +174,29 @@ Then run `windarr --dry-run` and read what it would do.
 windarr is meant to run every minute. A run prints only what it changes, so a log stays short.
 
 windarr pushes the problems it finds itself (see [Pushes](#pushes)).
-[`examples/notify-on-fail`](examples/notify-on-fail) is an optional safety net for when it can't.
+[`examples/notify-on-fail`](https://gitlab.com/mimperatori/windarr/-/blob/main/examples/notify-on-fail) is an optional safety net for when it can't.
 It's a wrapper that sends an ntfy push when a run exits with an error. windarr only does that
 when its own push didn't go out: it has no config, can't read it, has no working notifier, or
-crashed. To use it, copy it into `~/.local/bin` (`install -m 755 examples/notify-on-fail
-~/.local/bin/`) and put `NTFY_URL=https://ntfy.sh/<your-topic>` in
-`~/.config/notify-on-fail/config`. windarr then uses the same topic for its own pushes, unless
-its config's `[notifiers.ntfy]` section says otherwise.
+crashed. To use it, put it in `~/.local/bin`, and put `NTFY_URL=https://ntfy.sh/<your-topic>` in
+`~/.config/notify-on-fail/config`:
 
-**macOS (launchd):** edit and load [`examples/windarr.plist`](examples/windarr.plist); its
+```
+curl -o ~/.local/bin/notify-on-fail https://gitlab.com/mimperatori/windarr/-/raw/main/examples/notify-on-fail
+chmod 755 ~/.local/bin/notify-on-fail
+```
+
+windarr then uses the same topic for its own pushes, unless its config's `[notifiers.ntfy]`
+section says otherwise. The other examples below are in the repository too: open one and
+download it, or fetch its raw file with `curl -O`.
+
+**macOS (launchd):** edit and load [`examples/windarr.plist`](https://gitlab.com/mimperatori/windarr/-/blob/main/examples/windarr.plist); its
 comment says how. A launchd job may only read external volumes if the program itself was given
 access to removable volumes. Here that program is the Python of windarr's pipx environment (a
 link to the Python pipx used). If macOS shows a prompt on the Mac's screen, approve it; otherwise
 grant access under System Settings > Privacy & Security (Files and Folders, or Full Disk Access).
 
-**Linux (systemd):** copy [`examples/windarr.service`](examples/windarr.service) and
-[`examples/windarr.timer`](examples/windarr.timer) to `~/.config/systemd/user/`, then:
+**Linux (systemd):** copy [`examples/windarr.service`](https://gitlab.com/mimperatori/windarr/-/blob/main/examples/windarr.service) and
+[`examples/windarr.timer`](https://gitlab.com/mimperatori/windarr/-/blob/main/examples/windarr.timer) to `~/.config/systemd/user/`, then:
 
 ```
 systemctl --user daemon-reload
@@ -261,8 +276,8 @@ They show what's needed:
 
 | plugin | entry point group | built in | the methods one needs | its config section |
 | --- | --- | --- | --- | --- |
-| download client adapter | `windarr.clients` | [`src/windarr/clients/`](src/windarr/clients/) | [`clients/__init__.py`](src/windarr/clients/__init__.py) | `[clients.<name>]` |
-| notifier | `windarr.notifiers` | [`src/windarr/notifiers/`](src/windarr/notifiers/) | [`notifiers/__init__.py`](src/windarr/notifiers/__init__.py) | `[notifiers.<name>]` |
+| download client adapter | `windarr.clients` | [`src/windarr/clients/`](https://gitlab.com/mimperatori/windarr/-/blob/main/src/windarr/clients/) | [`clients/__init__.py`](https://gitlab.com/mimperatori/windarr/-/blob/main/src/windarr/clients/__init__.py) | `[clients.<name>]` |
+| notifier | `windarr.notifiers` | [`src/windarr/notifiers/`](https://gitlab.com/mimperatori/windarr/-/blob/main/src/windarr/notifiers/) | [`notifiers/__init__.py`](https://gitlab.com/mimperatori/windarr/-/blob/main/src/windarr/notifiers/__init__.py) | `[notifiers.<name>]` |
 
 An adapter's entry point is named after the implementation name Sonarr/Radarr report for its
 client. A notifier's is named after its config section:
@@ -295,7 +310,7 @@ pipx install --force .                     # install this checkout
 
 The tests never touch a real app, config, state file or push.
 
-The code is in [`src/windarr/`](src/windarr/):
+The code is in [`src/windarr/`](https://gitlab.com/mimperatori/windarr/-/blob/main/src/windarr/):
 
 | module | what's in it |
 | --- | --- |
@@ -312,4 +327,4 @@ The code is in [`src/windarr/`](src/windarr/):
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](https://gitlab.com/mimperatori/windarr/-/blob/main/LICENSE).

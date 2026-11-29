@@ -14,15 +14,21 @@ dependencies = []
 dynamic = ["version"]
 keywords = ["sonarr", "radarr", "seerr", "jellyfin", "emby", "media-server"]
 classifiers = [
+    "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
     "Topic :: Multimedia :: Video",
 ]
 
 [project.urls]
+Homepage = "https://gitlab.com/mimperatori/windarr"
 Repository = "https://gitlab.com/mimperatori/windarr"
+"GitHub mirror" = "https://github.com/maximeimperatori/windarr"
+Issues = "https://gitlab.com/mimperatori/windarr/-/issues"
+Releases = "https://gitlab.com/mimperatori/windarr/-/releases"
 
 [project.scripts]
 windarr = "windarr.cli:main"
