@@ -30,6 +30,7 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
 
 # Pushes for things that need a look. Without [ntfy] url: $NTFY_URL, or the NTFY_URL= line in
 # notify-on-fail's config (~/.config/notify-on-fail/config); without any of those, only the log.
+# url = "" turns windarr's own pushes off (notify-on-fail still pushes runs that fail).
 # [ntfy]
 # url = "https://ntfy.sh/your-secret-topic"
 

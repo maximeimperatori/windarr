@@ -147,6 +147,10 @@ PRUNE_AFTER = 7 * 86400        # empty entries are removed from Radarr/Sonarr af
 EST_PER_MIN = {}
 EST_PER_MIN_DEFAULT = 60e6
 SKIP_TAG = "no-window"
+# load_config's defaults: the values above, as they were before any config was read
+CONFIG_DEFAULTS = {k: globals()[k] for k in (
+    "SEERR_URL", "JELLYFIN_URL", "QBIT_URL", "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD",
+    "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER", "EST_PER_MIN_DEFAULT")}
 TOO_BIG = 1.5                  # a dropped release this much above a series' usual episode size is blocklisted
 KEEP_SLACK = 2e9               # of that margin, episodes already on disk, queued or searched may
                                # use this much before being dropped (stops flip-flopping when a
@@ -220,6 +224,7 @@ def load_config(path):
     """Read this setup's settings from the TOML file at `path` (see config.example.toml) into the
     module's globals. Unknown keys are refused (a typo would otherwise be ignored silently)."""
     import tomllib
+    D = CONFIG_DEFAULTS
     try:
         with open(path, "rb") as f:
             c = tomllib.load(f)
@@ -281,12 +286,12 @@ def load_config(path):
                             "seerr_id": sec["seerr_id"]}
         if "margin_gb" in sec:
             new_users[label]["margin"] = num(sec, f"users.{label}", "margin_gb", None, 1e9)
-    vols = [u["volume"].casefold() for u in new_users.values()]   # (macOS volume names ignore case)
-    for i, a in enumerate(vols):
-        if any(j != i and b.startswith(a) for j, b in enumerate(vols)):
+    vols = [u["volume"] for u in new_users.values()]
+    for i, a in enumerate(vols):           # (macOS volume names ignore case)
+        if any(j != i and b.casefold().startswith(a.casefold()) for j, b in enumerate(vols)):
             raise ConfigError(f"{path}: user volumes can't be the same or contain one another ({a})")
-    for key in ("seerr_id", "jellyfin_user"):
-        values = [u[key] for u in new_users.values()]
+    for key in ("seerr_id", "jellyfin_user"):   # (Jellyfin user names ignore case)
+        values = [u[key].casefold() if isinstance(u[key], str) else u[key] for u in new_users.values()]
         if len(set(values)) != len(values):
             raise ConfigError(f"{path}: two users have the same {key}")
     seerr = section("seerr", ("url", "settings"), ("settings",))
@@ -297,11 +302,12 @@ def load_config(path):
     prune = section("prune", ("after_days",))
     sizes = section("size_estimates", ("default_mb_per_min", "profiles"))
     if ntfy.get("url") == "":
-        ntfy_url = None                    # url = "": no pushes, not even through notify-on-fail's topic
+        ntfy_url = None                    # url = "": none of windarr's own pushes (notify-on-fail, if
+                                           # it wraps the job, still pushes failed runs to its topic)
     else:
         ntfy_url = text(ntfy, "ntfy", "url") or os.environ.get("NTFY_URL") or notify_on_fail_url()
-    alert = num(shared, "shared_volume", "alert_below_gb", LOW_SPACE_ALERT, 1e9)
-    clear = num(shared, "shared_volume", "clear_above_gb", LOW_SPACE_CLEAR, 1e9)
+    alert = num(shared, "shared_volume", "alert_below_gb", D["LOW_SPACE_ALERT"], 1e9)
+    clear = num(shared, "shared_volume", "clear_above_gb", D["LOW_SPACE_CLEAR"], 1e9)
     if shared and clear < alert:
         raise ConfigError(f"{path}: [shared_volume] clear_above_gb must be at least alert_below_gb")
     profiles = sizes.get("profiles", {})
@@ -311,21 +317,21 @@ def load_config(path):
 
     # everything is checked before anything is set: a refused config changes nothing
     new = {"USERS": new_users,
-           "SEERR_URL": text(seerr, "seerr", "url", SEERR_URL).rstrip("/"),
+           "SEERR_URL": text(seerr, "seerr", "url", D["SEERR_URL"]).rstrip("/"),
            "SEERR_SETTINGS": text(seerr, "seerr", "settings", as_path=True),
-           "JELLYFIN_URL": text(jf, "jellyfin", "url", JELLYFIN_URL).rstrip("/"),
-           "QBIT_URL": text(qb, "qbittorrent", "url", QBIT_URL).rstrip("/"),
+           "JELLYFIN_URL": text(jf, "jellyfin", "url", D["JELLYFIN_URL"]).rstrip("/"),
+           "QBIT_URL": text(qb, "qbittorrent", "url", D["QBIT_URL"]).rstrip("/"),
            "SAB_INI": text(sab, "sabnzbd", "config", as_path=True),
            "NTFY_URL": ntfy_url,
            "SHARED_VOLUME": volume(shared["path"], "[shared_volume] path") if shared else None,
            "LOW_SPACE_ALERT": alert, "LOW_SPACE_CLEAR": clear,
-           "MARGIN": num(win, "window", "margin_gb", MARGIN, 1e9),
-           "AHEAD": int(num(win, "window", "ahead", AHEAD, minimum=1)),
-           "NEXT_SEASON_AT": int(num(win, "window", "next_season_at", NEXT_SEASON_AT)),
-           "FUTURE_DAYS": num(win, "window", "future_days", FUTURE_DAYS),
-           "PRUNE_AFTER": num(prune, "prune", "after_days", PRUNE_AFTER, 86400),
+           "MARGIN": num(win, "window", "margin_gb", D["MARGIN"], 1e9),
+           "AHEAD": int(num(win, "window", "ahead", D["AHEAD"], minimum=1)),
+           "NEXT_SEASON_AT": int(num(win, "window", "next_season_at", D["NEXT_SEASON_AT"])),
+           "FUTURE_DAYS": num(win, "window", "future_days", D["FUTURE_DAYS"]),
+           "PRUNE_AFTER": num(prune, "prune", "after_days", D["PRUNE_AFTER"], 86400),
            "EST_PER_MIN": {int(k): v * 1e6 for k, v in profiles.items()},
-           "EST_PER_MIN_DEFAULT": num(sizes, "size_estimates", "default_mb_per_min", EST_PER_MIN_DEFAULT, 1e6)}
+           "EST_PER_MIN_DEFAULT": num(sizes, "size_estimates", "default_mb_per_min", D["EST_PER_MIN_DEFAULT"], 1e6)}
     globals().update(new)
 
 
@@ -388,7 +394,8 @@ def default_server(servers, name="Sonarr/Radarr"):
         return None
     c = next((s for s in servers if s.get("isDefault") and not s.get("is4k")), None)
     if c is None:
-        raise RuntimeError(f"Seerr has {name} servers but none is the default non-4K one (Settings > Services)")
+        raise SetupProblem({f"seerr:{name.lower()}:default-server":
+                            f"Seerr has {name} servers but none is the default non-4K one (Settings > Services)"})
     return c
 
 
@@ -405,12 +412,10 @@ def make_apis():
         base = f"{'https' if c.get('useSsl') else 'http'}://{c['hostname']}:{c['port']}{c.get('baseUrl') or ''}/api/v3"
         return Api(name, base, {"X-Api-Key": c["apiKey"]})
 
-    try:
-        sonarr, radarr = arr("Sonarr", seerr.get("sonarr")), arr("Radarr", seerr.get("radarr"))
-    except RuntimeError as e:
-        raise SetupProblem({"seerr:default-server": str(e)}) from None
+    sonarr, radarr = arr("Sonarr", seerr.get("sonarr")), arr("Radarr", seerr.get("radarr"))
     if sonarr is None and radarr is None:
-        raise RuntimeError("Seerr has no default Sonarr or Radarr server: at least one is needed")
+        raise SetupProblem({"seerr:no-server": "Seerr has no Sonarr or Radarr server (Settings > Services): "
+                                               "windarr needs at least one"})
     return {
         "sonarr": sonarr,      # None without Sonarr (movies only)
         "radarr": radarr,      # None without Radarr (TV only)
@@ -608,11 +613,12 @@ def root_folders(S, R):
     """The volumes' free space: Sonarr's root folders, and Radarr's for volumes (the users', the
     shared one) none of Sonarr's is on (Radarr scans its root folders on every call: not asked
     when it isn't needed)."""
-    roots = S.get("/rootfolder") if S else []
+    roots = list(S.get("/rootfolder")) if S else []
     vols = [c["volume"] for c in USERS.values()] + ([SHARED_VOLUME] if SHARED_VOLUME else [])
-    missing = [v for v in vols if not any((r.get("path") or "").startswith(v) for r in roots)]
+    missing = [v for v in vols if not any((r.get("path") or "").startswith(v) and r.get("freeSpace") is not None
+                                          for r in roots)]
     if R and missing:
-        roots += [r for r in R.get("/rootfolder") if (r.get("path") or "").startswith(tuple(missing))]
+        roots = roots + [r for r in R.get("/rootfolder") if (r.get("path") or "").startswith(tuple(missing))]
     return roots
 
 
@@ -2987,7 +2993,7 @@ def main():
             st["outage_alerted"] = True
             rc = 1
     except ConfigError as e:
-        if manual:          # by hand: always said, and the scheduled job still alerts it once
+        if manual or sys.stdout.isatty():   # by hand: always said; the scheduled job still alerts it once
             print(f"config problem, nothing done: {e}")
             return 1
         sig = f"config: {e}"
@@ -2997,6 +3003,9 @@ def main():
             rc = 1
     except Exception as e:
         if args.dry_run:
+            if isinstance(e, SetupProblem):     # (e.g. from make_apis, before run()'s own check)
+                print(f"setup problem: a real run stops here, changes nothing and pushes this:\n{e}")
+                return 1
             raise
         st.pop("outage_since", None)             # the apps answered: not an outage
         st.pop("outage_alerted", None)

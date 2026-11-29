@@ -1029,7 +1029,7 @@ def t_review5(aw, ver):
     try:
         aw.default_server([{"isDefault": False}, {"isDefault": True, "is4k": True}], "Sonarr")
         refused = False
-    except RuntimeError as e:
+    except (RuntimeError, getattr(aw, "SetupProblem", RuntimeError)) as e:
         refused = "Sonarr" in str(e)
     check(ver, "review 5: Seerr servers but no default one is an error; no servers at all is fine", ok and refused, "")
     settings = os.path.join(WORK, ver + "-seerr.json")
@@ -1130,17 +1130,82 @@ def t_review6(aw, ver):
             setattr(aw, k, v)
 
     # Radarr's root folders only for volumes Sonarr's don't cover
-    S = apis(aw, sonarr={("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Series"}, {"path": "/Volumes/Bob/Series"},
-                                                  {"path": "/Volumes/Media/Series"}]})["sonarr"]
+    S = apis(aw, sonarr={("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Series", "freeSpace": 1},
+                                                  {"path": "/Volumes/Bob/Series", "freeSpace": 1},
+                                                  {"path": "/Volumes/Media/Series", "freeSpace": 1}]})["sonarr"]
     R = apis(aw)["radarr"]      # no routes: any call is an error
     roots, err, _ = run_quiet(aw.root_folders, S, R)
     check(ver, "review 6: Radarr isn't asked when Sonarr's root folders cover every volume",
           err is None and len(roots) == 3 and not R.calls, f"err={err!r} calls={R.calls}")
-    S = apis(aw, sonarr={("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Series"}]})["sonarr"]
-    R = apis(aw, radarr={("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Movies"}, {"path": "/Volumes/Bob/Movies"}]})["radarr"]
+    sonarr_roots = [{"path": "/Volumes/Alice/Series", "freeSpace": 1}, {"path": "/Volumes/Bob/Series"}]
+    S = apis(aw, sonarr={("GET", "/rootfolder"): sonarr_roots})["sonarr"]
+    R = apis(aw, radarr={("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Movies", "freeSpace": 2},
+                                                  {"path": "/Volumes/Bob/Movies", "freeSpace": 2}]})["radarr"]
     roots, err, _ = run_quiet(aw.root_folders, S, R)
-    check(ver, "review 6: a volume only Radarr has a root folder on gets Radarr's (and only that one)",
-          err is None and [r["path"] for r in roots] == ["/Volumes/Alice/Series", "/Volumes/Bob/Movies"], f"err={err!r} roots={roots}")
+    check(ver, "review 6: a volume Sonarr has no free-space info for gets Radarr's root folder (and only that one)",
+          err is None and [r["path"] for r in roots] == ["/Volumes/Alice/Series", "/Volumes/Bob/Series", "/Volumes/Bob/Movies"]
+          and len(sonarr_roots) == 2, f"err={err!r} roots={roots}")
+
+    # review 7: Seerr service problems are setup problems, keyed per app; a dry run prints them plainly
+    probs = []
+    for servers in ({"sonarr": [{"isDefault": False}], "radarr": []}, {"sonarr": [], "radarr": [{"isDefault": False}]},
+                    {"sonarr": [], "radarr": []}):
+        settings = os.path.join(WORK, ver + "-seerr7.json")
+        with open(settings, "w") as f:
+            json.dump(dict(servers, main={"apiKey": "k"}, jellyfin={"apiKey": "k"}), f)
+        real_settings, aw.SEERR_SETTINGS = aw.SEERR_SETTINGS, settings
+        try:
+            _, err, _ = run_quiet(aw.real_make_apis)
+        finally:
+            aw.SEERR_SETTINGS = real_settings
+        probs.append(getattr(err, "sig", None) if isinstance(err, aw.SetupProblem) else repr(err))
+    check(ver, "review 7: Seerr without a default (per app) or without any server is a setup problem",
+          len(set(probs)) == 3 and all(str(x).startswith("setup: seerr:") for x in probs), f"{probs}")
+    saved = {k: getattr(aw, k) for k in ("STATE_PATH", "load_state", "save_state", "run", "load_config")}
+    aw.STATE_PATH = os.path.join(WORK, ver + "-r7state", "state.json")
+    aw.load_state, aw.save_state = (lambda: {}), (lambda st: None)
+    aw.load_config = lambda p: None
+
+    def setup_problem(args, st):
+        raise aw.SetupProblem({"seerr:no-server": "Seerr has no Sonarr or Radarr server"})
+    aw.run, real_argv = setup_problem, sys.argv
+    sys.argv = ["windarr", "--dry-run"]
+    try:
+        rc, err, out = run_quiet(aw.main)
+    finally:
+        sys.argv = real_argv
+        for k, v in saved.items():
+            setattr(aw, k, v)
+    check(ver, "review 7: a dry run prints a setup problem from make_apis without a traceback",
+          err is None and rc == 1 and "Seerr has no Sonarr" in out and "Traceback" not in out, f"rc={rc} err={err!r} out={out}")
+
+    # review 7: Jellyfin user names ignore case; defaults don't leak from an earlier load
+    load_config = aw.real_load_config
+    names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "SAB_INI", "NTFY_URL", "SHARED_VOLUME",
+             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
+             "EST_PER_MIN", "EST_PER_MIN_DEFAULT")
+    saved = {k: getattr(aw, k) for k in names}
+    path = os.path.join(WORK, ver + "-review7.toml")
+    try:
+        with open(path, "w") as f:
+            f.write('[users.a]\nvolume = "/Volumes/A"\njellyfin_user = "Alice"\nseerr_id = 1\n'
+                    '[users.b]\nvolume = "/Volumes/B"\njellyfin_user = "alice"\nseerr_id = 2\n[seerr]\nsettings = "s"\n')
+        _, err, _ = run_quiet(load_config, path)
+        check(ver, "review 7: the same Jellyfin user in another case is refused", isinstance(err, aw.ConfigError), f"err={err!r}")
+        with open(path, "w") as f:
+            f.write('[users.a]\nvolume = "/Volumes/A"\njellyfin_user = "a"\nseerr_id = 1\n[seerr]\nsettings = "s"\n'
+                    '[shared_volume]\npath = "/Volumes/A"\nalert_below_gb = 80\nclear_above_gb = 90\n[window]\nahead = 5\n')
+        _, e1, _ = run_quiet(load_config, path)
+        with open(path, "w") as f:
+            f.write('[users.a]\nvolume = "/Volumes/A"\njellyfin_user = "a"\nseerr_id = 1\n[seerr]\nsettings = "s"\n'
+                    '[shared_volume]\npath = "/Volumes/A"\n')
+        _, e2, _ = run_quiet(load_config, path)
+        check(ver, "review 7: a later load uses the built-in defaults, not the earlier config's",
+              e1 is None and e2 is None and aw.LOW_SPACE_ALERT == 50e9 and aw.LOW_SPACE_CLEAR == 60e9 and aw.AHEAD == 3,
+              f"e1={e1!r} e2={e2!r} alert={aw.LOW_SPACE_ALERT} ahead={aw.AHEAD}")
+    finally:
+        for k, v in saved.items():
+            setattr(aw, k, v)
 
 
 # ------------------------------------------------------------------ window (fixes 3, 5, 9)
