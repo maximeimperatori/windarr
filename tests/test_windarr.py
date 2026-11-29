@@ -1470,6 +1470,68 @@ def t_adapters(aw, ver):
           len(sent) == 1 and "Show.S01E01" in sent[0], f"sent={sent} seen={st.get('stuck_seen')}")
 
 
+# ------------------------------------------------------------------ review of b72a2d6 (2026-11-29)
+def t_review9(aw, ver):
+    if not hasattr(aw, "misplaced_downloads") or not hasattr(aw.QBittorrent, "covers"):
+        return check(ver, "review 9: adapters", False, "not in this version")
+    now = time.time()
+    # a torrent the adapter lists, with its files on another volume, takes 0 here (not the queue's numbers)
+    vol = os.path.join(WORK, ver, "r9") + "/"
+    d = {"series": [{"id": 10, "path": vol + "Series/S"}], "rqueue": [],
+         "queue": [{"downloadId": "AA", "seriesId": 10, "protocol": "torrent", "size": 8e9, "sizeleft": 0}],
+         "_torrents": [{"hash": "aa", "content_path": "/Volumes/Elsewhere/Downloads/x", "save_path": "/Volumes/Elsewhere"}]}
+    total, err, _ = run_quiet(aw.inflight_bytes, apis(aw), d, vol)
+    check(ver, "review 9: a listed torrent on another volume takes no space on this one", err is None and total == 0,
+          f"err={err!r} total={total}")
+
+    # qBittorrent entries: the adapter's own address (localhost and 127.0.0.1 alike), not a second instance
+    q = aw.QBittorrent(None, "http://localhost:8383")
+    entry = lambda host, port, base="": {"fields": [{"name": "host", "value": host}, {"name": "port", "value": port},
+                                                    {"name": "urlBase", "value": base}]}
+    check(ver, "review 9: a qBittorrent entry is the adapter's only at its address",
+          q.covers(entry("localhost", 8383)) and q.covers(entry("127.0.0.1", 8383)) and not q.covers(entry("localhost", 8384))
+          and not q.covers(entry("nas", 8383)) and not q.covers(entry("localhost", 8383, "/qbit")), "")
+
+    # a season pack re-grab (a record per episode, dates a second apart) is one report
+    recs = [{"eventType": "grabbed", "date": iso(now - 4 * 3600 - i), "downloadId": "PK", "seriesId": 10,
+             "episodeId": 100 + i, "sourceTitle": "Show.S01.1080p", "data": {"downloadClientName": "T", "protocol": "2"}}
+            for i in range(1, 4)]
+    sent = []
+    aw.notify = lambda title, body: sent.append(body)
+    try:
+        A = apis(aw, sonarr={("GET", "/history/since"): recs,
+                             ("GET", "/history"): {"records": recs + [{"eventType": "downloadFolderImported",
+                                                                       "date": iso(now - 86400)}]},
+                             ("GET", "/episode"): [{"id": 100 + i, "hasFile": False, "monitored": True} for i in range(1, 4)]})
+        A["radarr"], A["torrent"] = None, None
+        _, err, _ = run_quiet(aw.stuck_regrabs, A, {"queue": [], "rqueue": [], "series": [{"id": 10}], "movies": []},
+                              {"torrent_clients_without_adapter": ["sonarr:T"]}, False)
+    finally:
+        aw.notify = lambda title, body: None
+    check(ver, "review 9: a re-grabbed season pack is reported once, not once per episode",
+          err is None and len(sent) == 1 and sent[0].count("Show.S01.1080p") == 1, f"err={err!r} sent={sent}")
+
+    # a misplaced download that drops out of the queue for a run isn't pushed again when it's back
+    sent = []
+    aw.notify = lambda title, body: sent.append(body)
+    try:
+        q1 = {"downloadId": "M1", "seriesId": 10, "title": "S.E01", "outputPath": "/Volumes/Media/Downloads/x"}
+        full = {"series": [{"id": 10, "path": "/Volumes/Alice/Series/S"}], "queue": [q1], "rqueue": []}
+        st = {}
+        for queue in ([q1], [], [q1]):
+            run_quiet(aw.misplaced_downloads, dict(full, queue=queue), st, False)
+    finally:
+        aw.notify = lambda title, body: None
+    check(ver, "review 9: a misplaced download is pushed once, also after a gap in the queue", len(sent) == 1, f"sent={sent}")
+
+    # the setup check runs right away when its newest result is missing (an upgrade)
+    st = {"setup_checked": now, "arr_categories": [], "clients_in_use": []}
+    A = apis(aw)   # (no routes: if it checks, it fails right away)
+    probs, err, _ = run_quiet(aw.check_setup, A, st, False)
+    check(ver, "review 9: a missing torrent_clients_without_adapter makes the setup check due",
+          err is not None or probs, f"err={err!r} problems={probs}")
+
+
 # ------------------------------------------------------------------ window (fixes 3, 5, 9)
 def window_setup(aw, ver, name, free, queue, searched, eps_spec):
     vol = os.path.join(WORK, ver, name) + "/"
@@ -1641,7 +1703,7 @@ def t_jf(aw, ver):
 
 
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_window, t_jf)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_review9, t_window, t_jf)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")

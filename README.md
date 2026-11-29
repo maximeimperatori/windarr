@@ -60,7 +60,8 @@ Sonarr may download for each user right now:
 windarr works with any client Sonarr and Radarr can use: what it needs to know about downloads it
 gets from their queues. An adapter adds what only the client itself can do:
 
-- **qBittorrent** (Web UI with "Bypass authentication for clients on localhost"): removes seeding
+- **qBittorrent** (the one at `[qbittorrent] url`, Web UI with "Bypass authentication for
+  clients on localhost"; another instance counts as a client without an adapter): removes seeding
   copies once the library copy is deleted (and downloads that were never imported), imports
   re-grabs Sonarr/Radarr won't import by themselves, resumes torrents stuck after a full disk,
   measures in-flight downloads exactly, and checks its category folders ahead of time.
@@ -81,7 +82,8 @@ category's folder. Add it to `CLIENTS` under the implementation name Sonarr/Rada
    PATH, e.g. `~/.local/bin`.
 2. Copy `config.example.toml` to `~/.config/windarr/config.toml` and fill in your users, the path
    to Seerr's `settings.json` and whatever differs from the defaults. Every option is documented
-   in that file. Keep it readable only by you (`chmod 600`) if it holds your ntfy topic.
+   in that file. Write paths exactly as Sonarr, Radarr and your clients report them (letter case
+   included): windarr compares them as written. Keep it readable only by you (`chmod 600`) if it holds your ntfy topic.
 3. Run `windarr --dry-run` and read what it would do.
 4. Run it every minute. On macOS with launchd, see `examples/windarr.plist`; with cron (whose
    PATH is short: point it at a Python 3.11+, which on macOS isn't `/usr/bin/python3`):

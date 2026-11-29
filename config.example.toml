@@ -8,6 +8,7 @@
 volume = "/Volumes/Alice/"        # the user's own volume: their library and download folders
 downloads = "/Volumes/Alice/Downloads/"   # where their download clients put their downloads (finished and
                                           # unfinished; a list for several), on their volume: imports are hardlinks
+                                          # (paths are compared as written, letter case included)
 jellyfin_user = "alice"           # whose played state counts as watched
 seerr_id = 2                      # their Seerr user id (Settings > Users)
 

@@ -1160,15 +1160,28 @@ class QBittorrent:
     kind, name = "torrent", "qBittorrent"
     partial_suffix = ".!qB"            # what it appends to unfinished files (when set to)
 
-    def __init__(self, api):
-        self.api, self.settings = api, None
+    def __init__(self, api, url=None):
+        self.api, self.url, self.settings = api, url or QBIT_URL, None
 
     @classmethod
     def create(cls):
-        return cls(Api("qBittorrent", f"{QBIT_URL}/api/v2", {}))   # (localhost auth bypass)
+        return cls(Api("qBittorrent", f"{QBIT_URL}/api/v2", {}), QBIT_URL)   # (localhost auth bypass)
 
     def begin_check(self):
         self.settings = None           # (read again by every setup check)
+
+    def covers(self, client):
+        """Is Sonarr/Radarr's client entry `client` this qBittorrent (same host, port and path)?
+        A second instance elsewhere isn't: the adapter can't see its torrents."""
+        f = {x.get("name"): x.get("value") for x in client.get("fields") or []}
+        if not f.get("host"):
+            return True                # (can't tell: taken as this one)
+        me = urllib.parse.urlsplit(self.url)
+        local = ("localhost", "127.0.0.1", "::1")
+        host = lambda h: "localhost" if (h or "").lower() in local else (h or "").lower()
+        port = me.port or (443 if me.scheme == "https" else 80)
+        return host(f.get("host")) == host(me.hostname) and str(f.get("port")) == str(port) \
+            and (f.get("urlBase") or "").strip("/") == me.path.strip("/")
 
     def torrents(self):
         return self.api.get("/torrents/info")
@@ -1226,6 +1239,9 @@ class SABnzbd:
     def begin_check(self):
         self.dirs, self.read = None, False
 
+    def covers(self, client):
+        return True                    # (reads SABnzbd's config file, not a server)
+
     def check(self, label, cfg, cat, problems):
         if not self.read:
             self.dirs, self.read = sab_category_dirs(), True
@@ -1253,7 +1269,7 @@ class SABnzbd:
         for c in dict.fromkeys(os.path.realpath(x) for x in places):   # (each folder once)
             for n in entries(c):
                 path = os.path.join(c, n)
-                if n.startswith("_FAILED_") and path not in found:
+                if n.startswith("_FAILED_"):
                     try:
                         if time.time() - os.lstat(path).st_mtime > FAILED_AGE:
                             found.append(path)
@@ -1278,21 +1294,22 @@ def misplaced_downloads(d, st, dry):
     (its import would be a copy, on someone else's volume). Pushed once per download, not a setup
     problem: one download can land there without the setup being wrong (a title moved to another
     user while it was downloading), and windarr can't move it."""
-    seen = st.setdefault("misplaced_seen", [])
+    seen = st.get("misplaced_seen")
+    seen = seen if isinstance(seen, dict) else {}
+    now = time.time()
     path_of = {s["id"]: s.get("path") for s in d["series"]}
-    msgs, live = [], set()
+    msgs = []
     for q in d["queue"] + d["rqueue"]:
         dl, out = (q.get("downloadId") or "").upper(), q.get("outputPath")
         owner = owner_of(path_of.get(q.get("seriesId")) or (q.get("movie") or {}).get("path"))
         if not dl or q.get("ghost") or not owner or not out:
             continue
-        live.add(dl)
         if not in_folders(out, USERS[owner]["downloads"]) and dl not in seen:
-            seen.append(dl)
+            seen[dl] = int(now)
             msgs.append(f"{q.get('title', dl)[:70]} is for {owner} but downloads to {out[:80]}, outside their "
                         f"download folders: its import would be a copy, on another volume. Check which folder "
                         f"that client gives {owner}'s downloads.")
-    st["misplaced_seen"] = [x for x in seen if x in live]
+    st["misplaced_seen"] = {k: v for k, v in seen.items() if now - v < 7 * 86400}   # (a week: not again on a blip)
     for m in msgs:
         log(m, dry)
     if msgs and not dry:
@@ -1314,7 +1331,7 @@ def stuck_regrabs(A, d, st, dry, apps=("sonarr", "radarr")):
     now = time.time()
     for k in [k for k, ts in seen.items() if now - ts > GRAB_PROTECT + 86400]:
         seen.pop(k)
-    queued = {(q.get("downloadId") or "").upper() for q in d["queue"] + d["rqueue"]}
+    queued, judged = tracked_hashes(d), set()
     clients = set(st.get("torrent_clients_without_adapter") or [])
     msgs = []
     for app in apps:
@@ -1325,16 +1342,19 @@ def stuck_regrabs(A, d, st, dry, apps=("sonarr", "radarr")):
             key = f"{app}:{h}:{g.get('date')}"
             if f"{app}:{(g.get('data') or {}).get('downloadClientName')}" not in clients:
                 continue                   # another client's (usenet, or one with an adapter)
-            if not h or h in queued or key in seen or when is None or now - when.timestamp() < REGRAB_PING_AFTER:
+            if not h or h in queued or (app, h) in judged or key in seen or when is None \
+                    or now - when.timestamp() < REGRAB_PING_AFTER:
                 continue
             try:
                 recs = download_history(A, d, app, h)
             except (RuntimeError, Outage):
                 continue                   # (noted for run()'s alert; tried again next run)
-            seen[key] = int(now)
-            imported_before = any(r.get("eventType") == "downloadFolderImported" for r in recs)
+            judged.add((app, h))
             grabs = grab_run(A, d, app, h)
-            if not grabs or not imported_before or regrab_needed(A, d, app, grabs) == []:
+            for r in grabs + [g]:          # (a pack's grab has a record per episode, each its own date)
+                seen[f"{app}:{h}:{r.get('date')}"] = int(now)
+            imported_before = any(r.get("eventType") == "downloadFolderImported" for r in recs)
+            if not grabs or not imported_before or not regrab_needed(A, d, app, grabs):
                 continue                   # imported since, a first grab, or nothing waits for it
             name = app.capitalize()
             msgs.append(f"{name} grabbed {(g.get('sourceTitle') or h)[:80]} again after importing that same "
@@ -1934,8 +1954,8 @@ def check_setup(A, st, dry):
     that follow; otherwise (an outage while a problem is known, or any other error) it's raised: run()
     stops on it, or alerts it after the run when nothing was wrong.
     Any download client Sonarr/Radarr support will do; each user needs one (tagged for them, or an
-    untagged one). Every queued download of a user's title must be in their download folders, and
-    a client with an adapter (CLIENTS) also has its folders checked ahead of time.
+    untagged one); a client with an adapter (CLIENTS) has its folders checked ahead of time
+    (misplaced_downloads looks at every download in the queues).
     st["clients_in_use"]: the implementations Sonarr/Radarr use (run() picks the adapters from it),
     st["torrents_in_use"]: whether one of them is a torrent client; st["arr_categories"]: the
     categories their torrent clients with an adapter download into (and move imported torrents
@@ -1943,7 +1963,7 @@ def check_setup(A, st, dry):
     now = time.time()
     last = st.get("setup_problems") or {}
     if not dry and not last and now - st.get("setup_checked", 0) < SETUP_CHECK_EVERY \
-            and "arr_categories" in st and "clients_in_use" in st:
+            and all(k in st for k in ("arr_categories", "clients_in_use", "torrent_clients_without_adapter")):
         return {}
     problems, arr_cats, used, torrents_used, unchecked = {}, set(), set(), False, set()
     no_adapter = set()                 # "app:client name" of torrent clients without an adapter
@@ -1969,9 +1989,10 @@ def check_setup(A, st, dry):
                 used.add(c.get("implementation"))
                 torrents_used |= c.get("protocol") == "torrent"
                 adapter = A["clients"].get(c.get("implementation"))
-                if c.get("protocol") == "torrent" and (adapter is None or adapter.kind != "torrent"):
+                covered = adapter is not None and adapter.kind == "torrent" and adapter.covers(c)
+                if c.get("protocol") == "torrent" and not covered:
                     no_adapter.add(f"{app}:{c.get('name')}")
-                if adapter is not None and adapter.kind == "torrent":
+                if covered:
                     fields = {x.get("name"): x.get("value") for x in c.get("fields") or []}
                     imported = catfield.replace("Category", "ImportedCategory")   # post-import category
                     arr_cats |= {v for v in (fields.get(catfield), fields.get(imported)) if v}
@@ -2102,9 +2123,11 @@ def inflight_bytes(A, d, vol):
         ts = []
     for t in ts:
         h, content = t["hash"].upper(), t.get("content_path") or ""
-        if h not in tracked or not content.startswith(vol):
+        if h not in tracked:
             continue
-        done.add(h)
+        done.add(h)                    # the adapter's: measured here, or on another volume (0 here)
+        if not content.startswith(vol):
+            continue
         dpath = t.get("download_path") or ""
         base = dpath if dpath and content.startswith(dpath) else t["save_path"]
         for f in torrent_files(A, d, t["hash"]):
@@ -3115,8 +3138,6 @@ def run(args, st):
     step(fix_season_flags, A, d, st, args.dry_run)
     step(tidy_seerr_deleted, A, d, args.dry_run)
     step(check_shared_space, d, st, args.dry_run)
-    if st.get("torrent_clients_without_adapter"):   # (the adapters' clients: the windows handle theirs)
-        step(stuck_regrabs, A, d, st, args.dry_run)
     step(misplaced_downloads, d, st, args.dry_run)
     seen, report, pack_jobs = set(), [], []
     again = bool(moved) and not args.dry_run            # moved: windows wait for settled data
@@ -3141,6 +3162,8 @@ def run(args, st):
                 except RuntimeError as e:
                     log(f"  (some no longer exist: {e})")
             st[key] = [i for i in st.get(key, []) if i in seen]
+    if st.get("torrent_clients_without_adapter"):   # (the adapters' clients: the windows handle theirs)
+        step(stuck_regrabs, A, d, st, args.dry_run)  # (after the windows: a slow history doesn't hold them up)
     if args.dry_run or args.verbose:
         print_report(report)
     # season packs (slow lookups) after every user's window, so none waits on another's lookup.
