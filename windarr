@@ -1,0 +1,2969 @@
+#!/usr/bin/env -S python3 -I
+"""windarr: download each user's TV in order, a few episodes ahead, within the room on their volume.
+
+Meant to run every minute (e.g. from launchd or cron, through notify-on-fail). Each user has their
+own volume (an APFS volume with a quota, a disk, ...), a Sonarr/Radarr tag, a Jellyfin account and a
+Seerr account; the config file says which (see Configuration below).
+It works with Sonarr, Radarr or both: whichever Seerr has a default server for. The TV parts
+below need Sonarr, the movie parts Radarr.
+
+For each Sonarr series tagged with a user's tag and stored on that user's volume, it lines up the
+unwatched episodes of the seasons requested in Seerr, in order, and keeps a window:
+  - every series keeps its next 3 unwatched episodes ready (window.ahead; on disk or
+    downloading), filled in rounds across the user's series (the next episode of
+    every series first, then the one after, ...), never past the end of the
+    season of the next unwatched episode (the next season joins once 2 or fewer
+    unwatched episodes are left); a series stops at the first episode that
+    doesn't fit. Nothing past those 3 is fetched, so free space stays free;
+  - seasons Sonarr monitors that were never requested in Seerr (new seasons, via
+    monitorNewItems) are unmonitored and not fetched; series with no Seerr
+    request at all follow Sonarr's monitoring;
+  - episodes in the window are monitored, and searched once when they enter it;
+  - episodes outside it are unmonitored and remembered as deferred (state file),
+    and queued downloads for them are removed (no blocklist);
+  - the next 3 episodes of every series get space first, then requested movies;
+    episodes past the next 3 that are already on disk or downloading stay while
+    they fit. Files on disk that come after a gap are deleted only when the space
+    is needed for the next 3 episodes of a series or a requested movie, furthest
+    ahead first;
+  - requested movies: once a movie is out (Radarr isAvailable), a
+    release lookup (Radarr interactive search; while missing every 6 h in the first
+    30 days after release, weekly after that) finds the
+    release Radarr would pick; if one exists that fits or is rejected only for
+    lack of space, its size is reserved before the rest of the TV, the TV window shrinks to
+    make room, and the movie is searched once the space is really free. Nothing
+    is reserved for movies with no usable release. A movie already downloading
+    always keeps its place;
+  - upgrades stay on: a queued upgrade counts as extra space for its episode until
+    imported; episodes on disk but outside the window are unmonitored ("upgrades
+    paused") and re-monitored when they're back in it;
+  - unaired episodes hold space only once they air within 7 days;
+  - downloads on the user's volume that Sonarr/Radarr won't import only because
+    of their free-space check (pointless for a same-volume hardlink/move) are
+    imported via Manual Import; torrents stuck in error after a full volume are
+    resumed once what's left fits;
+  - the user's finished torrents are removed (with their files) once their files
+    are no longer hardlinked into the library (watched and deleted by Media
+    Cleaner, or never imported), so seeding never holds quota; only torrents in
+    the qBittorrent categories Sonarr/Radarr use (never Prowlarr's or manual ones);
+    old _FAILED_ SABnzbd folders in the user's Downloads are removed too. (On every volume: a
+    re-grab Sonarr/Radarr won't import, grabbed less than 3 days ago for an episode
+    or movie with no file on disk and nothing else queued, is kept; a push if it's
+    still not imported 3 h after finishing);
+  - "ghost" downloads: Sonarr remembers (in memory, until it restarts) every
+    download it imported, so when an episode whose file was deleted to make room
+    comes back and Sonarr grabs the same release again, that download never shows
+    in its queue and is never imported. Such torrents on the user's volume (newest
+    Sonarr history event for the hash is a grab, not in the queue, not hardlinked
+    into the library) are treated as queued: their space counts, they're imported
+    via Manual Import once finished and their episode is in the window, and
+    they're removed through qBittorrent when they fall outside it. One that
+    still isn't imported after 3 tries is marked failed in Sonarr (blocklisted,
+    so another release gets picked) and removed.
+Watched = played in Jellyfin by the volume's user (Media Cleaner deletes it a day later).
+Episodes Sonarr still lists after their file was deleted (Sonarr rescans only every 12 h) are
+treated as watched if that user played them (remembered, since Jellyfin forgets deleted items),
+and Sonarr is asked to rescan that series.
+A show whose user deleted everything it had on disk, not all of it played (deleted in Jellyfin),
+is "dropped" for that user: nothing more of it is downloaded (its episodes are unmonitored, its
+queued downloads removed). Unplayed episodes deleted while others stay on disk just count as
+skipped. `windarr --undrop TITLE` undoes a drop: everything the show was waiting for,
+the deleted episodes included, is wanted again (for a mis-click). A new Seerr request by that
+user does the same, when Seerr accepts one. Sonarr's MissingFromDisk history is checked too
+(each record once), in case Sonarr rescanned before this script saw the file gone.
+
+A title lives in one folder. When someone requests a show/movie that's in another user's
+library: if it has nothing on disk (watched and deleted), it moves to the requester (folder,
+quality profile, tag); otherwise an ntfy notification is pushed once (they can't watch it
+there). Tags follow the volume: a user's tag is removed from titles not on their volume (they'd
+split its downloads) and added to titles on it (Seerr doesn't tag an admin's requests).
+For a show, the seasons a user requested themselves define what the window fetches.
+Empty leftovers are removed from Radarr/Sonarr after 7 days: unmonitored movies without a file,
+and shows with no files and nothing monitored (specials aside) unless they're still running and
+monitor new seasons. Their Seerr entry is cleared too ("Clear Data": the title shows as never
+requested instead of "Deleted", its requests go away).
+
+Hourly it checks the settings of other apps it relies on (hardlinks and "unmonitor deleted" in
+Sonarr/Radarr, completed download handling, per-user download clients, qBittorrent/SABnzbd category
+folders on each user's volume, Seerr's Sonarr automatic search off, Seerr user ids): while one is
+wrong, every run stops before changing anything, and the problem is pushed once (check_setup).
+
+It also runs the search Seerr used to run on new TV requests of series no window manages
+(Seerr's Sonarr "Enable Automatic Search" is off, so Seerr no longer grabs whole
+series for the users with a window).
+Optionally, a push when a shared volume runs low (shared_volume: e.g. a drive whose APFS volumes all
+draw on the same free space; quotas are ceilings, nothing is reserved).
+
+Configuration: ~/.config/windarr/config.toml (or --config FILE, or $WINDARR_CONFIG): the
+users, app addresses, the ntfy topic and the window's settings (numbers above are the defaults).
+See config.example.toml. Sonarr/Radarr addresses and the API keys come from Seerr's settings.json.
+
+  windarr            normal run (prints only when it changes something)
+  windarr --dry-run  show the windows and what it would do; changes nothing
+  windarr --release  re-monitor everything it deferred, then forget it
+  windarr --undrop TITLE  stop treating a show as dropped; want its deleted episodes again
+Series tagged "no-window" in Sonarr are left alone.
+State: ~/.local/state/windarr/state.json   Log: ~/Library/Logs/windarr.log
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import traceback
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+HOME = os.path.expanduser("~")
+STATE_PATH = os.path.join(HOME, ".local/state/windarr/state.json")
+CONFIG_PATH = os.environ.get("WINDARR_CONFIG") or os.path.join(HOME, ".config/windarr/config.toml")
+# From the config file (load_config(); the values here are its defaults; tests set them directly):
+USERS = {}                     # tag label -> {"volume", "jellyfin_user", "seerr_id", optional "margin" (bytes)}
+SEERR_URL = "http://localhost:5055"
+SEERR_SETTINGS = None          # Seerr's settings.json (Sonarr/Radarr addresses, API keys)
+JELLYFIN_URL = "http://localhost:8096"
+QBIT_URL = "http://localhost:8080"   # needs "Bypass authentication for clients on localhost"
+SAB_INI = None                 # SABnzbd's sabnzbd.ini: its category folders are checked when it's set
+NTFY_URL = None                # pushes go to this ntfy topic URL; None: logged only
+SHARED_VOLUME = None           # push when this volume's free space drops below LOW_SPACE_ALERT...
+LOW_SPACE_ALERT = 50e9
+LOW_SPACE_CLEAR = 60e9         # ...and again only after it went back above this
+MARGIN = 5e9                   # bytes kept free on a user's volume (a user's "margin" overrides it)
+AHEAD = 3                      # every series keeps its next this-many unwatched episodes ready
+                               # (they go before movies); nothing past them is fetched
+NEXT_SEASON_AT = 2             # start on the next season when this many unwatched are left
+FUTURE_DAYS = 7                # unaired episodes hold space only once they air within this many days
+PRUNE_AFTER = 7 * 86400        # empty entries are removed from Radarr/Sonarr after this (0: never)
+# size estimate for missing episodes when a series has no files yet: bytes per minute of runtime by
+# Sonarr quality profile id; the default suits 1080p WEB
+EST_PER_MIN = {}
+EST_PER_MIN_DEFAULT = 60e6
+SKIP_TAG = "no-window"
+TOO_BIG = 1.5                  # a dropped release this much above a series' usual episode size is blocklisted
+KEEP_SLACK = 2e9               # of that margin, episodes already on disk, queued or searched may
+                               # use this much before being dropped (stops flip-flopping when a
+                               # real release turns out bigger than the estimate)
+PACK_AFTER = 3 * 86400         # in-window episode still not found this long after its search: try a pack
+PACK_RETRY = 7 * 86400         # look for a season pack again this often while episodes stay unfound
+PACK_STALL = 3 * 86400         # a grabbed pack with no progress this long is removed and blocklisted
+PACK_OK_REJECTIONS = ("monitored", "free space", "disk space", "existing file", "upgrade")
+MAX_PRUNE_PER_RUN = 10
+MAX_EVICT_PER_RUN = 10
+FULL_RUN_EVERY = 30 * 60       # full run at least this often even if nothing seems changed
+RECENT_AIR = 48 * 3600         # don't search episodes that aired this recently (RSS gets them)
+SEASON_FALLBACK = 3600         # after a season search, episodes still missing get their own search
+OUTAGE_ALERT_AFTER = 15 * 60   # only alert when an app has been unreachable this long
+REQUEST_GIVEUP = 3600          # how long to wait for a Seerr request's series to show up in Sonarr
+ORPHAN_AGE = 15 * 60           # finished torrents must be this old before cleanup looks at them
+GRAB_PROTECT = 3 * 86400       # cleanup keeps an untracked torrent this long after its Sonarr/Radarr grab
+REGRAB_PING_AFTER = 3 * 3600   # ...and pushes once if it's still not imported this long after finishing
+LOOKUP_ALERT_RUNS = 3          # full runs in a row with a failed history lookup before a push
+GHOST_BLOCKLIST_GIVEUP = 86400  # a ghost whose grab still can't be marked failed this long after it: removed
+SETUP_CHECK_EVERY = 3600       # how often the settings of other apps this script relies on are checked
+MEDIA_EXT = (".mkv", ".mp4", ".m4v", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".webm", ".mpg", ".mpeg",
+             ".divx", ".flv", ".ogm", ".mk3d")     # (no .vob: DVD folders aren't imported)
+# a Sample folder, or "sample" right before the extension: sample.mkv, x-sample.mkv, sample1.mkv. Kept
+# narrow on purpose: a missed sample only costs the quick "every video file linked" check (the
+# episode check decides then), but an episode taken for a sample ("Sample Size.mkv", "The.Sample.
+# S01E01.mkv", "Show - S01E05 - Sample.mkv": no space before it) could let a pack ghost count as
+# imported without it
+SAMPLE_RE = re.compile(r"(^|/)samples?/|(^|/|[-._])sample\d*\.[a-z0-9]{2,4}$", re.I)
+GHOST_TRIES = 3                # Manual Import attempts for a ghost download before giving up on it
+GHOST_MIN_AGE = 5 * 60         # a ghost added this recently may be a grab Sonarr's queue doesn't show yet:
+                               # its space counts, but it's neither removed nor imported before that
+UNSETTLED = ("missingFiles", "error", "checkingUP", "checkingDL", "checkingResumeData", "moving")
+FAILED_AGE = 3600              # _FAILED_ SABnzbd folders must be this old before they're removed
+PLAYED_MEMORY = 30 * 86400     # how long a played file is remembered after Jellyfin stops listing it
+DELETED_MAX_BACK = 2 * 86400   # Sonarr's MissingFromDisk history is never read further back than this
+# how often to look up releases for a requested movie that's out but still missing: often right
+# after release (when releases appear), weekly after that (Radarr's RSS sync still grabs a new
+# release on its own when there's room; the lookup only matters when space is tight)
+MOVIE_NEW_DAYS = 30
+MOVIE_LOOKUP_NEW = 6 * 3600
+MOVIE_LOOKUP_OLD = 7 * 86400
+MOVIE_LOOKUP_RETRY = 3600      # after a failed lookup
+
+
+def movie_lookup_interval(m):
+    dates = [parse_ts(m.get(k)) for k in ("digitalRelease", "physicalRelease")]
+    dates = [x for x in dates if x] or [x for x in [parse_ts(m.get("inCinemas"))] if x]
+    released = min(dates) if dates else None
+    recent = released and (datetime.now(timezone.utc) - released).days < MOVIE_NEW_DAYS
+    return MOVIE_LOOKUP_NEW if recent else MOVIE_LOOKUP_OLD
+
+
+class Outage(Exception):
+    pass
+
+
+class SetupProblem(Exception):
+    """A setting in another app this script relies on is wrong (check_setup): the run stops before
+    changing anything. main() logs the problems (no traceback) and alerts once per distinct set."""
+    def __init__(self, problems):
+        super().__init__("\n".join(f"- {m}" for m in problems.values()))
+        self.sig = "setup: " + ", ".join(sorted(problems))
+
+
+class ConfigError(Exception):
+    pass
+
+
+def load_config(path):
+    """Read this setup's settings from the TOML file at `path` (see config.example.toml) into the
+    module's globals. Unknown keys are refused (a typo would otherwise be ignored silently)."""
+    import tomllib
+    global USERS, SEERR_URL, SEERR_SETTINGS, JELLYFIN_URL, QBIT_URL, SAB_INI, NTFY_URL, SHARED_VOLUME, \
+        LOW_SPACE_ALERT, LOW_SPACE_CLEAR, MARGIN, AHEAD, NEXT_SEASON_AT, FUTURE_DAYS, PRUNE_AFTER, \
+        EST_PER_MIN, EST_PER_MIN_DEFAULT
+    try:
+        with open(path, "rb") as f:
+            c = tomllib.load(f)
+    except FileNotFoundError:
+        raise ConfigError(f"no config file at {path} (copy config.example.toml there and fill it in)") from None
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path}: {e}") from None
+
+    def section(name, keys, required=()):
+        return check(c.get(name, {}), name, keys, required)
+
+    def check(sec, name, keys, required=()):
+        if not isinstance(sec, dict):
+            raise ConfigError(f"{path}: [{name}] must be a table")
+        unknown = set(sec) - set(keys)
+        missing = [k for k in required if k not in sec]
+        if unknown or missing:
+            raise ConfigError(f"{path}: [{name}]: " + "; ".join(
+                ([f"unknown key(s) {', '.join(sorted(unknown))}"] if unknown else [])
+                + ([f"missing {', '.join(missing)}"] if missing else [])))
+        return sec
+
+    def num(sec, name, key, default, scale=1, minimum=0):
+        """sec[key] in the config's unit (GB, days, MB per minute) times `scale`; `default` is
+        already in the script's unit (bytes, seconds) and returned as is."""
+        v = sec.get(key)
+        if v is None:
+            return default
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v < minimum:
+            raise ConfigError(f"{path}: [{name}] {key} must be a number >= {minimum}")
+        return v * scale
+
+    def text(sec, name, key, default=None, as_path=False):
+        v = sec.get(key, default)
+        if v is not None and (not isinstance(v, str) or not v):
+            raise ConfigError(f"{path}: [{name}] {key} must be a non-empty string")
+        return os.path.expanduser(v) if as_path and v else v
+
+    def volume(v, where):
+        if not isinstance(v, str) or not v.startswith("/"):
+            raise ConfigError(f"{path}: {where} must be an absolute path")
+        return v.rstrip("/") + "/"
+
+    unknown = set(c) - {"users", "seerr", "jellyfin", "qbittorrent", "sabnzbd", "ntfy", "shared_volume",
+                        "window", "prune", "size_estimates"}
+    if unknown:
+        raise ConfigError(f"{path}: unknown section(s) {', '.join(sorted(unknown))}")
+    users = c.get("users")
+    if not isinstance(users, dict) or not users:
+        raise ConfigError(f"{path}: no [users.<tag>] sections: at least one user is needed")
+    new_users = {}
+    for label, u in users.items():
+        sec = check(u, f"users.{label}", ("volume", "jellyfin_user", "seerr_id", "margin_gb"),
+                    ("volume", "jellyfin_user", "seerr_id"))
+        if isinstance(sec["seerr_id"], bool) or not isinstance(sec["seerr_id"], int):
+            raise ConfigError(f"{path}: [users.{label}] seerr_id must be a whole number")
+        new_users[label] = {"volume": volume(sec["volume"], f"[users.{label}] volume"),
+                            "jellyfin_user": text(sec, f"users.{label}", "jellyfin_user"),
+                            "seerr_id": sec["seerr_id"]}
+        if "margin_gb" in sec:
+            new_users[label]["margin"] = num(sec, f"users.{label}", "margin_gb", None, 1e9)
+    vols = [u["volume"] for u in new_users.values()]
+    for a in vols:
+        if any(b != a and b.startswith(a) for b in vols):
+            raise ConfigError(f"{path}: user volumes can't contain one another ({a})")
+    seerr = section("seerr", ("url", "settings"), ("settings",))
+    jf, qb = section("jellyfin", ("url",)), section("qbittorrent", ("url",))
+    sab, ntfy = section("sabnzbd", ("config",)), section("ntfy", ("url",))
+    shared = section("shared_volume", ("path", "alert_below_gb", "clear_above_gb"), ("path",) if "shared_volume" in c else ())
+    win = section("window", ("ahead", "next_season_at", "margin_gb", "future_days"))
+    prune = section("prune", ("after_days",))
+    sizes = section("size_estimates", ("default_mb_per_min", "profiles"))
+    profiles = sizes.get("profiles", {})
+    if not isinstance(profiles, dict) or any(not k.isdigit() or isinstance(v, bool) or not isinstance(v, (int, float))
+                                             for k, v in profiles.items()):
+        raise ConfigError(f"{path}: [size_estimates] profiles must map Sonarr quality profile ids to MB per minute")
+
+    USERS = new_users
+    SEERR_URL = text(seerr, "seerr", "url", SEERR_URL).rstrip("/")
+    SEERR_SETTINGS = text(seerr, "seerr", "settings", as_path=True)
+    JELLYFIN_URL = text(jf, "jellyfin", "url", JELLYFIN_URL).rstrip("/")
+    QBIT_URL = text(qb, "qbittorrent", "url", QBIT_URL).rstrip("/")
+    SAB_INI = text(sab, "sabnzbd", "config", as_path=True)
+    NTFY_URL = text(ntfy, "ntfy", "url")
+    SHARED_VOLUME = volume(shared["path"], "[shared_volume] path") if shared else None
+    LOW_SPACE_ALERT = num(shared, "shared_volume", "alert_below_gb", LOW_SPACE_ALERT, 1e9)
+    LOW_SPACE_CLEAR = num(shared, "shared_volume", "clear_above_gb", LOW_SPACE_CLEAR, 1e9)
+    MARGIN = num(win, "window", "margin_gb", MARGIN, 1e9)
+    AHEAD = int(num(win, "window", "ahead", AHEAD, minimum=1))
+    NEXT_SEASON_AT = int(num(win, "window", "next_season_at", NEXT_SEASON_AT))
+    FUTURE_DAYS = num(win, "window", "future_days", FUTURE_DAYS)
+    PRUNE_AFTER = num(prune, "prune", "after_days", PRUNE_AFTER, 86400)
+    EST_PER_MIN = {int(k): v * 1e6 for k, v in profiles.items()}
+    EST_PER_MIN_DEFAULT = num(sizes, "size_estimates", "default_mb_per_min", EST_PER_MIN_DEFAULT, 1e6)
+
+
+def log(msg, dry=False):
+    print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {'[dry-run] ' if dry else ''}{msg}", flush=True)
+
+
+def nfc(path):
+    return unicodedata.normalize("NFC", path or "")
+
+
+def parse_ts(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None
+
+
+class Api:
+    def __init__(self, name, base, headers):
+        self.name, self.base, self.headers = name, base.rstrip("/"), headers
+
+    def call(self, method, path, params=None, body=None, form=None, timeout=30):
+        url = self.base + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        headers = dict(self.headers)
+        data = None
+        if form is not None:
+            data = urllib.parse.urlencode(form).encode()
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        elif body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"{self.name} {method} {path}: HTTP {e.code} {e.read()[:300]!r}")
+        except OSError as e:  # connection refused, timeouts, ...
+            raise Outage(f"{self.name} unreachable: {e}")
+        return json.loads(raw) if raw.strip() else None
+
+    def get(self, path, timeout=30, **params):
+        return self.call("GET", path, params or None, timeout=timeout)
+
+
+def default_server(servers):
+    """Seerr's default non-4K Sonarr/Radarr server entry."""
+    return next(s for s in servers if s.get("isDefault") and not s.get("is4k"))
+
+
+def make_apis():
+    # Sonarr/Radarr connection details and the API keys come from Seerr's settings (on macOS,
+    # launchd jobs can be blocked from reading other apps' folders in ~/Library/Application Support)
+    with open(SEERR_SETTINGS) as f:
+        seerr = json.load(f)
+
+    def arr(name, servers):
+        c = next((s for s in servers or [] if s.get("isDefault") and not s.get("is4k")), None)
+        if c is None:
+            return None        # not set up in Seerr: the other one does on its own
+        base = f"{'https' if c.get('useSsl') else 'http'}://{c['hostname']}:{c['port']}{c.get('baseUrl') or ''}/api/v3"
+        return Api(name, base, {"X-Api-Key": c["apiKey"]})
+
+    sonarr, radarr = arr("Sonarr", seerr.get("sonarr")), arr("Radarr", seerr.get("radarr"))
+    if sonarr is None and radarr is None:
+        raise RuntimeError("Seerr has no default Sonarr or Radarr server: at least one is needed")
+    return {
+        "sonarr": sonarr,      # None without Sonarr (movies only)
+        "radarr": radarr,      # None without Radarr (TV only)
+        "seerr": Api("Seerr", f"{SEERR_URL}/api/v1", {"X-Api-Key": seerr["main"]["apiKey"]}),
+        "qbit": Api("qBittorrent", f"{QBIT_URL}/api/v2", {}),   # localhost auth bypass
+        "jf": Api("Jellyfin", JELLYFIN_URL,
+                  {"Authorization": f'MediaBrowser Token="{seerr["jellyfin"]["apiKey"]}"'}),
+        "cfg": seerr,
+    }
+
+
+def load_state():
+    try:
+        with open(STATE_PATH) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def save_state(st):
+    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1, sort_keys=True)
+    os.replace(tmp, STATE_PATH)
+
+
+def requested_seasons(d, s, eps, user):
+    """Seasons of series `s` that `user` asked for in Seerr: their requests, and ones made on their
+    behalf (Seerr stored a folder on their volume with it); None when there are none (then Sonarr's
+    monitoring rules). Someone else's request for a show in this user's library doesn't count.
+    A request that covered every season out at the time also covers seasons premiering later;
+    one for specific seasons covers only those."""
+    mine = season_requests(d, s, user)
+    if not mine:
+        return None
+    premiere = premieres(eps)
+    wanted = set()
+    for _, created, seasons, _ in mine:
+        wanted |= seasons
+        if covers_later(created, seasons, premiere):
+            wanted |= {n for n, a in premiere.items() if a is None or a > created}
+    return wanted
+
+
+def wants_new_seasons(d, s, eps, user):
+    """Would `user`'s window fetch a season of show `s` that hasn't premiered yet? Yes when there's
+    no Seerr request for it (Sonarr's monitoring rules apply), or one covered every season out at
+    the time (requested_seasons)."""
+    mine = season_requests(d, s, user)
+    premiere = premieres(eps)
+    return not mine or any(covers_later(created, seasons, premiere) for _, created, seasons, _ in mine)
+
+
+def season_requests(d, s, user):
+    """`user`'s Seerr requests for show `s` and the ones made on their behalf (a folder on their
+    volume stored with it), as d["tv_requests"] tuples. Season-less ones are ignored."""
+    return [x for x in d["tv_requests"].get(s.get("tvdbId"), []) if x[2] and user in (x[0], x[3])]
+
+
+def premieres(eps):
+    """season number -> first air date (None: no date yet), specials left out."""
+    premiere = {}
+    for e in eps:
+        a = parse_ts(e.get("airDateUtc"))
+        if e["seasonNumber"] > 0:
+            premiere.setdefault(e["seasonNumber"], None)
+            if a and (premiere[e["seasonNumber"]] is None or a < premiere[e["seasonNumber"]]):
+                premiere[e["seasonNumber"]] = a
+    return premiere
+
+
+def covers_later(created, seasons, premiere):
+    """Did a request for `seasons` ask for every season out when it was made (also when nothing had
+    aired yet: an upcoming show)? Then it covers seasons premiering later too."""
+    return bool(created) and {n for n, a in premiere.items() if a and a <= created} <= seasons
+
+
+def has_files(it, is_tv):
+    """Anything of this show/movie on disk (per Sonarr/Radarr)?"""
+    return (it.get("statistics") or {}).get("episodeFileCount") if is_tv else it.get("hasFile")
+
+
+def kept_ids(st):
+    """Episodes we unmonitored but still count as wanted: deferred, or upgrades paused."""
+    return set(st.get("deferred", [])) | set(st.get("paused_upgrades", []))
+
+
+def requester(r):
+    """Seerr request -> user label, by Seerr user id (display names can be changed by the users
+    themselves). A Seerr user windarr doesn't know counts as the owner of the folder Seerr
+    stored with the request (None if that's on no user's volume, or there's none)."""
+    uid = (r.get("requestedBy") or {}).get("id")
+    return next((label for label, cfg in USERS.items() if cfg["seerr_id"] == uid), None) \
+        or owner_of(r.get("rootFolder"))
+
+
+def owner_of(path):
+    """The user whose volume `path` is on, else None."""
+    for label, cfg in USERS.items():
+        if (path or "").startswith(cfg["volume"]):
+            return label
+    return None
+
+
+def ep_label(eps):
+    """[(season, episode)] -> 'S1E1, S1E4-6, S2E1'"""
+    out, run = [], []
+    for s, e in sorted(eps):
+        if run and s == run[-1][0] and e == run[-1][1] + 1:
+            run.append((s, e))
+            continue
+        if run:
+            out.append(run)
+        run = [(s, e)]
+    if run:
+        out.append(run)
+    return ", ".join(f"S{r[0][0]}E{r[0][1]}" + (f"-{r[-1][1]}" if len(r) > 1 else "") for r in out)
+
+
+# ---------------------------------------------------------------- gathering
+
+def gather(A, st):
+    S, R = A.get("sonarr"), A.get("radarr")   # (either may be missing, not both: make_apis)
+    d = {
+        "series": S.get("/series") if S else [],
+        "tags": {t["label"]: t["id"] for t in S.get("/tag")} if S else {},
+        "queue": S.get("/queue", pageSize=5000, includeUnknownSeriesItems="true")["records"] if S else [],
+        # the volumes' free space: Sonarr's root folders, or Radarr's without Sonarr
+        "roots": S.get("/rootfolder") if S else R.get("/rootfolder"),
+        "rqueue": R.get("/queue", pageSize=5000, includeMovie="true",
+                        includeUnknownMovieItems="true")["records"] if R else [],
+        "movies": R.get("/movie") if R else [],
+        "rtags": {t["label"]: t["id"] for t in R.get("/tag")} if R else {},
+        "requests": paged(A["seerr"], "/request", sort="modified", filter="all"),
+        "played": {},
+    }
+    # TV requests in Seerr (approved or completed) per series: (requester, created, seasons, owner
+    # of the folder Seerr stored with it)
+    d["tv_requests"] = {}
+    for r in d["requests"]:
+        tvdb = (r.get("media") or {}).get("tvdbId")
+        if r.get("type") == "tv" and r.get("status") in (2, 5) and tvdb and not r.get("is4k"):
+            d["tv_requests"].setdefault(tvdb, []).append(
+                (requester(r), parse_ts(r.get("createdAt")), {x["seasonNumber"] for x in r.get("seasons") or []},
+                 owner_of(r.get("rootFolder"))))
+    uids = st.get("jf_uids") or {}
+    for label, cfg in USERS.items():
+        if label not in d["tags"]:
+            continue
+        name = cfg["jellyfin_user"]
+
+        def played_items():
+            return A["jf"].get(f"/Users/{uids[name]}/Items", Recursive="true", IncludeItemTypes="Episode",
+                               IsPlayed="true", Fields="Path", EnableImages="false")["Items"]
+
+        def fetch_uids():
+            new = {u["Name"]: u["Id"] for u in A["jf"].get("/Users")}
+            if name not in new:
+                raise RuntimeError(f"Jellyfin user {name!r} not found")
+            return new
+        cached = name in uids
+        if not cached:
+            uids = fetch_uids()
+        try:
+            items = played_items()
+        except RuntimeError:
+            if not cached:
+                raise
+            uids = fetch_uids()     # the saved id may be stale (user deleted and recreated: HTTP 404)
+            items = played_items()
+        d["played"][label] = sorted(nfc(i["Path"]) for i in items if i.get("Path"))
+    st["jf_uids"] = uids
+    # torrents on the users' volumes, finished or not: a ghost download finishing (Sonarr's queue
+    # doesn't show it) must trigger a full run too
+    vols = tuple(c["volume"] for c in USERS.values())
+    ts = torrents(A, d)
+    d["torrents_fp"] = None if ts is None else sorted(
+        [t["hash"], t.get("progress", 0) >= 1] for t in ts if (t.get("content_path") or "").startswith(vols))
+    # remember played files: once Media Cleaner deletes one, Jellyfin no longer lists it, and a
+    # vanished file only counts as watched if its user played it (re-stamped at most daily, so the
+    # state file doesn't change every run)
+    now = time.time()
+    memory = st.setdefault("played_seen", {})
+    for label, paths in d["played"].items():
+        mem, cur = memory.setdefault(label, {}), set(paths)
+        for p in cur:
+            if now - mem.get(p, 0) > 86400:
+                mem[p] = int(now)
+        for p in [p for p, ts in mem.items() if p not in cur and now - ts > PLAYED_MEMORY]:
+            mem.pop(p)
+    return d
+
+
+def deleted_history(A, d, st):
+    """Sonarr's MissingFromDisk records (files deleted outside it, noticed by its rescan): the
+    backup for deletions window() didn't see before Sonarr did. Fetched once per run (only by a
+    window), from a cursor run() advances after clean runs; the first run starts from now. Records
+    a window already judged (deleted_done) are left out: each is judged once, with what was on
+    disk then."""
+    if A.get("sonarr") is None:
+        return []
+    if "deleted" not in d:
+        now = time.time()
+        cur = parse_ts(st.get("deleted_since"))
+        since = max(cur.timestamp(), now - DELETED_MAX_BACK) if cur else now
+        done = st.get("deleted_done", {})
+        d["deleted"] = [h for h in A["sonarr"].get("/history/since", date=utc_iso(since - 300), eventType=5)
+                        if (h.get("data") or {}).get("reason") == "MissingFromDisk" and str(h["id"]) not in done]
+        d["deleted_until"] = utc_iso(now)
+    return d["deleted"]
+
+
+def utc_iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def was_played(st, played, label, path):
+    p = nfc(path)
+    return p in played or p in st.get("played_seen", {}).get(label, {})
+
+
+def drop_show(st, label, s, eps, dry):
+    """`label` deleted everything show `s` had on disk, including `eps`, which they never played:
+    they dropped it."""
+    forgiven = st.setdefault("forgiven", {})
+    ids = {e["id"] for e in eps if str(e["id"]) not in forgiven}   # --undrop / re-request forgave these
+    if not ids:
+        return
+    dropped = st.setdefault("dropped", {})
+    cur = dropped.get(str(s["id"]))
+    if cur and cur["user"] == label:      # already dropped: remember these too (for --undrop)
+        cur["eps"] = sorted(set(cur["eps"]) | ids)
+        return
+    what = ep_label([(e["seasonNumber"], e["episodeNumber"]) for e in eps if e["id"] in ids])
+    dropped[str(s["id"])] = {"user": label, "title": s["title"], "ts": int(time.time()), "eps": sorted(ids)}
+    log(f"{label}: everything of {s['title']} on disk deleted, {what} unwatched: treating the show as "
+        f"dropped, nothing more of it gets downloaded (undo: a new Seerr request, or windarr --undrop)", dry)
+
+
+def undrop(st, key):
+    """Forget a drop. The deleted episodes and what the show was waiting for when it was dropped
+    are wanted again (returned: the window treats them as deferred: monitored and searched once in
+    the window). The deleted ones' deletion evidence is ignored from now on, until such an
+    episode has a file again."""
+    v = st.get("dropped", {}).pop(key, None)
+    if not v:
+        return set()
+    forgiven = st.setdefault("forgiven", {})
+    for i in v["eps"]:
+        forgiven[str(i)] = int(time.time())
+    back = set(v["eps"]) | set(v.get("wanted", []))
+    st["deferred"] = sorted(set(st.get("deferred", [])) | back)
+    return back
+
+
+def fingerprint(d):
+    vols = tuple(c["volume"] for c in USERS.values())
+
+    def gb(x):
+        return round((x or 0) / 1e9)
+
+    fp = {
+        "series": [[s["id"], s["tags"], s["monitored"], s["path"],
+                    [[x["seasonNumber"], x["monitored"]] +
+                     [(x.get("statistics") or {}).get(k, 0) for k in
+                      ("episodeCount", "episodeFileCount", "totalEpisodeCount", "sizeOnDisk")]
+                     for x in s.get("seasons", [])]] for s in d["series"]],
+        "queue": [[q["id"], q.get("episodeId"), q.get("status"), q.get("trackedDownloadState"), gb(q.get("sizeleft"))]
+                  for q in d["queue"]],
+        "rqueue": [[q["id"], gb(q.get("sizeleft"))] for q in d["rqueue"]
+                   if ((q.get("movie") or {}).get("path") or "").startswith(vols)],
+        "movies": [[m["id"], m.get("tags"), m.get("monitored"), m.get("hasFile"), m.get("isAvailable"),
+                    gb(m.get("sizeOnDisk"))] for m in d["movies"] if (m.get("path") or "").startswith(vols)],
+        "roots": [[r["path"], gb(r.get("freeSpace"))] for r in d["roots"] if r["path"].startswith(vols)],
+        "played": d["played"],
+        "torrents": d.get("torrents_fp"),
+        "requests": [[r["id"], r.get("status"), r.get("updatedAt")] for r in d["requests"]],
+    }
+    return hashlib.sha256(json.dumps(fp, sort_keys=True).encode()).hexdigest()
+
+
+# ---------------------------------------------------------------- Seerr requests
+
+def handle_requests(A, d, st, dry, baseline):
+    """Run the series search Seerr would have run, for TV requests of series no window manages: on
+    no user's volume, or tagged no-window. (A series on a user's volume is that user's window's job
+    even before check_shared has given it their tag.)"""
+    if A.get("sonarr") is None:
+        return                 # (Seerr takes TV requests only with a Sonarr server)
+    done = set(st.get("requests_done", []))
+    by_tvdb = {s.get("tvdbId"): s for s in d["series"] if s.get("tvdbId")}
+    skip = d["tags"].get(SKIP_TAG)
+    for r in d["requests"]:
+        rid = r["id"]
+        if rid in done:
+            continue
+        if baseline or r.get("type") != "tv" or r.get("is4k"):
+            done.add(rid)
+            continue
+        status = r.get("status")
+        if status == 1:          # pending approval
+            continue
+        if status in (3, 4):     # declined / failed
+            done.add(rid)
+            continue
+        s = by_tvdb.get((r.get("media") or {}).get("tvdbId"))
+        who = (r.get("requestedBy") or {}).get("displayName", "?")
+        if not s:
+            if time.time() - parse_ts(r.get("updatedAt")).timestamp() > REQUEST_GIVEUP:
+                log(f"Seerr request #{rid} ({who}): series still not in Sonarr after an hour, giving up", dry)
+                done.add(rid)
+            continue
+        if owner_of(s.get("path")) in d["tags"] and skip not in s["tags"]:
+            done.add(rid)        # the window takes care of it
+            continue
+        log(f"search {s['title']} (new Seerr request #{rid} by {who})", dry)
+        if not dry:
+            A["sonarr"].call("POST", "/command", body={"name": "SeriesSearch", "seriesId": s["id"]})
+        done.add(rid)
+    st["requests_done"] = sorted(done)
+
+
+# ---------------------------------------------------------------- shared titles
+
+def paged(api, path, **params):
+    """All results of a paged Seerr list endpoint."""
+    out = []
+    while True:
+        page = api.get(path, take=500, skip=len(out), **params)
+        out += page["results"]
+        if not page["results"] or len(out) >= page["pageInfo"]["results"]:
+            return out
+
+
+def seerr_media(A, d):
+    """Seerr's media list, fetched once per run (callers that delete entries update the cache)."""
+    if "_seerr_media" not in d:
+        d["_seerr_media"] = paged(A["seerr"], "/media", filter="all")
+    return d["_seerr_media"]
+
+
+def notify(title, body):
+    """Push to the ntfy topic in the config ([ntfy] url); without one it's only in the log. (Header
+    values must be ASCII: a non-ASCII title is sent in the body's first line instead.)"""
+    if not NTFY_URL:
+        return
+    try:
+        if not title.isascii():
+            title, body = "windarr", f"{title}\n{body}"
+        req = urllib.request.Request(NTFY_URL, data=body.encode(), headers={"Title": title, "Tags": "windarr"})
+        urllib.request.urlopen(req, timeout=20).read()
+    except Exception as e:
+        log(f"(ntfy push failed: {e})")
+
+
+def episodes(A, d, sid, fresh=False):
+    """Sonarr's episodes (with their files) of a series, fetched once per run. A step that changes
+    monitoring before a later step reads it updates these in place (undo_rewatch_monitoring).
+    fresh=True: a second copy, fetched when first asked for: the run's list can be minutes old by
+    then (an upgrade imported since makes an old path look deleted). Nothing updates that copy in
+    place: read its monitored flags only before changing them."""
+    cache = d.setdefault("_eps_fresh" if fresh else "_eps", {})
+    if sid not in cache:
+        cache[sid] = A["sonarr"].get("/episode", seriesId=sid, includeEpisodeFile="true")
+    return cache[sid]
+
+
+def owner_waiting(A, d, st, it, is_tv, owner, req_seasons):
+    """Is the title's current owner still waiting for more of it? Then it mustn't move.
+    Shows: running shows that pick up new seasons, when the owner's window would fetch those
+    (wants_new_seasons); monitored episodes outside the seasons just requested (Seerr only
+    re-monitors those); episodes our window deferred or paused.
+    Movies: it was monitored before this request (snapshot from the previous full run, because
+    Seerr sets a requested movie to monitored); without a snapshot, assume waiting."""
+    if not is_tv:
+        snap = st.get("mon_movies")
+        return True if snap is None else it["id"] in snap
+    eps = episodes(A, d, it["id"])
+    if it.get("status") in ("continuing", "upcoming") and it.get("monitorNewItems") == "all" \
+            and wants_new_seasons(d, it, eps, owner):
+        return True
+    kept = kept_ids(st)
+    for e in eps:
+        if e["seasonNumber"] > 0 and ((e["monitored"] and e["seasonNumber"] not in req_seasons) or e["id"] in kept):
+            return True
+    return False
+
+
+def undo_rewatch_monitoring(A, d, s, req_seasons):
+    """Seerr re-monitors the requested seasons in the owner's library. Episodes the owner already
+    watched (their file was deleted, per Sonarr history) go back to unmonitored, so nothing gets
+    downloaded into a library the requester can't see."""
+    deleted = {h.get("episodeId") for h in A["sonarr"].get("/history/series", seriesId=s["id"], eventType=5)}
+    ids = [e["id"] for e in episodes(A, d, s["id"])
+           if e["seasonNumber"] in req_seasons and e["monitored"] and not e["hasFile"] and e["id"] in deleted]
+    if ids:
+        A["sonarr"].call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})
+        for e in episodes(A, d, s["id"]):
+            if e["id"] in ids:
+                e["monitored"] = False   # later steps read the cached list
+        log(f"  unmonitored {len(ids)} already-watched episodes of {s['title']} again")
+
+
+def fix_season_flags(A, d, st, dry):
+    """Seerr's Sonarr sync shows a season as "processing" whenever Sonarr has it monitored with no
+    files, but Sonarr leaves a season monitored after its episodes were watched (and unmonitored).
+    Keep the flags meaning "wanted": switch a season off when all its episodes are unmonitored
+    with no file, and either it's fully watched (last episode aired 30+ days ago), or the show is
+    on a user's volume and its user didn't request that season in Seerr. Never for seasons holding
+    episodes the window deferred or paused. Only seasons whose episodes are all unmonitored
+    already are switched off; Seerr switches a season on again when someone requests it."""
+    cutoff = datetime.now(timezone.utc).timestamp() - 30 * 86400
+    kept = kept_ids(st)
+    for s in d["series"]:
+        cands = [x["seasonNumber"] for x in s.get("seasons", []) if x["seasonNumber"] > 0 and x["monitored"]
+                 and not (x.get("statistics") or {}).get("episodeFileCount")
+                 and not (x.get("statistics") or {}).get("episodeCount")
+                 and not (x.get("statistics") or {}).get("nextAiring")]
+        if not cands:
+            continue
+        owner = owner_of(s.get("path"))
+        eps = episodes(A, d, s["id"])
+        req = requested_seasons(d, s, eps, owner) if owner in USERS else None
+        off = []
+        for n in cands:
+            se = [e for e in eps if e["seasonNumber"] == n]
+            if not se or any(e["monitored"] or e["hasFile"] or e["id"] in kept for e in se):
+                continue
+            airs = [parse_ts(e.get("airDateUtc")) for e in se]
+            watched = all(airs) and max(a.timestamp() for a in airs) < cutoff
+            unrequested = owner in USERS and req is not None and n not in req
+            if watched or unrequested:
+                off.append(n)
+        if not off:
+            continue
+        log(f"switch off season(s) {', '.join(f'S{n}' for n in off)} of {s['title']} ({owner or 'no user'}'s): "
+            f"nothing in them is wanted anymore, so Seerr shouldn't show them as processing", dry)
+        if not dry:
+            full = A["sonarr"].get(f"/series/{s['id']}")
+            for x in full["seasons"]:
+                if x["seasonNumber"] in off:
+                    x["monitored"] = False
+            A["sonarr"].call("PUT", f"/series/{s['id']}", body=full)
+
+
+def tidy_seerr_deleted(A, d, dry):
+    """Stale Seerr labels of titles with nothing on disk, so nobody sees them: a title still in
+    Radarr/Sonarr on a user's volume only gets its "deleted" label reset (its requests stay: the
+    window uses them; it goes for good when it's pruned). One that no window manages (on no
+    user's volume) is cleared when Seerr shows it as "deleted", or as "processing" while nothing
+    is waiting (no monitored season / unmonitored movie); one gone from Radarr/Sonarr is cleared
+    when Seerr shows it as "deleted".
+    Entries Seerr touched in the last hour are skipped: a request approved during this run isn't
+    in the Radarr/Sonarr data fetched at its start and would look like a leftover."""
+    media = seerr_media(A, d)
+    recent = datetime.now(timezone.utc).timestamp() - 3600
+    tv = {s["tvdbId"]: s for s in d["series"] if s.get("tvdbId")}
+    mv = {m["tmdbId"]: m for m in d["movies"] if m.get("tmdbId")}
+    for m in media:
+        if m.get("status") not in (3, 7):   # 3 = processing, 7 = deleted (the whole title)
+            continue
+        touched = parse_ts(m.get("updatedAt"))
+        if touched is None or touched.timestamp() > recent:
+            continue                        # possibly a request from this very minute: next time
+        is_tv = m["mediaType"] == "tv"
+        it = tv.get(m.get("tvdbId")) if is_tv else mv.get(m.get("tmdbId"))
+        if it:
+            if has_files(it, is_tv):
+                continue
+            if owner_of(it.get("path")) in USERS:
+                # still in Radarr/Sonarr on a user's volume (e.g. a running show kept for new
+                # seasons): reset the label only, keeping the requests (the window uses them)
+                if m["status"] == 7:
+                    log(f"reset \"deleted\" label of {it['title']} in Seerr to unknown (requests kept)", dry)
+                    if not dry:
+                        A["seerr"].call("POST", f"/media/{m['id']}/unknown", body={})
+                continue
+            if m["status"] == 3 and (any(x["monitored"] for x in it.get("seasons", []) if x["seasonNumber"] > 0)
+                                     if is_tv else it.get("monitored")):
+                continue                    # really waiting for it: "processing" is right
+        elif m["status"] != 7:
+            continue                      # not in Radarr/Sonarr: only clear "deleted" ones
+        title = (it or {}).get("title") or f"{m['mediaType']} tmdb {m.get('tmdbId')}"
+        label = "deleted" if m["status"] == 7 else "processing"
+        log(f"clear \"{label}\" {title} in Seerr (entry {m['id']}; nothing on disk or coming)", dry)
+        if not dry:
+            A["seerr"].call("DELETE", f"/media/{m['id']}")
+
+
+def check_shared(A, d, st, dry):
+    """Sonarr/Radarr hold a title once, in one folder. When a new Seerr request comes from someone
+    whose library the title isn't in:
+      - if it has nothing on disk (e.g. the owner watched it and Media Cleaner deleted it), move it
+        to the requester: the folder and quality profile Seerr stored with the request, their tag.
+        Downloads already started into the old folder (Radarr searches right away) are removed;
+        the requester's window fetches it again into their folder;
+      - otherwise it's genuinely shared: push a notification once (they can't watch it there).
+    Titles on no user's volume are left alone. Then tags follow the volume: a user's tag is removed
+    from titles not on their volume (they'd split its downloads over two users' download clients)
+    and added to titles on it (Seerr's override rules, which tag requests, skip admins). The first
+    run only records what's already there.
+    Sets d["_moved"] once something moved (the windows then wait for the next run)."""
+    first = "shared_seen" not in st
+    seen_keys = set(st.get("shared_seen", []))
+    tv = {s.get("tvdbId"): s for s in d["series"] if s.get("tvdbId")}
+    mv = {m.get("tmdbId"): m for m in d["movies"] if m.get("tmdbId")}
+    msgs, moved = [], set()
+
+    oldest_first = sorted(d["requests"], key=lambda r: r.get("createdAt") or "")
+
+    def requests():   # oldest first: when two users ask for the same title, the first one gets it
+        for r in oldest_first:
+            if r.get("status") not in (2, 5) or r.get("is4k"):
+                continue
+            media, is_tv = r.get("media") or {}, r.get("type") == "tv"
+            it = tv.get(media.get("tvdbId")) if is_tv else mv.get(media.get("tmdbId"))
+            if it:
+                yield r, is_tv, it, f"{r.get('type')}:{r['id']}"
+
+    # a request made while the title was in the requester's own library is settled: mark it before
+    # anything moves, or once the title moved to someone else, this old request would look like a
+    # new one from another user (and move it back)
+    seen_keys |= {key for r, _, it, key in requests() if requester(r) == owner_of(it.get("path"))}
+    for r, is_tv, it, key in requests():
+        who, o = requester(r), owner_of(it.get("path"))
+        if who == o or key in seen_keys or o is None:
+            continue
+        seen_keys.add(key)
+        if first:
+            continue
+        name = (r.get("requestedBy") or {}).get("displayName") or who
+        on_disk = has_files(it, is_tv)
+        req_seasons = {x["seasonNumber"] for x in r.get("seasons") or []}
+
+        def leave(msg, undo=True):
+            """Not moved: tell, run no search for the request (handle_requests), and undo Seerr's
+            re-monitoring of what the owner already watched."""
+            msgs.append(msg)
+            st.setdefault("requests_done", []).append(r["id"])
+            if undo and is_tv and not dry:
+                undo_rewatch_monitoring(A, d, it, req_seasons)
+
+        if (is_tv, it["id"]) in moved:
+            # two users asked for it at once: the first one got it. No undo_rewatch_monitoring: the
+            # episodes it would unmonitor are the ones the new owner just asked for
+            leave(f"{name} requested {it['title']} ({it.get('year')}), but it was just moved to {o}'s "
+                  f"library for {o}'s request, so {name} can't watch it there. Left there; nothing "
+                  f"downloaded for {name}'s request.", undo=False)
+            continue
+        waiting = owner_waiting(A, d, st, it, is_tv, o, req_seasons)
+        if on_disk or waiting:
+            leave(f"{name} requested {it['title']} ({it.get('year')}), but it's in {o}'s library "
+                  f"({it.get('path')}"
+                  + ("" if on_disk else f"; {o} is still waiting for more of it")
+                  + f"), so {name} can't watch it there. Left where it is; nothing downloaded for "
+                  f"this request.")
+            continue
+        app = "sonarr" if is_tv else "radarr"
+        srv = default_server(A["cfg"][app])
+        anime = is_tv and it.get("seriesType") == "anime"
+        root = r.get("rootFolder") or (anime and srv.get("activeAnimeDirectory")) or srv["activeDirectory"]
+        if who in USERS and not root.startswith(USERS[who]["volume"]):
+            leave(f"{name} requested {it['title']} ({it.get('year')}), which is in {o}'s library with "
+                  f"nothing on disk, but Seerr stored no folder on {name}'s volume with the request, so "
+                  f"it wasn't moved. Move it by hand, or check {name}'s override rules in Seerr.")
+            continue
+        profile = r.get("profileId") or (anime and srv.get("activeAnimeProfileId")) or srv["activeProfileId"]
+        tags = d["tags"] if is_tv else d["rtags"]
+        managed = {tags[l] for l in USERS if l in tags}
+        new_tags = [t for t in it.get("tags") or [] if t not in managed] + ([tags[who]] if who in tags else [])
+        new_path = root.rstrip("/") + "/" + it["path"].rstrip("/").split("/")[-1]
+        qrecs = [q for q in (d["queue"] if is_tv else d["rqueue"])
+                 if q.get("seriesId" if is_tv else "movieId") == it["id"]]
+        log(f"move {'show' if is_tv else 'movie'} {it['title']} from {o}'s library to {name}'s "
+            f"({new_path}): {name} requested it and it has nothing on disk"
+            + (f"; removing {len({dl_key(q) for q in qrecs})} download(s) already started "
+               f"into the old folder" if qrecs else ""), dry)
+        if not dry:
+            api_path = f"/series/{it['id']}" if is_tv else f"/movie/{it['id']}"
+            full = A[app].get(api_path)
+            full.update(path=new_path, rootFolderPath=root, qualityProfileId=profile, tags=new_tags)
+            A[app].call("PUT", api_path, {"moveFiles": "false"}, body=full)
+            d["_moved"] = True   # even if what follows fails: the windows must wait for settled data
+            done = set()
+            for q in qrecs:
+                if dl_key(q) not in done:
+                    done.add(dl_key(q))
+                    dequeue(A[app], q["id"])
+        it.update(path=new_path, tags=new_tags, qualityProfileId=profile)
+        moved.add((is_tv, it["id"]))
+    st["shared_seen"] = sorted(seen_keys)
+
+    for app, items, tags, kind, editor, idfield in (
+            ("sonarr", d["series"], d["tags"], "show", "/series/editor", "seriesIds"),
+            ("radarr", d["movies"], d["rtags"], "movie", "/movie/editor", "movieIds")):
+        user_of = {tags[l]: l for l in USERS if l in tags}
+        to_add = {}   # user -> titles on their volume without their tag (one call per user)
+        for it in items:
+            o = owner_of(it.get("path"))
+            if o in tags and tags[o] not in (it.get("tags") or []):
+                to_add.setdefault(o, []).append(it)
+            bad = [t for t in it.get("tags") or [] if t in user_of and user_of[t] != o]
+            if not bad:
+                continue
+            log(f"remove tag {', '.join(user_of[t] for t in bad)} from {kind} {it['title']}: "
+                f"it's in {o or 'no user'}'s library", dry)
+            if not dry:
+                A[app].call("PUT", editor, body={idfield: [it["id"]], "tags": bad, "applyTags": "remove"})
+            it["tags"] = [t for t in it["tags"] if t not in bad]
+        for o, its in sorted(to_add.items()):
+            names = "; ".join(sorted(x["title"] for x in its))
+            log(f"add tag {o} to {len(its)} {kind}(s) in {o}'s library: {names[:300]}"
+                + ("..." if len(names) > 300 else ""), dry)
+            if not dry:
+                A[app].call("PUT", editor, body={idfield: [x["id"] for x in its], "tags": [tags[o]], "applyTags": "add"})
+            for x in its:
+                x["tags"] = (x.get("tags") or []) + [tags[o]]
+
+    for m in msgs:
+        log(m, dry)
+    if msgs and not dry:
+        notify("windarr: request for a title in someone else's library", "\n".join(msgs))
+    d["_shared_done"] = True   # every request looked at: run() may refresh the mon_movies snapshot
+
+
+def prune_empty(A, d, st, dry):
+    """Remove empty leftovers on the users' volumes from Radarr/Sonarr once they've stayed empty
+    for PRUNE_AFTER: movies that are unmonitored with no file, and shows with
+    no files, no monitored episodes (specials aside) and nothing we deferred, unless they're still
+    running and set to monitor new seasons. Files aren't touched (there are none) and no import
+    exclusion is added, so they can be requested again."""
+    if PRUNE_AFTER <= 0:
+        return                         # [prune] after_days = 0: never
+    seen_since = st.setdefault("prune_seen", {})
+    keep_ids = kept_ids(st)
+    queued_s = {q.get("seriesId") for q in d["queue"]}
+    queued_m = {q.get("movieId") for q in d["rqueue"]}
+    cands = {}
+    for m in d["movies"]:
+        if owner_of(m.get("path")) in USERS and not m.get("monitored") and not m.get("hasFile") \
+                and m["id"] not in queued_m:
+            cands[f"movie:{m['id']}"] = ("radarr", m)
+    for s in d["series"]:
+        if owner_of(s.get("path")) not in USERS or has_files(s, True) or s["id"] in queued_s:
+            continue
+        if s.get("status") in ("continuing", "upcoming") and s.get("monitorNewItems") == "all":
+            continue
+        eps = episodes(A, d, s["id"])
+        # a monitored special doesn't count: the windows leave specials to Sonarr, and one nobody
+        # ever finds would keep the show forever (e.g. a request that included season 0)
+        if any(e.get("hasFile") or e["id"] in keep_ids or (e.get("monitored") and e["seasonNumber"] > 0)
+               for e in eps):
+            continue
+        cands[f"series:{s['id']}"] = ("sonarr", s)
+    now = time.time()
+    for key in list(seen_since):
+        if key not in cands:
+            seen_since.pop(key)
+    removed = 0
+    for key, (app, it) in sorted(cands.items()):
+        first = seen_since.setdefault(key, now)
+        if now - first < PRUNE_AFTER or removed >= MAX_PRUNE_PER_RUN:
+            continue
+        kind = "movie" if app == "radarr" else "show"
+        log(f"remove empty {kind} {it['title']} ({it.get('year')}) from {app.capitalize()} "
+            f"({owner_of(it.get('path'))}'s, empty for {(now - first) / 86400:.0f}+ days)", dry)
+        if not dry:
+            A[app].call("DELETE", f"/{'movie' if app == 'radarr' else 'series'}/{it['id']}",
+                        {"deleteFiles": "false", "addImportExclusion": "false",
+                         "addImportListExclusion": "false"})
+            seen_since.pop(key, None)
+            lst = d["movies"] if app == "radarr" else d["series"]
+            lst[:] = [x for x in lst if x["id"] != it["id"]]
+        clear_seerr(A, d, app, it, dry)
+        removed += 1
+
+
+def clear_seerr(A, d, app, it, dry):
+    """Seerr's "Clear Data" for a pruned title: drops its Seerr entry with its requests, so it
+    shows as never requested (instead of "Deleted") and leaves the requester's list."""
+    if not it.get("tmdbId" if app == "radarr" else "tvdbId"):
+        return
+    media = seerr_media(A, d)
+    if app == "radarr":
+        hit = [m for m in media if m.get("mediaType") == "movie" and m.get("tmdbId") == it.get("tmdbId")]
+    else:
+        hit = [m for m in media if m.get("mediaType") == "tv" and m.get("tvdbId") == it.get("tvdbId")]
+    for m in hit:
+        log(f"  clear {it['title']} in Seerr (entry {m['id']}, with its requests)", dry)
+        if not dry:
+            A["seerr"].call("DELETE", f"/media/{m['id']}")
+            d["_seerr_media"] = [x for x in d["_seerr_media"] if x["id"] != m["id"]]
+
+
+# ---------------------------------------------------------------- windows
+
+def torrents(A, d):
+    """qBittorrent's torrent list, fetched once per run; None while qBittorrent is unreachable."""
+    if "_torrents" not in d:
+        try:
+            d["_torrents"] = A["qbit"].get("/torrents/info")
+        except Outage:
+            d["_torrents"] = None
+    return d["_torrents"]
+
+
+def torrent_files(A, d, h):
+    cache = d.setdefault("_tfiles", {})
+    if h not in cache:
+        cache[h] = A["qbit"].get("/torrents/files", hash=h)
+    return cache[h]
+
+
+def tracked_hashes(d):
+    """Download hashes a queue tracks (Sonarr's, Radarr's, and the ghosts added to Sonarr's)."""
+    return {(q.get("downloadId") or "").upper() for q in d["queue"] + d["rqueue"]}
+
+
+def is_media(name, size=None, largest=None):
+    """A video file Sonarr/Radarr would import (not a sample, .nfo, subtitle, artwork, ...). With
+    sizes, a file named like a sample is one only if it's also small (under a tenth of the torrent's
+    largest video): an episode titled "Sample" ("Show.S01E05.Sample.mkv") stays an episode."""
+    if not name.lower().endswith(MEDIA_EXT):
+        return False
+    if not SAMPLE_RE.search(name):
+        return True
+    return size is not None and largest is not None and size >= largest / 10
+
+
+def torrent_links(A, d, t, media_only=False):
+    """(highest and lowest hardlink count, bytes on disk, a file is missing) over a torrent's files;
+    files set to "do not download" in qBittorrent are never on disk and don't count. media_only:
+    only its video files (what an import links into the library)."""
+    hi, lo, size, missing = 0, None, 0, False
+    files = torrent_files(A, d, t["hash"])
+    largest = max((f.get("size") or 0 for f in files if f["name"].lower().endswith(MEDIA_EXT)), default=0)
+    for f in files:
+        if f.get("priority", 1) == 0 or (media_only and not is_media(f["name"], f.get("size"), largest)):
+            continue
+        try:
+            sb = os.lstat(os.path.join(t["save_path"], f["name"]))
+        except FileNotFoundError:
+            missing = True
+            continue
+        hi, lo = max(hi, sb.st_nlink), sb.st_nlink if lo is None else min(lo, sb.st_nlink)
+        size += sb.st_blocks * 512
+    return hi, lo or 0, size, missing
+
+
+def file_on_disk(f):
+    """A Sonarr/Radarr file record whose file is really there: they notice a deleted one only at
+    their next rescan."""
+    return bool(f) and os.path.exists(f.get("path") or "")
+
+
+def ep_on_disk(e):
+    return bool(e.get("hasFile")) and file_on_disk(e.get("episodeFile"))
+
+
+def movie_on_disk(m):
+    return bool(m.get("hasFile")) and file_on_disk(m.get("movieFile"))
+
+
+def eps_on_disk(A, d, sid):
+    """Ids of a series' episodes with a file on disk, as of when first asked for in the run (the
+    window's own deletions come after every caller: ghosts, cleanup)."""
+    cache = d.setdefault("_eps_on_disk", {})
+    if sid not in cache:
+        cache[sid] = {e["id"] for e in episodes(A, d, sid) if ep_on_disk(e)}
+    return cache[sid]
+
+
+def ep_map(A, d, sid):
+    """A series' episodes by id (the run's list, see episodes())."""
+    cache = d.setdefault("_ep_map", {})
+    if sid not in cache:
+        cache[sid] = {e["id"]: e for e in episodes(A, d, sid)}
+    return cache[sid]
+
+
+def grab_run(A, d, app, h):
+    """The grabs at the top of an app's history for download `h`: newest first, back to its newest
+    other event (one record per episode; re-grabs of the same release repeat them). Fetched once
+    per run, in one request (a big pack grabbed a few times has hundreds of records, many with the
+    same date: paging by date wouldn't be stable). Raises RuntimeError/Outage when the history can't
+    be read (not cached: tried again, except after a timeout: that app isn't asked again this run);
+    d["_lookup_ok"] / d["_lookup_error"] (the run's first error) feed run()'s alert."""
+    cache = d.setdefault("_grabs", {})
+    key = (app, h.upper())
+    if key not in cache:
+        if app in d.get("_hist_down", ()):
+            raise Outage(f"{app} history didn't answer earlier in this run")
+        try:
+            recs = A[app].get("/history", timeout=90, downloadId=h.upper(), pageSize=2000, sortKey="date",
+                              sortDirection="descending")["records"]
+        except (RuntimeError, Outage) as e:
+            d.setdefault("_lookup_error", f"{app} history: {e}"[:200])
+            if isinstance(e, Outage):      # a hanging app would cost 90 s per torrent
+                d.setdefault("_hist_down", set()).add(app)
+            raise
+        d["_lookup_ok"] = True
+        other = next((i for i, r in enumerate(recs) if r.get("eventType") != "grabbed"), None)
+        cache[key] = recs if other is None else recs[:other]
+    return cache[key]
+
+
+def waiting_grab(A, d, h, managed=frozenset(), kept=frozenset()):
+    """Is download `h` a Sonarr/Radarr grab still waiting for an import? A re-grab of a release the
+    app imported once before: it remembers those until it restarts and never queues or imports them
+    again. Yes when its newest events are grabs, the first of them less than GRAB_PROTECT ago (more
+    re-grabs of the same release don't restart the clock), for an episode or movie that has no file
+    on disk (Sonarr/Radarr notice a deleted one only at their next rescan) and no other download
+    queued, and, in a series a window manages (`managed`), that the window still wants (monitored,
+    or `kept`: as add_ghost_downloads sees it) or that someone picked by hand (Sonarr's interactive
+    search: a re-grab to rewatch something is for an episode Sonarr unmonitored when its file
+    went). Elsewhere (no-window series) any such episode counts.
+    Returns that app's name, "" if not, None when that can't be told (a failed lookup is noted in
+    d["_lookup_error"]: run() pushes when that keeps happening)."""
+    if "_wait_ctx" not in d:      # the same for every torrent of the run
+        d["_wait_ctx"] = {"real_eps": {q.get("episodeId") for q in d["queue"] if not q.get("ghost")},
+                          "real_movies": {q.get("movieId") for q in d["rqueue"]},
+                          "movie_of": {m["id"]: m for m in d["movies"]},
+                          "series_ids": {s["id"] for s in d["series"]}}
+    ctx = d["_wait_ctx"]
+    for app in ("sonarr", "radarr"):
+        if A.get(app) is None:
+            continue
+        try:
+            grabs = grab_run(A, d, app, h)
+            first = parse_ts(grabs[-1].get("date")) if grabs else None
+            if first is None or time.time() - first.timestamp() >= GRAB_PROTECT:
+                continue          # no recent grab (one without a date counts as old)
+            # (a series or movie that's no longer in Sonarr/Radarr has nothing to import into)
+            if app == "sonarr":
+                needed = [r for r in grabs if r.get("episodeId") and r.get("seriesId") in ctx["series_ids"]
+                          and r["episodeId"] not in ctx["real_eps"]
+                          and r["episodeId"] not in eps_on_disk(A, d, r["seriesId"])
+                          and (r["seriesId"] not in managed or r["episodeId"] in kept
+                               or (r.get("data") or {}).get("releaseSource") == "InteractiveSearch"
+                               or (ep_map(A, d, r["seriesId"]).get(r["episodeId"]) or {}).get("monitored"))]
+            else:
+                needed = [r for r in grabs if r.get("movieId") in ctx["movie_of"]
+                          and r["movieId"] not in ctx["real_movies"]
+                          and not movie_on_disk(ctx["movie_of"][r["movieId"]])]
+        except (RuntimeError, Outage) as e:   # (a timeout counts too: it keeps the torrent just the same)
+            d.setdefault("_lookup_error", f"{app}: {e}"[:200])
+            return None
+        if needed:
+            return app
+    return ""
+
+
+def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset()):
+    """Free space from download leftovers on a volume: finished torrents whose files are no longer
+    hardlinked into the library (watched and deleted by Media Cleaner, or never imported) and old
+    _FAILED_ SABnzbd folders. Only torrents in `categories`: the qBittorrent categories Sonarr and
+    Radarr download into (arr_categories), never manual or Prowlarr ones; None (not known yet): no
+    torrent is touched. A torrent that's a re-grab still waiting for its import (waiting_grab) is
+    kept: a push once it has been finished for REGRAB_PING_AFTER, removed once its grab is
+    GRAB_PROTECT old. One that can't be told is kept too. Returns bytes freed."""
+    freed = 0
+    if not os.path.ismount(vol.rstrip("/")):
+        return 0                      # volume gone: its torrents' files would all look "missing"
+    tracked = tracked_hashes(d)
+    ghosts_done, kept = st.get("ghosts_done", {}), kept_ids(st)
+    pinged = st.setdefault("regrab_pinged", {})
+    gone, msgs = [], []
+    ts = torrents(A, d)
+    for t in ts or []:                 # qBittorrent unreachable: nothing to clean up this run
+        if not (t.get("content_path") or "").startswith(vol) or t.get("progress", 0) < 1:
+            continue
+        if categories is None or t.get("category") not in categories:
+            continue
+        if t.get("state") in UNSETTLED:
+            continue
+        if t["hash"].upper() in tracked or time.time() - (t.get("completion_on") or 0) < ORPHAN_AGE:
+            continue
+        links, _, size, missing = torrent_links(A, d, t)
+        if missing or links != 1:      # a missing file: can't verify it, leave the torrent alone
+            continue
+        h = t["hash"].upper()
+        # a ghost we imported or gave up on is settled (an import by its files leaves the grab newest)
+        app = "" if h in ghosts_done else waiting_grab(A, d, h, managed, kept)
+        if app is None:
+            continue                   # can't tell whether it still waits for its import: keep it
+        if app:
+            if time.time() - (t.get("completion_on") or 0) > REGRAB_PING_AFTER and h not in pinged:
+                msgs.append(f"{app.capitalize()} grabbed {t['name'][:80]} again after importing it once "
+                            f"before, so it won't import it by itself. Import it by hand with "
+                            f"{app.capitalize()}'s Manual Import; windarr removes it "
+                            f"{GRAB_PROTECT // 86400} days after the grab otherwise.")
+                pinged[h] = int(time.time())
+            continue
+        gone.append((t, size))
+    if ts is not None:                 # forget pushes for torrents qBittorrent no longer has
+        present = {t["hash"].upper() for t in ts}
+        for h in [h for h in pinged if h not in present]:
+            pinged.pop(h)
+    for m in msgs:
+        log(f"{label}: {m}", dry)
+    if msgs and not dry:
+        notify("windarr: download won't be imported", "\n".join(msgs))
+    if gone:
+        freed += sum(s for _, s in gone)
+        log(f"{label}: remove finished torrents that aren't in the library ({freed / 1e9:.1f} GB): "
+            + "; ".join(t["name"][:70] for t, _ in gone), dry)
+        if not dry:
+            A["qbit"].call("POST", "/torrents/delete",
+                           form={"hashes": "|".join(t["hash"] for t, _ in gone), "deleteFiles": "true"})
+            deleted = {t["hash"] for t, _ in gone}
+            d["_torrents"] = [t for t in d["_torrents"] if t["hash"] not in deleted]
+    comp = os.path.join(vol, "Downloads", "complete")
+    for name in (os.listdir(comp) if os.path.isdir(comp) else []):
+        p = os.path.join(comp, name)
+        if name.startswith("_FAILED_") and time.time() - os.lstat(p).st_mtime > FAILED_AGE:
+            size = tree_bytes(p)
+            log(f"{label}: remove failed SABnzbd leftover {name[8:70]} ({size / 1e9:.1f} GB)", dry)
+            if not dry:
+                shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+            freed += size
+    return freed
+
+
+def movie_lookup(A, m, dry, label):
+    """Ask Radarr which releases exist for a movie (interactive search, no grab). Returns the size
+    of its preferred release that is either allowed now or rejected only for lack of disk space;
+    size 0 when there's nothing usable, so no space gets reserved for it."""
+    now = time.time()
+    try:
+        rel = A["radarr"].call("GET", "/release", {"movieId": m["id"]}, timeout=180) or []
+    except (Outage, RuntimeError) as e:
+        log(f"{label}: release lookup for {m['title']} failed ({e}), retrying in an hour", dry)
+        return {"ts": now, "size": 0, "error": True}
+
+    ok = [r for r in rel if not r.get("rejected")]
+    tight = [r for r in rel if r.get("rejected") and space_only(r.get("rejections"))]
+    pick = (ok or tight or [None])[0]
+    if not pick:
+        log(f"{label}: no usable release for movie {m['title']} ({len(rel)} found), "
+            f"not reserving space; looking again in {movie_lookup_interval(m) / 86400:g} days", dry)
+        return {"ts": now, "size": 0}
+    return {"ts": now, "size": pick.get("size") or 0, "fits": bool(ok)}
+
+
+def space_only(msgs):
+    return bool(msgs) and all(("free space" in m.lower() or "disk space" in m.lower()) for m in msgs)
+
+
+def manual_import_files(A, app, folder, dl):
+    """Manual Import's candidates for a download, minus files rejected for anything but free space
+    (a hardlink/move on the same volume needs none), ready for the ManualImport command. dl=None:
+    look the folder up by its files alone."""
+    files = []
+    params = {"folder": folder, "filterExistingFiles": "false"}
+    if dl:
+        params["downloadId"] = dl
+    for it in A[app].get("/manualimport", **params):
+        if not space_only([r.get("reason", "") for r in it.get("rejections") or []]) and it.get("rejections"):
+            continue
+        f = {k: it.get(k) for k in ("path", "quality", "languages", "releaseGroup", "indexerFlags")}
+        if dl:
+            f["downloadId"] = dl
+        if app == "sonarr":
+            if not it.get("series") or not it.get("episodes"):
+                continue
+            f.update(seriesId=it["series"]["id"], episodeIds=[e["id"] for e in it["episodes"]],
+                     releaseType=it.get("releaseType"))
+        else:
+            if not it.get("movie"):
+                continue
+            f["movieId"] = it["movie"]["id"]
+        files.append(f)
+    return files
+
+
+def add_ghost_downloads(A, d, st, vol, mine):
+    """Sonarr keeps every download hash it imported marked "imported" in memory (until it restarts),
+    so a release grabbed again (an episode whose file was deleted to make room came back into the
+    window) never shows in its queue and is never imported. Add such "ghost" downloads on `vol` to
+    d["queue"] as queue-like records (one per episode, trackedDownloadState "ghost"): the window
+    then counts their space, unblock_imports imports them once finished, and remove_download()
+    removes them through qBittorrent. A ghost: a torrent on the volume that no queue tracks, isn't
+    hardlinked into the library (not all of its video files), and whose newest
+    Sonarr history event is a grab for one of this user's series, for episodes no real queued
+    download is for. A ghost we imported (all its video files in the library now, or every
+    episode it was grabbed for that the window still wants has a file on disk) or gave up on is
+    remembered (ghosts_done): an import we ran by hand leaves Sonarr's newest event for the hash a
+    grab, so it would look like a ghost again once its library copy is deleted. Returns True when a
+    history lookup timed out (the window then waits a run: it can't see every ghost)."""
+    ts = torrents(A, d)
+    if not ts or A.get("sonarr") is None:
+        return
+    known, done = st.setdefault("ghosts", {}), st.setdefault("ghosts_done", {})
+    present = {t["hash"].upper() for t in ts}
+    for lst in (known, done):              # forget hashes qBittorrent no longer has
+        for h in [h for h in lst if h not in present]:
+            lst.pop(h)
+    tracked = tracked_hashes(d)
+    real_eps = {q.get("episodeId") for q in d["queue"] if not q.get("ghost")}
+    sids = {s["id"] for s in mine}
+    now = time.time()
+    kept = kept_ids(st)                    # deferred or upgrades paused: unmonitored, still wanted
+    unsure = False
+
+    def lacking(grabs):
+        """Grabbed episodes the window still wants (monitored, or kept) that have no file on disk."""
+        mon = {e["id"] for sid in {r["seriesId"] for r in grabs} for e in episodes(A, d, sid) if e["monitored"]}
+        return [r for r in grabs if (r["episodeId"] in mon or r["episodeId"] in kept)
+                and r["episodeId"] not in eps_on_disk(A, d, r["seriesId"])]
+
+    for t in ts:
+        h = t["hash"].upper()
+        if h in tracked or h in done or not (t.get("content_path") or "").startswith(vol):
+            continue
+        if t.get("state") in UNSETTLED:
+            continue
+        finished = t.get("progress", 0) >= 1
+        if finished:
+            _, lowest, _, missing = torrent_links(A, d, t, media_only=True)
+            if lowest > 1 and not missing:
+                # every video file is in the library (samples by name and size, see is_media):
+                # an imported download, seeding; a known ghost we imported (also when its grab named
+                # an episode the pack lacks). No history lookup needed
+                if h in known:
+                    done[h] = int(now)
+                    known.pop(h)
+                continue
+        try:
+            grabs = grab_run(A, d, "sonarr", h)
+        except RuntimeError:
+            continue                        # can't tell: not a ghost this run
+        except Outage:
+            unsure = True                   # a timeout: the window can't trust its picture this run
+            continue
+        mine_grabs = [r for r in grabs if r.get("seriesId") in sids and r.get("episodeId")]
+        if not grabs or (finished and mine_grabs and not lacking(mine_grabs)):
+            # settled: its newest event isn't a grab any more (imported by its download id, failed),
+            # or every episode it was grabbed for that the window still wants has a file on disk
+            # (whatever of it isn't linked doesn't matter: .nfo files, samples, extras, episodes whose
+            # library file is another release, watched ones). Known: a ghost we imported. Not known:
+            # a re-grab with nothing left to import (cleanup decides). Grabs for a series that left
+            # this window (e.g. tagged no-window) aren't settled here: below
+            if h in known:
+                done[h] = int(now)
+                known.pop(h)
+            continue
+        per_ep = {r["episodeId"]: r for r in mine_grabs if r["episodeId"] not in real_eps}
+        if not per_ep:
+            # not (or no longer) a ghost of this window: its series left it, or real downloads cover
+            # its episodes. Forget it (a later sighting starts with fresh tries); cleanup decides
+            known.pop(h, None)
+            continue
+        known.setdefault(h, {"tries": 0})
+        for r in per_ep.values():           # one record per episode (re-grabs repeat the same episodes)
+            d["queue"].append({
+                "id": f"ghost:{h}", "ghost": True, "downloadId": h, "seriesId": r["seriesId"],
+                "episodeId": r["episodeId"], "size": t.get("size") or 0, "sizeleft": t.get("amount_left") or 0,
+                "title": t["name"], "protocol": "torrent", "status": "ghost", "grabId": grabs[0]["id"],
+                "releaseSource": (grabs[0].get("data") or {}).get("releaseSource"),
+                "grabbedAt": (parse_ts(grabs[-1].get("date")) or datetime.now(timezone.utc)).timestamp(),
+                "young": now - (t.get("added_on") or 0) < GHOST_MIN_AGE,
+                "trackedDownloadState": "ghost", "outputPath": t.get("content_path")})
+    return unsure
+
+
+def remove_download(A, d, q, label, blocklist=False):
+    """Remove a queued download (with its files): through Sonarr's queue (told not to search a
+    replacement), or for a ghost straight from qBittorrent, its grab marked failed first when
+    `blocklist` (fail_grab: its queue doesn't track it). A young ghost is left for the next run.
+    Returns whether Sonarr searches its (monitored) episodes itself: True for a blocklisted ghost
+    with Redownload Failed on, None when it can't be blocklisted any more (removed anyway), RETRY
+    when that failed for now (not removed: the next run tries again), False otherwise (our own
+    search must run)."""
+    if q.get("ghost"):
+        if q.get("young"):
+            return False    # may be a grab Sonarr's queue doesn't show yet: next run decides
+        res = fail_grab(A, d, q, label) if blocklist else False
+        if res == RETRY:
+            return RETRY
+        A["qbit"].call("POST", "/torrents/delete", form={"hashes": q["downloadId"].lower(), "deleteFiles": "true"})
+        return res
+    dequeue(A["sonarr"], q["id"], blocklist)
+    return False
+
+
+def research_marks(st, eids, sonarr_searches, monitored=frozenset()):
+    """After removing a download, its episodes that are still wanted: our own search runs again
+    (marks cleared), except for monitored ones Sonarr searches itself (sonarr_searches True: its
+    search skips unmonitored ones), and for all of them when the release couldn't be blocklisted
+    (None: a search would just grab it again). Those are marked searched: no search of ours, only
+    the season-pack lookup later if they stay missing. Returns the ones marked."""
+    searched, season_searched = st.setdefault("searched", {}), st.setdefault("season_searched", {})
+    marked = set()
+    for e in eids:
+        season_searched.pop(str(e), None)
+        if sonarr_searches is None or (sonarr_searches is True and e in monitored):
+            searched[str(e)] = time.time()
+            marked.add(e)
+        else:
+            searched.pop(str(e), None)
+    return marked
+
+
+def unblock_imports(A, d, st, vol, dry, label):
+    """Sonarr/Radarr refuse an import when the volume has less free space than the file, even for
+    a hardlink or a move within the same volume, which needs no space. For the user's downloads
+    that sit on their volume and are blocked only by that check, run the import via Manual Import."""
+    tried = st.setdefault("manual_import", {})
+    path_of = {s["id"]: s["path"] for s in d["series"]}
+    live = set()
+    for app, recs in (("sonarr", d["queue"]), ("radarr", d["rqueue"])):
+        done = set()
+        for q in recs:
+            dl = q.get("downloadId")
+            live.add(dl)
+            target = path_of.get(q.get("seriesId"), "") if app == "sonarr" else \
+                ((q.get("movie") or {}).get("path") or "")
+            if not dl or dl in done or not target.startswith(vol) or \
+                    not (q.get("outputPath") or "").startswith(vol):
+                continue
+            done.add(dl)
+            msgs = [m for sm in q.get("statusMessages") or [] for m in sm.get("messages") or []]
+            if q.get("ghost"):
+                # finished, and the window wants it (monitored): Sonarr won't import it by itself
+                wanted = {r.get("episodeId") for r in recs if r.get("downloadId") == dl}
+                if q.get("sizeleft") or q.get("young") or not any(e["id"] in wanted and e["monitored"]
+                                                for e in episodes(A, d, q["seriesId"])):
+                    continue
+            elif q.get("trackedDownloadState") not in ("importPending", "importBlocked") or not space_only(msgs):
+                continue
+            if time.time() - tried.get(dl, 0) < 1800:
+                continue
+            tried[dl] = time.time()
+            if q.get("ghost"):
+                g = st.setdefault("ghosts", {}).setdefault(dl, {"tries": 0})
+                if g["tries"] >= GHOST_TRIES:
+                    give_up_ghost(A, d, st, q, [r for r in recs if r.get("downloadId") == dl], dry, label)
+                    continue
+                g["tries"] += 1
+            try:
+                # a ghost's hash can come back empty (Sonarr thinks it's imported): by its files then
+                files = manual_import_files(A, app, q["outputPath"], dl) or \
+                    (manual_import_files(A, app, q["outputPath"], None) if q.get("ghost") else [])
+            except (RuntimeError, Outage) as e:
+                log(f"{label}: manual import lookup for {q.get('title', dl)[:60]} failed, retrying in "
+                    f"30 min: {str(e)[:150]}", dry)
+                continue
+            if files:
+                why = "Sonarr grabbed it again after importing it once, so it won't import it by itself" \
+                    if q.get("ghost") else \
+                    f"{app.capitalize()} blocked it only for free space; it's a hardlink/move on the same volume"
+                log(f"{label}: import {q.get('title', dl)[:70]} ({why})", dry)
+                if not dry:
+                    A[app].call("POST", "/command", body={"name": "ManualImport", "files": files,
+                                                          "importMode": "copy" if q.get("ghost") else "auto"})
+    live |= set(st.get("ghosts", {}))   # a later user's ghosts join d["queue"] only in their window
+    for dl in list(tried):
+        if dl not in live:
+            tried.pop(dl)
+
+
+RETRY = "retry"    # fail_grab/remove_download: didn't work for now, the next run tries again
+
+
+def fail_grab(A, d, q, label):
+    """Mark a ghost's grab failed in Sonarr: it blocklists that release, so the next search picks
+    another one (its queue doesn't track a ghost, so DELETE /queue can't blocklist it). Returns
+    whether Sonarr then searches the grab's (monitored) episodes itself: its Redownload Failed
+    settings (read once per run; unreadable: assumed off, at worst our search duplicates Sonarr's),
+    the one for interactive searches if that's how it was grabbed. None when it can't be blocklisted:
+    its grab is gone from Sonarr's history, or the call has kept failing for GHOST_BLOCKLIST_GIVEUP
+    since the grab (the ghost is removed anyway); RETRY when the call failed for now."""
+    try:
+        A["sonarr"].call("POST", f"/history/failed/{q['grabId']}")
+    except (RuntimeError, Outage) as e:
+        gone = isinstance(e, RuntimeError) and "HTTP 404" in str(e)
+        stale = time.time() - (q.get("grabbedAt") or time.time()) > GHOST_BLOCKLIST_GIVEUP
+        log(f"{label}:   (marking {q.get('title', '')[:50]} failed in Sonarr didn't work"
+            + (": its grab is gone, removing it anyway" if gone else
+               ": still failing a day after its grab, removing it anyway" if stale else ", trying again next run")
+            + f": {str(e)[:120]})")
+        return None if gone or stale else RETRY
+    if "_dl_config" not in d:
+        try:
+            d["_dl_config"] = A["sonarr"].get("/config/downloadclient")
+        except (RuntimeError, Outage):
+            d["_dl_config"] = {}
+    c = d["_dl_config"]
+    return bool(c.get("autoRedownloadFailed")) and (
+        q.get("releaseSource") != "InteractiveSearch" or bool(c.get("autoRedownloadFailedFromInteractiveSearch")))
+
+
+def give_up_ghost(A, d, st, q, recs, dry, label):
+    """A ghost download Manual Import won't take: mark its grab failed in Sonarr (it blocklists the
+    release, so the next search picks another one), remove it; its episodes get searched again."""
+    log(f"{label}: {q['title'][:70]} still not imported after {GHOST_TRIES} tries: marking it failed in "
+        f"Sonarr (blocklisted) and removing it, so another release gets picked", dry)
+    if dry:
+        return
+    res = remove_download(A, d, q, label, blocklist=True)
+    if res == RETRY:
+        return                       # still a ghost: tried again after unblock_imports' 30-min wait
+    st.setdefault("ghosts_done", {})[q["downloadId"]] = int(time.time())
+    st.setdefault("ghosts", {}).pop(q["downloadId"], None)
+    eids = [r.get("episodeId") for r in recs if r.get("episodeId")]
+    mon = {e["id"] for e in episodes(A, d, q["seriesId"]) if e.get("monitored")}
+    research_marks(st, eids, res, mon)
+
+
+def resume_errored(A, d, st, vol, free, dry, label, categories):
+    """Torrents that hit a full volume sit in qBittorrent's error state; resume them once
+    what's left of them fits. Only Sonarr's/Radarr's (`categories`, as in cleanup_downloads)."""
+    ts = torrents(A, d)
+    if ts is None:
+        return
+    tried = st.setdefault("resumed", {})
+    for t in ts:
+        if t.get("state") != "error" or not (t.get("content_path") or "").startswith(vol):
+            continue
+        if categories is None or t.get("category") not in categories:
+            continue
+        if free < (t.get("amount_left") or 0) + 1e9 or time.time() - tried.get(t["hash"], 0) < 900:
+            continue
+        log(f"{label}: resume torrent stuck in error: {t['name'][:70]}", dry)
+        if not dry:
+            A["qbit"].call("POST", "/torrents/start", form={"hashes": t["hash"]})
+        tried[t["hash"]] = time.time()
+    hashes = {t["hash"] for t in ts}
+    for h in list(tried):
+        if h not in hashes:
+            tried.pop(h)
+
+
+def sab_category_dirs():
+    """SABnzbd's category folders ({lowercased name: absolute dir}) from its config file: Sonarr/Radarr
+    hide its API key. A category without a folder uses complete_dir, a relative one lies under it (as
+    SABnzbd does). None when it can't be read (launchd jobs may be kept out of other apps' folders)."""
+    if not SAB_INI:
+        return None
+    try:
+        with open(SAB_INI) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    raw, complete, section, cat = {}, "", None, None
+    for line in lines:
+        s = line.strip()
+        if s.startswith("[[") and section == "categories":
+            cat = s.strip("[]").lower()
+        elif s.startswith("[") and not s.startswith("[["):
+            section, cat = s.strip("[]"), None
+        elif "=" in s:
+            k, v = (x.strip() for x in s.split("=", 1))
+            v = v.strip('"')
+            if section == "misc" and k == "complete_dir":
+                complete = v
+            elif section == "categories" and cat and k == "dir":
+                raw[cat] = v
+    return {c: v if os.path.isabs(v) else os.path.join(complete, v) if v else complete for c, v in raw.items()}
+
+
+def check_setup(A, st, dry):
+    """The settings in other apps this script relies on: a wrong one breaks things quietly, so run()
+    stops before fetching or changing anything (SetupProblem: main() pushes once per distinct set of
+    problems). Checked hourly, and on every run while something is wrong (the fix is picked up right
+    away). Returns {key: one-line message}: empty when fine or not due. When it can't finish (an app
+    unreachable or answering with an error): with no known problem, an outage is left to the steps
+    that follow; otherwise (an outage while a problem is known, or any other error) it's raised: run()
+    stops on it, or alerts it after the run when nothing was wrong.
+    It also keeps the qBittorrent categories Sonarr's and Radarr's clients download into (and move
+    imported torrents to) in st["arr_categories"]: the only torrents cleanup_downloads and
+    resume_errored touch."""
+    now = time.time()
+    last = st.get("setup_problems") or {}
+    if not dry and not last and now - st.get("setup_checked", 0) < SETUP_CHECK_EVERY and "arr_categories" in st:
+        return {}
+    problems, arr_cats = {}, set()
+    try:
+        qprefs, qcats = A["qbit"].get("/app/preferences"), A["qbit"].get("/torrents/categories")
+        if not (qprefs.get("auto_tmm_enabled") or qprefs.get("use_category_paths_in_manual_mode")):
+            problems["qbit:category-paths"] = ("qBittorrent: 'Use Category paths in Manual Mode' is off (Options > "
+                                               "Downloads): every torrent lands on the shared drive")
+        qsave = qprefs.get("save_path") or ""
+        qtemp = (qprefs.get("temp_path") or "") if qprefs.get("temp_path_enabled") else ""
+        sab = sab_category_dirs()
+        for app, noun, catfield in (("sonarr", "Episodes", "tvCategory"), ("radarr", "Movies", "movieCategory")):
+            if A.get(app) is None:
+                continue
+            name = app.capitalize()
+            mm = A[app].get("/config/mediamanagement")
+            if not mm.get("copyUsingHardlinks"):
+                problems[f"{app}:hardlinks"] = (f"{name}: 'Use Hardlinks instead of Copy' is off (Settings > "
+                                                f"Media Management): imports become copies")
+            if not mm.get(f"autoUnmonitorPreviouslyDownloaded{noun}"):
+                problems[f"{app}:unmonitor"] = (f"{name}: 'Unmonitor Deleted {noun}' is off (Settings > Media "
+                                                f"Management): watched ones get downloaded again")
+            if not A[app].get("/config/downloadclient").get("enableCompletedDownloadHandling"):
+                problems[f"{app}:cdh"] = (f"{name}: 'Completed Download Handling' is off (Settings > Download "
+                                          f"Clients): nothing gets imported")
+            clients = [c for c in A[app].get("/downloadclient") if c.get("enable")]
+            for c in clients:
+                if c.get("implementation") == "QBittorrent":
+                    fields = {x.get("name"): x.get("value") for x in c.get("fields") or []}
+                    imported = catfield.replace("Category", "ImportedCategory")   # post-import category
+                    arr_cats |= {v for v in (fields.get(catfield), fields.get(imported)) if v}
+            roots = [r.get("path") or "" for r in A[app].get("/rootfolder")]
+            tags = {t.get("label"): t.get("id") for t in A[app].get("/tag")}
+            for label, cfg in USERS.items():
+                vol = cfg["volume"]
+                if label not in tags:
+                    continue
+                if not any(r.startswith(vol) for r in roots):
+                    problems[f"{app}:{label}:root"] = f"{name}: no root folder on {vol}"
+                # the clients for a user's titles, per protocol as Sonarr/Radarr pick them: those
+                # tagged for the user, else that protocol's untagged ones
+                mine = []
+                for impl in ("QBittorrent", "Sabnzbd"):
+                    same = [c for c in clients if c.get("implementation") == impl]
+                    mine += [c for c in same if tags[label] in (c.get("tags") or [])] or \
+                        [c for c in same if not c.get("tags")]
+                if not any(c.get("implementation") == "QBittorrent" for c in mine):
+                    problems[f"{app}:{label}:client"] = (f"{name}: no enabled qBittorrent download client tagged "
+                                                         f"'{label}' (or untagged, for a user with none of their own)")
+                for c in mine:
+                    cat = {x.get("name"): x.get("value") for x in c.get("fields") or []}.get(catfield) or ""
+                    if c.get("implementation") == "QBittorrent":
+                        qc = qcats.get(cat) or {}
+                        # relative folders lie under qBittorrent's default ones (an unfinished one under
+                        # its download-folder setting, on or off); unfinished torrents: the category's
+                        # own folder, none (False: straight into the save folder), or unset ("" too):
+                        # the global one if that's on
+                        save = os.path.join(qsave, qc.get("savePath") or "")
+                        dp = qc.get("download_path")
+                        unfinished = os.path.join(qprefs.get("temp_path") or qsave, dp) if isinstance(dp, str) and dp \
+                            else "" if dp is False else qtemp
+                        if not save.startswith(vol) or (unfinished and not unfinished.startswith(vol)):
+                            problems[f"qbit:{cat}"] = (
+                                f"qBittorrent category '{cat}' saves to {save or 'no folder'}"
+                                + (f", unfinished to {unfinished}" if unfinished else "") + f": not on {vol}")
+                    elif c.get("implementation") == "Sabnzbd" and sab is not None:
+                        where = sab.get(cat.lower(), "")
+                        if not where.startswith(vol):
+                            problems[f"sab:{cat}"] = (f"SABnzbd category '{cat}' saves to "
+                                                      f"{where or 'no folder (not set up in SABnzbd)'}: not on {vol}")
+        if A.get("sonarr") and not default_server(A["cfg"]["sonarr"]).get("preventSearch"):
+            problems["seerr:search"] = ("Seerr: 'Enable Automatic Search' is on for Sonarr (Settings > Services): "
+                                        "requests get searched all at once")
+        for label, cfg in USERS.items():
+            try:
+                who = A["seerr"].get(f"/user/{cfg['seerr_id']}").get("jellyfinUsername")
+            except RuntimeError as e:
+                if "HTTP 404" not in str(e):
+                    raise                  # Seerr answered with an error: can't tell, not "missing"
+                who = None
+            if who != cfg["jellyfin_user"]:
+                problems[f"seerr:user:{label}"] = (f"Seerr user {cfg['seerr_id']} is {who or 'missing'}, not "
+                                                   f"{cfg['jellyfin_user']} ([users.{label}] seerr_id in the config)")
+    except Outage:
+        if last:
+            raise                      # can't tell if it's fixed: the run stops as an outage (its own alert)
+        return {}                      # reported as an outage by the steps that follow
+    if SAB_INI and sab is None and not st.get("setup_sab_unreadable"):
+        log(f"(SABnzbd's config {SAB_INI} can't be read here: its category folders aren't checked)", dry)
+    st["arr_categories"] = sorted(arr_cats)   # (in a dry run too: its cleanup preview needs them)
+    if not dry:
+        st["setup_sab_unreadable"] = sab is None
+        st["setup_checked"] = now
+        st["setup_problems"] = problems
+    return problems
+
+
+def check_shared_space(d, st, dry):
+    """[shared_volume] in the config: e.g. a drive whose APFS volumes (the users', and whatever else
+    is on it) all draw on the same free space; quotas are ceilings, nothing is reserved. Push once
+    when its free space drops below LOW_SPACE_ALERT, and re-arm once it's back above LOW_SPACE_CLEAR."""
+    if not SHARED_VOLUME:
+        return
+    roots = [r for r in d["roots"] if r["path"].startswith(SHARED_VOLUME) and r.get("freeSpace") is not None]
+    if not roots:
+        return
+    free = roots[0]["freeSpace"]
+    if free < LOW_SPACE_ALERT and not st.get("low_space_alerted"):
+        name = os.path.basename(SHARED_VOLUME.rstrip("/"))
+        msg = (f"{name} has {free / 1e9:.0f} GB free. Every volume on that drive draws from the same free "
+               f"space, so none can grow once it's gone.")
+        log(msg, dry)
+        if not dry:
+            notify(f"windarr: {name} is running low", msg)
+            st["low_space_alerted"] = True
+    elif free > LOW_SPACE_CLEAR and st.get("low_space_alerted"):
+        st.pop("low_space_alerted", None)
+
+
+def tree_bytes(path):
+    """Disk use of a file or folder, counting only single-link files (hardlinked ones are in the
+    library already). Files vanishing meanwhile are skipped; unreadable folders raise."""
+    def fail(e):
+        if not isinstance(e, FileNotFoundError):
+            raise e
+    if os.path.isdir(path):
+        paths = (os.path.join(r, f) for r, _, fs in os.walk(path, onerror=fail) for f in fs)
+    else:
+        paths = [path]
+    total = 0
+    for p in paths:
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            continue
+        if st.st_nlink == 1:
+            total += st.st_blocks * 512
+    return total
+
+
+def inflight_bytes(A, d, vol):
+    """What downloads tracked by Sonarr/Radarr already occupy on the volume. Each queued download
+    is charged at its full size, so this part is added back to capacity. Anything else in
+    Downloads (seeding leftovers, failed jobs) isn't, so it counts as used space."""
+    tracked = {}
+    for q in d["queue"] + d["rqueue"]:
+        dl = (q.get("downloadId") or "").upper()
+        if dl:
+            tracked.setdefault(dl, q)
+    ts = torrents(A, d)
+    if ts is None:
+        # without qBittorrent's numbers, in-flight torrents would count as 0 bytes and the window
+        # would delete files and downloads to make room that isn't missing: stop this user's run
+        spath = {x["id"]: x.get("path") or "" for x in d["series"]}
+        if any(q.get("protocol") == "torrent"
+               and (spath.get(q.get("seriesId")) or (q.get("movie") or {}).get("path") or "").startswith(vol)
+               for q in d["queue"] + d["rqueue"]):
+            raise Outage("qBittorrent unreachable: can't measure in-flight downloads")
+        ts = []
+    total, done = 0, set()
+    for t in ts:
+        h, content = t["hash"].upper(), t.get("content_path") or ""
+        if h not in tracked or not content.startswith(vol):
+            continue
+        done.add(h)
+        dpath = t.get("download_path") or ""
+        base = dpath if dpath and content.startswith(dpath) else t["save_path"]
+        for f in torrent_files(A, d, t["hash"]):
+            path = os.path.join(base, f["name"])
+            total += tree_bytes(path if os.path.exists(path) else path + ".!qB")
+    for dl, q in tracked.items():      # usenet jobs unpacked onto the volume, waiting for import
+        out = q.get("outputPath") or ""
+        if dl not in done and q.get("protocol") == "usenet" and out.startswith(vol) and os.path.exists(out):
+            total += tree_bytes(out)
+    return total
+
+
+def pack_ok(r):
+    """A full-season release we'd grab: allowed, or rejected only for reasons we handle ourselves
+    (not all episodes monitored, not enough space, some episodes already on disk)."""
+    rej = [x.lower() for x in r.get("rejections") or []]
+    return r.get("fullSeason") and all(any(k in x for k in PACK_OK_REJECTIONS) for x in rej)
+
+
+def pack_ping(packs, key, pk, msg, dry):
+    """Push once per season (the "pinged" flag of the previous entry `pk` carries over)."""
+    packs[key]["pinged"] = pk.get("pinged") or packs[key].get("pinged")
+    if not packs[key]["pinged"]:
+        log(msg, dry)
+        if not dry:
+            notify("windarr: season can't be found", msg)
+        packs[key]["pinged"] = True
+
+
+def delete_episode_file(S, file_id):
+    """DELETE an episode file; already gone (HTTP 404) is fine."""
+    try:
+        S.call("DELETE", f"/episodefile/{file_id}")
+    except RuntimeError as e:
+        if "HTTP 404" not in str(e):
+            raise
+
+
+def dequeue(S, qid, blocklist=False):
+    """Remove a download from Sonarr's queue and the download client (files too), without letting
+    Sonarr search a replacement right away; optionally blocklist the release."""
+    S.call("DELETE", f"/queue/{qid}", {"removeFromClient": "true", "blocklist": "true" if blocklist else "false",
+                                        "skipRedownload": "true"})
+
+
+def dl_key(q):
+    """A queue record's download: its downloadId, or for a release Sonarr holds back (delay
+    profile: pending, no downloadId yet) its own queue id. The keys of window()'s `downloads`."""
+    return q.get("downloadId") or q["id"]
+
+
+def room_at(plans, wanted, capacity, p_idx, first_rank, exclude):
+    """Space a download can have at a series' place in the window (plan p_idx, from rank
+    first_rank on): capacity minus what allocate() puts first: earlier ranks, same-rank items of
+    series before it in the round, the next AHEAD of every show and the movies in the window.
+    Items in `exclude` (what the download itself replaces) don't count."""
+    before = 0
+    for i, q in enumerate(plans):
+        for it in q["items"]:
+            if not it["in"] or it["e"]["id"] in exclude:
+                continue
+            r = it["rank"]
+            earlier = r < first_rank or (r == first_rank and i < p_idx)
+            if earlier:
+                before += it["size"]
+    movies = sum(w["size"] for w in wanted if w["in"]) if first_rank >= AHEAD else 0
+    return capacity - before - movies
+
+
+def room_without(ctx, capacity, items):
+    """room_at for a download covering `items` ((plan index, item) pairs), measured on a window
+    planned as if those episodes cost nothing (on disk: just their file). The season-pack grab and
+    the oversized-pack guard both measure this way. Leaves the items' "in" flags from that
+    planning: callers plan again before relying on them. Returns (room, first item)."""
+    saved = [(it, it["size"]) for _, it in items]
+    for _, it in items:
+        it["size"] = it["fsize"] if it["kind"] == "present" else 0
+    ctx["allocate"](capacity)
+    for it, sz in saved:
+        it["size"] = sz
+    p_idx, first = min(items, key=lambda x: (x[1]["rank"], x[0]))
+    return room_at(ctx["plans"], ctx["wanted"], capacity, p_idx, first["rank"],
+                   {it["e"]["id"] for _, it in items}), first
+
+
+def pack_download_id(S, sid, title, since):
+    """The downloadId of a release we just grabbed for series sid, from Sonarr's grab history
+    (the queue shows a torrent's own name, which often differs from the release title)."""
+    for h in S.get("/history/series", seriesId=sid, eventType=1) or []:
+        when = parse_ts(h.get("date"))
+        if h.get("sourceTitle") == title and when and when.timestamp() >= since - 60 and h.get("downloadId"):
+            return h["downloadId"]
+    return None
+
+
+def season_packs(A, st, dry, label, ctx):
+    """Episodes in the window that searches haven't found for PACK_AFTER (common for anime only
+    released as season batches): look up the season's packs (Sonarr interactive search, slow;
+    run() calls this after every user's window) and grab one whole through Sonarr if it fits at
+    the stuck episodes' place in the window (room_without, on the window's reserved capacity, so
+    a bit stricter than oversized_packs and never undone by it); the window's usual rules then
+    drop the furthest-out episodes to fit it. Releases of unknown size and torrents reported with
+    0 seeders are skipped. A grabbed pack that's actively downloading but makes no progress for
+    PACK_STALL is removed and blocklisted so another can be tried. Otherwise push once for that
+    season. At most one lookup per user per run. API errors raise (RuntimeError is logged by run(),
+    an outage goes to main()'s outage handling)."""
+    S = A.get("sonarr")
+    if S is None:
+        return
+    packs = st.setdefault("packs", {})
+    now = time.time()
+    plans, downloads = ctx["plans"], ctx["downloads"]
+    # grabbed packs: follow them in the queue, drop stalled ones
+    for key, pk in list(packs.items()):
+        if pk.get("result") != "grabbed" or int(key.split(":")[0]) not in ctx["my_sids"]:
+            continue
+        if not pk.get("dl"):
+            if now - pk.get("looked", 0) > 300:
+                pk["looked"] = now
+                pk["dl"] = pack_download_id(S, pk["sid"], pk["title"], pk["ts"])
+            if not pk.get("dl"):
+                if now - pk["ts"] > 3600:     # never showed up
+                    pk["result"] = "lost"
+                continue
+            pk["moved"] = now
+        recs = downloads.get(pk["dl"])
+        if not recs:
+            if now - pk["ts"] > 1800:
+                pk["result"] = "done"         # imported (or removed by hand)
+            continue
+        q = recs[0]
+        left = q.get("sizeleft") or 0
+        active = left > 0 and q.get("status") == "downloading" \
+            and q.get("trackedDownloadState") in (None, "downloading")
+        if not active or left < pk.get("left", float("inf")) - 1e6:
+            pk["left"], pk["moved"] = left, now   # progressing, finished, waiting, or client down
+        elif now - pk.get("moved", now) > PACK_STALL:
+            log(f"{label}: season pack {pk['title'][:70]} made no progress for {PACK_STALL // 86400} days, "
+                f"removing and blocklisting it so another one can be tried", dry)
+            if not dry:
+                dequeue(S, q["id"], blocklist=True)
+                packs[key] = {"ts": 0, "result": "stalled", "pinged": pk.get("pinged")}
+            return
+    searched = st.get("searched", {})
+    stuck = {}
+    for i, p in enumerate(plans):
+        for it in p["items"]:
+            t = searched.get(str(it["e"]["id"]))
+            if it["in"] and it["kind"] == "missing" and it["aired"] and t and now - t > PACK_AFTER:
+                stuck.setdefault((p["s"]["id"], it["e"]["seasonNumber"]), (i, p, []))[2].append(it)
+    for (sid, n), (p_idx, p, its) in sorted(stuck.items()):
+        key = f"{sid}:{n}"
+        pk = packs.get(key) or {}
+        if pk.get("result") == "grabbed" or (pk and now - pk.get("ts", 0) < PACK_RETRY):
+            continue
+        title = p["s"]["title"]
+        retry_soon = {"ts": now - PACK_RETRY + 3600, "pinged": pk.get("pinged")}
+        try:
+            rel = S.call("GET", "/release", {"seriesId": sid, "seasonNumber": n}, timeout=900) or []
+        except (RuntimeError, Outage) as e:      # a 15-min timeout is a slow search, not an outage
+            log(f"{label}: season pack lookup for {title} S{n} failed, retrying in an hour: {str(e)[:120]}", dry)
+            packs[key] = dict(retry_soon, result="lookup failed")
+            return
+        ok = [r for r in rel if pack_ok(r) and r.get("size") and r.get("seeders") != 0]
+        season_items = [(p_idx, it) for it in p["items"] if it["e"]["seasonNumber"] == n
+                        and (it["kind"] == "missing" or (it["kind"] == "present" and it["in"]))]
+        room, _ = room_without(ctx, ctx["capacity"], season_items)
+        best = next((r for r in ok if r["size"] <= room), None)
+        if not best:
+            packs[key] = {"ts": now, "result": "none" if not ok else "too big"}
+            smallest = min((r["size"] for r in ok), default=0)
+            pack_ping(packs, key, pk, f"{label}'s {title} S{n}: {len(its)} episode(s) in the window can't be found "
+                      f"as single episodes, and "
+                      + (f"there's no usable season pack either ({len(rel)} releases found)." if not ok else
+                         f"the smallest usable season pack ({smallest / 1e9:.1f} GB) doesn't fit "
+                         f"({max(0, room) / 1e9:.1f} GB can be made free)."), dry)
+            return
+        log(f"{label}: {title} S{n} has no single-episode releases; grabbing season pack {best['title'][:80]} "
+            f"({best['size'] / 1e9:.1f} GB; the furthest-out episodes make way)", dry)
+        if not dry:
+            try:
+                S.call("POST", "/release", body={"guid": best["guid"], "indexerId": best["indexerId"]})
+            except RuntimeError as e:
+                log(f"{label}: grabbing that pack failed, retrying in an hour: {str(e)[:120]}", dry)
+                packs[key] = dict(retry_soon, result="grab failed")
+                return
+            packs[key] = {"ts": time.time(), "result": "grabbed", "title": best["title"], "sid": sid,
+                          "pinged": pk.get("pinged")}
+        return
+
+
+def oversized_packs(A, st, dry, label, ctx):
+    """A full-season pack in the queue (3+ episodes of one season, from the whole-season search,
+    RSS or by hand) that's still early in its download and too big for the room at its place in
+    the window would squeeze everything else: remove and blocklist it, and give its episodes their
+    own searches next run. Only packs at the front of the window count: one past the window's fill
+    is just dequeued by the window as usual (no blocklist), one that's finished or mostly done is
+    left alone. The pack's share for episodes that aren't candidates is already charged elsewhere,
+    so only the candidates' share is compared. Leaves "in" flags clobbered (room_without).
+    Returns True if it removed one (in a dry run: reports all, removes none)."""
+    pos = {}
+    for i, p in enumerate(ctx["plans"]):
+        for it in p["items"]:
+            pos[it["e"]["id"]] = (i, it)
+    removed = False
+    for dl, recs in ctx["downloads"].items():
+        q = recs[0]
+        items = [pos[r["episodeId"]] for r in recs if r.get("episodeId") in pos]
+        seasons = {r.get("seasonNumber") for r in recs}
+        size, left = q.get("size") or 0, q.get("sizeleft") or 0
+        if len(recs) < 3 or len(seasons) != 1 or not items or not size:
+            continue                         # not a season pack (e.g. a double episode)
+        if left < size * 0.5 or q.get("trackedDownloadState") not in (None, "downloading"):
+            continue                         # mostly or fully downloaded: let it finish
+        room, first = room_without(ctx, ctx["capacity"], items)
+        if not first["in"] or first.get("kept") or not first["dl"]:
+            continue                         # past the window's fill: the window dequeues it
+        share = size * len(items) / len(recs)
+        if share <= room + KEEP_SLACK:
+            continue
+        log(f"{label}: season pack {q.get('title', dl)[:70]} ({size / 1e9:.1f} GB) is bigger than the "
+            f"{max(0, room) / 1e9:.1f} GB the window has for it: removing and blocklisting it, its episodes "
+            f"get searched one by one", dry)
+        if not dry:
+            dequeue(A["sonarr"], q["id"], blocklist=True)
+            ss = st.setdefault("season_searched", {})
+            for _, it in items:             # make the episode-search fallback fire next run
+                ss[str(it["e"]["id"])] = time.time() - SEASON_FALLBACK - 1
+                st.setdefault("searched", {}).setdefault(str(it["e"]["id"]), time.time())
+            return True
+        removed = True
+    return removed and not dry
+
+
+def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None):
+    tag = d["tags"].get(label)
+    if tag is None and d["rtags"].get(label) is None:
+        return                 # no tag for this user in either app
+    skip = d["tags"].get(SKIP_TAG)
+    vol = cfg["volume"]
+    mine = []
+    for s in d["series"] if tag is not None else []:
+        if tag not in s["tags"] or skip in s["tags"]:
+            continue
+        if not s["path"].startswith(vol):
+            warned = st.setdefault("warned", [])
+            if s["id"] not in warned:
+                log(f"{label}: {s['title']} is tagged but stored at {s['path']}, skipping it", dry)
+                warned.append(s["id"])
+            continue
+        mine.append(s)
+    rtag, rskip = d["rtags"].get(label), d["rtags"].get(SKIP_TAG)
+    movies = [m for m in d["movies"] if rtag is not None and rtag in (m.get("tags") or [])
+              and rskip not in (m.get("tags") or []) and (m.get("path") or "").startswith(vol)]
+    if not mine and not movies:
+        return
+    if not os.path.ismount(vol.rstrip("/")):
+        raise RuntimeError(f"{vol} is not mounted")
+    # os.path.exists()/isdir() answer False when access is denied: on a volume this job can't read
+    # (launchd losing its removable-volume access) every file and folder would look deleted, and
+    # every show with unwatched episodes would be dropped
+    try:
+        os.listdir(vol)
+    except PermissionError as e:
+        raise RuntimeError(f"can't read {vol} ({e.strerror}); has launchd lost its access to removable "
+                           f"volumes? Skipping {label} until that's fixed") from None
+    # before the cleanup: it would delete them as orphans. A history lookup that timed out leaves the
+    # picture incomplete (a ghost's space and episodes unknown): this user waits for the next run
+    if add_ghost_downloads(A, d, st, vol, mine):
+        return True
+    cats = st.get("arr_categories")
+    cats = None if cats is None else set(cats)
+    if cleanup_downloads(A, d, st, vol, dry, label, cats, managed={s["id"] for s in mine}) and not dry:
+        return True   # deletions settle in the background: redo this user next run with real numbers
+    roots =[r for r in d["roots"] if r["path"].startswith(vol) and r.get("freeSpace") is not None]
+    if not roots:
+        raise RuntimeError(f"no Sonarr/Radarr root folder with free space info on {vol}")
+    free = roots[0]["freeSpace"]
+    unblock_imports(A, d, st, vol, dry, label)
+    resume_errored(A, d, st, vol, free, dry, label, cats)
+    played = set(d["played"].get(label, []))
+    deferred = set(st.get("deferred", []))
+    path_of = {s["id"]: s["path"] for s in d["series"]}
+    now = datetime.now(timezone.utc)
+
+    downloads = {}   # downloadId -> queue records (one per episode)
+    for q in d["queue"]:
+        if path_of.get(q.get("seriesId"), "").startswith(vol):
+            downloads.setdefault(dl_key(q), []).append(q)
+    q_by_ep = {}
+    for recs in downloads.values():
+        for q in recs:
+            if q.get("episodeId"):
+                q_by_ep[q["episodeId"]] = (q, len(recs))
+
+    plans, unrequested, stopped, gone, n_files = [], [], [], {}, 0
+    mine_eps = set()   # every episode of this user's series (state lists are shared by all users)
+    series_eps = []
+    for s in sorted(mine, key=lambda s: s["id"]):
+        eps = sorted(episodes(A, d, s["id"]), key=lambda e: (e["seasonNumber"], e["episodeNumber"]))
+        mine_eps.update(e["id"] for e in eps)
+        series_eps.append((s, eps))
+        for e in eps:
+            f = e.get("episodeFile") if e.get("hasFile") else None
+            if e["seasonNumber"] > 0 and f:
+                n_files += 1
+                if not file_on_disk(f):
+                    # deleted (Media Cleaner after watching, or by hand) but Sonarr hasn't rescanned
+                    gone.setdefault(s["id"], []).append(e)
+    gone_ids = {e["id"] for eps in gone.values() for e in eps}
+    by_id = {s["id"]: s for s in mine}
+
+    S = A["sonarr"]
+    early_dequeued = set()   # downloads removed before the plan (shared with later removals)
+    # files missing in several shows whose folders are still there: rather a volume problem than
+    # deletions (deleting a whole show in Jellyfin removes its folder)
+    odd = {sid: eps for sid, eps in gone.items() if os.path.isdir(by_id[sid]["path"])}
+    n_gone = sum(len(v) for v in odd.values())
+    if len(odd) > 1 and n_gone > 5 and n_gone > n_files / 2:
+        raise RuntimeError(f"{n_gone} of {n_files} episode files on {vol} look missing; not trusting that, "
+                           f"skipping {label} until it's checked")
+
+    # dropped shows: a new Seerr request by the user undoes a drop; deleting everything a show had
+    # on disk, not all of it played (seen gone here, or in Sonarr's MissingFromDisk history), makes one
+    dropped, forgiven = st.setdefault("dropped", {}), st.setdefault("forgiven", {})
+    for s in mine:
+        dshow = dropped.get(str(s["id"]))
+        if dshow and dshow["user"] == label and any(
+                label in (who, root_owner) and created and created.timestamp() > dshow["ts"]
+                for who, created, _, root_owner in d["tv_requests"].get(s.get("tvdbId"), [])):
+            log(f"{label}: {s['title']} requested again in Seerr: no longer treated as dropped", dry)
+            deferred.update(undrop(st, str(s["id"])))
+    ep_of = {e["id"]: e for _, eps in series_eps for e in eps}
+    unwatched = {}   # series id -> {episode id: episode}
+    for sid, eps in gone.items():
+        for e in eps:
+            if not was_played(st, played, label, e["episodeFile"].get("path")):
+                unwatched.setdefault(sid, {})[e["id"]] = e
+    judged = st.setdefault("deleted_done", {})
+    for h in deleted_history(A, d, st):
+        e = ep_of.get(h.get("episodeId"))
+        path = nfc(h.get("sourceTitle"))
+        if not e or h.get("seriesId") not in by_id or not path.startswith(vol):
+            continue
+        judged[str(h["id"])] = int(time.time())   # judged now, with what's on disk now
+        if e["seasonNumber"] == 0 or (e.get("hasFile") and e["id"] not in gone_ids):
+            continue                                       # a special, or it has a file again since
+        if not was_played(st, played, label, path):
+            unwatched.setdefault(h["seriesId"], {})[e["id"]] = e
+    for sid, cands in sorted(unwatched.items()):
+        now_eps = episodes(A, d, sid, fresh=True)
+        if any(e["seasonNumber"] > 0 and ep_on_disk(e) for e in now_eps):
+            continue   # something of it is still on disk: those episodes were just skipped
+        still = {e["id"] for e in now_eps if not ep_on_disk(e)}
+        eps = sorted((e for i, e in cands.items() if i in still), key=lambda e: (e["seasonNumber"], e["episodeNumber"]))
+        if eps:
+            drop_show(st, label, by_id[sid], eps, dry)
+
+    paused_now = set(st.get("paused_upgrades", []))
+    for s, eps in series_eps:
+        dshow = dropped.get(str(s["id"]))
+        if dshow and dshow["user"] == label:
+            # nothing more of it: unmonitor what's monitored (also on-disk episodes: no upgrades),
+            # remove its downloads; files still on disk stay until watched or deleted. What it was
+            # waiting for is remembered, for --undrop.
+            wanted_then = set(dshow.get("wanted", []))
+            for e in eps:
+                if e["seasonNumber"] == 0:
+                    continue
+                if e["id"] not in gone_ids and (e["monitored"] or e["id"] in deferred or e["id"] in paused_now):
+                    wanted_then.add(e["id"])
+                deferred.discard(e["id"])
+                if e.get("hasFile"):
+                    seen.add(e["id"])
+                qn = q_by_ep.get(e["id"])
+                if e["id"] not in gone_ids and (e["monitored"] or qn):
+                    stopped.append(({"s": s}, {"e": e, "q": qn[0] if qn else None}))
+            if not dry:
+                dshow["wanted"] = sorted(wanted_then)
+            continue
+        sizes = [e["episodeFile"]["size"] for e in eps if e.get("hasFile") and e.get("episodeFile")]
+        est = sum(sizes) / len(sizes) if sizes else \
+            (s.get("runtime") or 45) * EST_PER_MIN.get(s.get("qualityProfileId"), EST_PER_MIN_DEFAULT)
+        req = requested_seasons(d, s, eps, label)   # None: never requested via Seerr, follow Sonarr
+        items, charged_files = [], set()
+        for e in eps:
+            if e["seasonNumber"] == 0:
+                continue
+            f = e.get("episodeFile") if e.get("hasFile") else None
+            if e["id"] in gone_ids:
+                seen.add(e["id"])
+                deferred.discard(e["id"])
+                continue
+            if f:
+                forgiven.pop(str(e["id"]), None)           # has a file again: a new deletion counts
+            if f and nfc(f.get("path")) in played:
+                seen.add(e["id"])                          # still this user's: not "no longer managed"
+                deferred.discard(e["id"])                  # watched: not wanted anymore
+                continue                                   # watched; Media Cleaner deletes it
+            qn = q_by_ep.get(e["id"])
+            if not f and req is not None and e["seasonNumber"] not in req:
+                if e["monitored"] or qn:                   # e.g. a new season monitored by Sonarr
+                    unrequested.append(({"s": s}, {"e": e, "q": qn[0] if qn else None}))
+                deferred.discard(e["id"])
+                continue
+            if not (f or e["monitored"] or e["id"] in deferred or qn):
+                continue                                   # not requested, or watched and deleted
+            air = parse_ts(e.get("airDateUtc"))
+            if not f and not qn and (air is None or (air - now).total_seconds() > FUTURE_DAYS * 86400):
+                seen.add(e["id"])                          # airs too far out (or no date): hold no space
+                continue
+            if f:   # an upgrade may be downloading: both files exist until it's imported
+                # a file holding several episodes (S01E09-E10) is charged to the first of them only
+                kind, fsize = "present", (0 if f.get("id") in charged_files else f["size"])
+                charged_files.add(f.get("id"))
+                size = fsize + (((qn[0].get("size") or 0) / qn[1]) if qn else 0)
+            elif qn:
+                kind, fsize, size = "queued", 0, ((qn[0].get("size") or 0) / qn[1]) or est
+            else:
+                kind, fsize, size = "missing", 0, est
+            items.append({"e": e, "kind": kind, "size": size, "fsize": fsize, "q": qn[0] if qn else None, "file": f,
+                          "aired": bool(air and air <= now),
+                          "recent": bool(air and (now - air).total_seconds() < RECENT_AIR),
+                          "rank": len(items), "in": False})
+            seen.add(e["id"])
+        if items:
+            s0 = items[0]["e"]["seasonNumber"]
+            left = sum(1 for it in items if it["e"]["seasonNumber"] == s0)
+            later = [it["e"]["seasonNumber"] for it in items if it["e"]["seasonNumber"] > s0]
+            seasons = [s0] + ([later[0]] if later and left <= NEXT_SEASON_AT else [])
+            for it in items:
+                it["dl"] = it["kind"] == "present" or it["e"]["seasonNumber"] in seasons
+            season_eps = {}
+            for e in eps:
+                if e["seasonNumber"] > 0:
+                    season_eps.setdefault(e["seasonNumber"], []).append(e["id"])
+            plans.append({"s": s, "items": items, "seasons": seasons, "est": est, "season_eps": season_eps})
+
+    rescanned = st.setdefault("rescanned", {})
+    for sid, eps in gone.items():
+        if time.time() - rescanned.get(str(sid), 0) < 1800:
+            continue
+        lost = unwatched.get(sid, {})
+        parts = [f"{ep_label([(e['seasonNumber'], e['episodeNumber']) for e in grp])} {what}"
+                 for grp, what in (([e for e in eps if e["id"] not in lost], "watched"),
+                                   ([e for e in eps if e["id"] in lost], "NOT watched")) if grp]
+        log(f"{label}: {by_id[sid]['title']} {', '.join(parts)}: deleted from disk, asking Sonarr to rescan", dry)
+        if not dry:
+            # watched or skipped: not wanted again (checked on fresh data: not an upgrade's old path)
+            ids = [e["id"] for e in episodes(A, d, sid, fresh=True) if e["monitored"] and e["id"] in {x["id"] for x in eps}
+                   and not ep_on_disk(e)]
+            if ids:
+                S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})
+            S.call("POST", "/command", body={"name": "RescanSeries", "seriesId": sid})
+        rescanned[str(sid)] = time.time()
+    for sid in list(rescanned):
+        if int(sid) not in gone and time.time() - rescanned[sid] > 1800:
+            rescanned.pop(sid)
+    # unmonitor, and remove downloads that are only for these episodes (no blocklist)
+    stop_ids = {it["e"]["id"] for _, it in unrequested + stopped}
+    for why, lst in (("season not requested in Seerr", unrequested), ("show dropped", stopped)):
+        if not lst:
+            continue
+        log(f"{label}: unmonitor ({why}): {'; '.join(sorted({p['s']['title'] for p, _ in lst}))} "
+            f"{ep_label([(it['e']['seasonNumber'], it['e']['episodeNumber']) for _, it in lst])}", dry)
+        for _, it in lst:
+            q = it["q"]
+            dl = q and dl_key(q)
+            if dl and dl not in early_dequeued and all(r.get("episodeId") in stop_ids for r in downloads.get(dl, [q])):
+                log(f"{label}: remove download ({why}): {q.get('title')}", dry)
+                if not dry:
+                    remove_download(A, d, q, label)
+                early_dequeued.add(dl)
+        ids = [it["e"]["id"] for _, it in lst if it["e"]["monitored"]]
+        if ids and not dry:
+            S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})
+    if early_dequeued and not dry:
+        # their files are deleted in the background: plan this user next run, with real numbers
+        st["deferred"] = sorted(deferred)
+        return True
+    # requested movies that are out (or already downloading) get space before any TV
+    movie_dl = {}
+    for q in d["rqueue"]:
+        if ((q.get("movie") or {}).get("path") or "").startswith(vol):
+            movie_dl.setdefault(dl_key(q), q)
+    q_by_movie = {q.get("movieId"): q for q in movie_dl.values()}
+    lookups = st.setdefault("movie_lookup", {})
+    wanted = []
+    for m in sorted(movies, key=lambda m: m["id"]):
+        q, mid = q_by_movie.get(m["id"]), str(m["id"])
+        if m.get("hasFile") or not m.get("monitored") or not (m.get("isAvailable") or q):
+            continue
+        if q:
+            wanted.append({"m": m, "q": q, "kind": "queued", "size": q.get("size") or 0, "in": False})
+            continue
+        lk = lookups.get(mid)
+        if not lk or time.time() - lk["ts"] > (MOVIE_LOOKUP_RETRY if lk.get("error") else movie_lookup_interval(m)):
+            lk = lookups[mid] = movie_lookup(A, m, dry, label)
+        if lk.get("size"):   # a release exists that fits, or is rejected only for lack of space
+            wanted.append({"m": m, "q": None, "kind": "missing", "size": lk["size"], "in": False,
+                           "fits": lk.get("fits"), "lookup_ts": lk["ts"]})
+    wanted_dl = {dl_key(w["q"]) for w in wanted if w["q"]}
+
+    # Every queued download costs its full size; what in-flight downloads already occupy on the
+    # volume is added back (it's part of those sizes), so capacity stays put while they progress.
+    cand_eps = {it["e"]["id"] for p in plans for it in p["items"]}
+    other = 0
+    for d_id, recs in downloads.items():
+        if d_id in early_dequeued:
+            continue   # removed above (in a dry run: would be)
+        # candidate episodes are charged their share (size / episodes) as items; the rest of a
+        # download (e.g. the watched episodes of a season pack) is charged here
+        n_rest = sum(1 for r in recs if r.get("episodeId") not in cand_eps)
+        other += (recs[0].get("size") or 0) * n_rest / len(recs)
+    other += sum(q.get("size") or 0 for k, q in movie_dl.items() if k not in wanted_dl)
+    inflight = inflight_bytes(A, d, vol)
+    present = sum(it["fsize"] for p in plans for it in p["items"])
+    capacity = free + present + inflight - cfg.get("margin", MARGIN) - other
+
+    # Order: the next AHEAD episodes of every series (in rounds), then requested movies, then what's
+    # past them but already on disk or downloading. Nothing else past the next AHEAD is fetched
+    msearched = st.setdefault("movie_searched", {})
+    longest = max((len(p["items"]) for p in plans), default=0)
+
+    def allocate(cap):
+        total, open_ = 0, [True] * len(plans)
+        for p in plans:
+            for it in p["items"]:
+                it["in"] = it["kept"] = False
+        for w in wanted:
+            w["in"] = False
+
+        def fill_tv(ranks):
+            nonlocal total
+            for r in ranks:
+                for i, p in enumerate(plans):
+                    if not open_[i] or r >= len(p["items"]):
+                        continue
+                    it = p["items"][r]
+                    committed = it["kind"] != "missing" or str(it["e"]["id"]) in st.get("searched", {})
+                    limit = cap + (KEEP_SLACK if committed else 0)
+                    if not it["dl"] or total + it["size"] > limit:
+                        open_[i] = False
+                        continue
+                    it["in"] = True
+                    total += it["size"]
+
+        fill_tv(range(min(AHEAD, longest)))
+        for w in wanted:   # a movie already downloading always keeps its place
+            committed = w["kind"] == "queued" or str(w["m"]["id"]) in st.get("movie_reserved", [])
+            if w["kind"] == "queued" or total + w["size"] <= cap + (KEEP_SLACK if committed else 0):
+                w["in"] = True
+                total += w["size"]
+        # past those, what's on disk stays (in rounds, while it fits): deletions after a gap only
+        # make room for the next AHEAD episodes of every series and for movies. Then downloads
+        # already running past them (also a grab by hand from a later season) stay in the room
+        # that's left without deleting anything. Nothing else past the next AHEAD is fetched: free
+        # space stays free. "kept": in only through this step (past the window's fill)
+        def keep(kind, cap):
+            nonlocal total
+            for r in range(longest):
+                for p in plans:
+                    it = p["items"][r] if r < len(p["items"]) else None
+                    if it and it["kind"] == kind and not it["in"] and total + it["size"] <= cap + KEEP_SLACK:
+                        it["in"] = it["kept"] = True
+                        total += it["size"]
+        keep("present", cap)
+        keep("queued", cap - sum(it["fsize"] for p in plans for it in p["items"]
+                                 if it["kind"] == "present" and not it["in"]))
+        return total
+
+    # A download that's kept because some of its episodes are in the window (a season pack) still
+    # writes its other episodes too (and upgrades in it): reserve their share and fill the window
+    # again, until the set of kept downloads stops changing.
+    # (kept only grows, so capacity only shrinks and this settles; a download whose last
+    # in-window episode drops out stays reserved this run: conservative, never over-committed)
+    base = capacity
+    ctx = {"plans": plans, "wanted": wanted, "downloads": downloads, "allocate": allocate,
+           "capacity": base, "my_sids": {s["id"] for s in mine}}
+    if oversized_packs(A, st, dry, label, ctx):
+        return True   # recompute without it next run
+    def plan(start):
+        """allocate(), then reserve the out-of-window share of downloads kept by in-window
+        episodes and fill again; kept only grows, so this settles."""
+        cap, kept = start, set()
+        tot = allocate(cap)
+        for _ in range(5):
+            kept |= {dl_key(it["q"]) for p in plans for it in p["items"] if it["in"] and it["q"]}
+            reserved = sum(it["size"] - it["fsize"] for p in plans for it in p["items"]
+                           if not it["in"] and it["q"] and dl_key(it["q"]) in kept)
+            if start - reserved == cap:
+                break
+            cap = start - reserved
+            tot = allocate(cap)
+        return cap, tot
+
+    capacity, total = plan(base)
+    # Downloads the plan doesn't keep are removed from the queue below. Plan again as if they're
+    # already gone (their episodes missing again, at the usual estimate), so a big one being
+    # dropped doesn't push everything else out of the window first.
+    final_kept = {dl_key(it["q"]) for p in plans for it in p["items"] if it["in"] and it["q"]}
+    drop = {dl: recs for dl, recs in downloads.items()
+            if dl not in final_kept and any(r.get("episodeId") in cand_eps for r in recs)}
+    if drop:
+        for p in plans:
+            for it in p["items"]:
+                if it["q"] and dl_key(it["q"]) in drop:
+                    if it["kind"] == "present":
+                        it["size"] = it["fsize"]
+                    else:
+                        it["kind"], it["size"] = "missing", p["est"]
+                    it["q"] = None
+        capacity, total = plan(base)
+        final_kept = {dl_key(it["q"]) for p in plans for it in p["items"] if it["in"] and it["q"]}
+    # deletions below only make room for what's really kept: downloads the final plan keeps
+    capacity = base - sum(it["size"] - it["fsize"] for p in plans for it in p["items"]
+                          if not it["in"] and it["q"] and dl_key(it["q"]) in final_kept)
+
+    all_items = [(p, it) for p in plans for it in p["items"]]
+    fetch = sum(it["size"] - it["fsize"] for _, it in all_items if it["in"]) \
+        + sum(w["size"] for w in wanted if w["in"]) - inflight   # still to download, incl. upgrades
+    # files shared with an episode in the window (multi-episode files) are never deleted
+    in_files = {(it["file"] or {}).get("id") for _, it in all_items if it["in"] and it["kind"] == "present"}
+    outside = [(p, it) for p, it in all_items if it["kind"] == "present" and not it["in"]
+               and (it["file"] or {}).get("id") not in in_files]
+    # outside episodes hold just their file: an upgrade share in a kept download is already taken
+    # out of capacity, and an upgrade the window doesn't keep is removed below
+    need = total + sum(it["fsize"] for _, it in outside) - capacity - KEEP_SLACK
+    need = min(need, max(0, fetch))           # only delete to make room for earlier episodes
+    # deleting goes by file: a file holding several episodes (S01E09-E10) frees its size once,
+    # and all its episodes go
+    by_file = {}
+    for p, it in outside:
+        by_file.setdefault(it["file"]["id"], []).append((p, it))
+    evict, evict_files = [], set()
+    for p, it in sorted(outside, key=lambda x: -x[1]["rank"]):
+        fid = it["file"]["id"]
+        if need <= 0 or len(evict_files) >= MAX_EVICT_PER_RUN:
+            break
+        if fid in evict_files:
+            continue
+        evict_files.add(fid)
+        evict += by_file[fid]
+        need -= it["file"].get("size") or 0
+    evict_ids = {it["e"]["id"] for _, it in evict}
+
+    acts = {"search": [], "monitor": [], "unmonitor": [], "evict": [], "dequeue": [],
+            "pause": [], "resume": []}
+    searched = st.setdefault("searched", {})
+    season_searched = st.setdefault("season_searched", {})   # covered by a season search, not yet by its own
+    force_episode = set()
+    paused = set(st.get("paused_upgrades", []))  # on disk, outside the window: unmonitored by us
+    for _, it in all_items:                      # deferred ones that got a file again count as paused
+        if it["kind"] == "present" and it["e"]["id"] in deferred:
+            deferred.discard(it["e"]["id"])
+            if not it["e"]["monitored"]:
+                paused.add(it["e"]["id"])
+    for p, it in all_items:
+        e, eid = it["e"], it["e"]["id"]
+        if it["kind"] == "present":
+            if it["in"] and not it["kept"]:
+                if eid in paused:
+                    acts["resume"].append((p, it))
+            else:   # outside the window, or only kept there (past the next AHEAD): stays on disk
+                if it["q"] and dl_key(it["q"]) not in final_kept:
+                    acts["dequeue"].append((p, it))    # an upgrade for an episode outside the window
+                if eid in evict_ids:
+                    acts["evict"].append((p, it))
+                elif e["monitored"]:
+                    acts["pause"].append((p, it))      # no upgrades while outside the window
+            continue
+        if it["in"]:
+            if not e["monitored"]:
+                acts["monitor"].append((p, it))
+            deferred.discard(eid)
+            if it["kind"] == "missing" and it["aired"] and str(eid) not in searched:
+                # aired recently and monitored all along: RSS gets it, and if not, it's searched
+                # once it's RECENT_AIR old. Otherwise (it just entered the window, so its RSS
+                # release may have passed while it was unmonitored) search now.
+                if not (it["recent"] and e["monitored"]):
+                    acts["search"].append((p, it))
+            elif it["kind"] == "missing" and time.time() - season_searched.get(str(eid), time.time()) > SEASON_FALLBACK:
+                acts["search"].append((p, it))     # its season search didn't find it: episode search
+                force_episode.add(eid)
+        elif it["kind"] == "queued":
+            if dl_key(it["q"]) not in final_kept:
+                acts["dequeue"].append((p, it))
+        elif e["monitored"]:
+            acts["unmonitor"].append((p, it))
+        else:
+            deferred.add(eid)                          # already unmonitored: just remember it
+
+    report.append((label, free, capacity, total, plans, inflight, other, wanted))
+
+    def names(lst):
+        by = {}
+        for p, it in lst:
+            by.setdefault(p["s"]["title"], []).append((it["e"]["seasonNumber"], it["e"]["episodeNumber"]))
+        return "; ".join(f"{t} {ep_label(v)}" for t, v in by.items())
+
+    # what leaves the window is remembered as deferred before Sonarr is touched: if a call below
+    # fails half-way, episodes already unmonitored (or deleted: Sonarr then unmonitors them itself)
+    # must still be known, or nothing would ever fetch them again
+    off = [x for x in acts["dequeue"] if x[1]["kind"] != "present"] + acts["evict"] + acts["unmonitor"]
+    deferred.update(it["e"]["id"] for _, it in off)
+    st["deferred"] = sorted(deferred)
+    present_ids = {it["e"]["id"] for _, it in all_items if it["kind"] == "present"}
+    evicted_ids = {it["e"]["id"] for _, it in acts["evict"]}
+
+    def save_paused():
+        # paused_upgrades holds every user's episodes: only replace this user's part of it
+        st["paused_upgrades"] = sorted((set(st.get("paused_upgrades", [])) - mine_eps)
+                                       | ((paused & present_ids) - evicted_ids))
+
+    seen_dl = set(early_dequeued)
+    if acts["dequeue"]:
+        log(f"{label}: remove queued (outside window): {names(acts['dequeue'])}", dry)
+        for _, it in acts["dequeue"]:
+            dl = dl_key(it["q"])
+            if not dry and dl not in seen_dl:
+                remove_download(A, d, it["q"], label)
+            seen_dl.add(dl)
+    if drop:   # planned as gone above
+        # a release well above the series' usual episode size, for episodes that fit again at that
+        # usual size: too big for this window, so blocklist it (else the next search grabs it
+        # again) and let its episodes be searched again. Otherwise the window just shrank (or
+        # another dropped download pushed it out), and the release may be fine later.
+        refit = {it["e"]["id"] for _, it in all_items if it["in"] and it["kind"] == "missing"}
+        est_of = {it["e"]["id"]: p["est"] for p, it in all_items}
+        downloading = set()
+        for dl, recs in drop.items():
+            if dl in seen_dl:
+                continue
+            per_ep = (recs[0].get("size") or 0) / len(recs)
+            too_big = any(r.get("episodeId") in refit and per_ep > TOO_BIG * est_of.get(r.get("episodeId"), per_ep)
+                          for r in recs)
+            cands = [r for r in recs if r.get("episodeId") in cand_eps]   # never empty: see `drop`
+            if not too_big and all(r["episodeId"] in refit for r in cands):
+                # all it brings fits again once the others go: keep it (the next run plans it as
+                # queued). Only then: a pack partly outside the window would write more than planned
+                downloading.update(r["episodeId"] for r in cands)
+                continue
+            young_ghost = bool(recs[0].get("ghost") and recs[0].get("young"))
+            what = "outside the window" if not too_big else \
+                "too big for the window" + ("" if young_ghost else ", blocklisted")
+            log(f"{label}: remove queued ({what}): {recs[0].get('title', str(dl))[:70]}"
+                + (f" (a ghost under {GHOST_MIN_AGE // 60} min old: once it's older)" if young_ghost else ""), dry)
+            res = False
+            if not dry:
+                res = remove_download(A, d, recs[0], label, blocklist=too_big)
+            seen_dl.add(dl)
+            # its episodes that are in the window again: dequeue() told Sonarr not to search, so ours
+            # runs (an episode search never grabs a season pack; a too-big release is blocklisted),
+            # except for the monitored ones Sonarr searches itself after a ghost's blocklisting, and
+            # all of them when the ghost can't be blocklisted (research_marks). A young ghost, or
+            # one whose blocklisting is retried next run, isn't removed yet: no search now either (a
+            # second release), the next run plans it again
+            again = [r["episodeId"] for r in recs if r.get("episodeId") in refit]
+            if young_ghost or res == RETRY:
+                downloading.update(again)
+            else:
+                monitored = {e for e in again if (ep_of.get(e) or {}).get("monitored")}
+                downloading.update(research_marks(st, again, res, monitored))
+        # planned as missing, but still downloading: no search for them
+        acts["search"] = [x for x in acts["search"] if x[1]["e"]["id"] not in downloading]
+    if acts["evict"]:
+        files = {it["file"]["id"]: it["file"].get("size") or 0 for _, it in acts["evict"]}
+        log(f"{label}: delete {sum(files.values()) / 1e9:.1f} GB after a gap to make room: "
+            f"{names(acts['evict'])}", dry)
+        if not dry:
+            for fid in files:
+                delete_episode_file(S, fid)
+    if acts["pause"]:
+        log(f"{label}: pause upgrades (on disk, outside window): {names(acts['pause'])}", dry)
+        ids = [it["e"]["id"] for _, it in acts["pause"]]
+        if not dry:
+            S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})
+        paused.update(ids)
+        save_paused()     # right away: a failing call below mustn't lose what's unmonitored now
+    if acts["resume"]:
+        log(f"{label}: resume upgrades (back in window): {names(acts['resume'])}", dry)
+        ids = [it["e"]["id"] for _, it in acts["resume"]]
+        if not dry:
+            S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": True})
+        paused.difference_update(ids)
+    save_paused()
+    if acts["unmonitor"]:
+        log(f"{label}: defer (unmonitor): {names(acts['unmonitor'])}", dry)
+    if off:
+        ids = [it["e"]["id"] for _, it in off]
+        if not dry:
+            S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})
+        for i in ids:
+            searched.pop(str(i), None)
+            season_searched.pop(str(i), None)
+    if acts["monitor"]:
+        log(f"{label}: monitor (entered window): {names(acts['monitor'])}", dry)
+        if not dry:
+            S.call("PUT", "/episode/monitor",
+                   body={"episodeIds": [it["e"]["id"] for _, it in acts["monitor"]], "monitored": True})
+    if acts["search"]:
+        # a whole season in the window, aired and missing (nothing of it on disk or queued): a
+        # season search, so Sonarr can pick a season pack; whatever it doesn't find gets an
+        # episode search SEASON_FALLBACK later
+        by_season = {}
+        for p, it in acts["search"]:
+            if it["e"]["id"] not in force_episode:
+                by_season.setdefault((p["s"]["id"], it["e"]["seasonNumber"]), (p, []))[1].append(it)
+        whole = []
+        for (sid, n), (p, its) in by_season.items():
+            ids = {it["e"]["id"] for it in its}
+            if len(p["season_eps"].get(n, [])) > 1 and set(p["season_eps"][n]) <= ids:
+                whole.append((p, sid, n, ids))
+        in_whole = {i for _, _, _, ids in whole for i in ids}
+        singles = [(p, it) for p, it in acts["search"] if it["e"]["id"] not in in_whole]
+        for p, sid, n, ids in whole:
+            log(f"{label}: search season: {p['s']['title']} S{n} (all of it in the window, so a season pack "
+                f"can come)", dry)
+            if not dry:
+                S.call("POST", "/command", body={"name": "SeasonSearch", "seriesId": sid, "seasonNumber": n})
+            for i in ids:
+                searched[str(i)] = season_searched[str(i)] = time.time()
+        if singles:
+            log(f"{label}: search: {names(singles)}", dry)
+            if not dry:
+                S.call("POST", "/command",
+                       body={"name": "EpisodeSearch", "episodeIds": [it["e"]["id"] for _, it in singles]})
+            for _, it in singles:
+                searched[str(it["e"]["id"])] = time.time()
+                season_searched.pop(str(it["e"]["id"]), None)
+    # forget searches for episodes that now have a file
+    for p, it in all_items:
+        if it["kind"] == "present":
+            searched.pop(str(it["e"]["id"]), None)
+            season_searched.pop(str(it["e"]["id"]), None)
+    st["deferred"] = sorted(deferred)
+
+    # movies: search once the room is really there (Radarr rejects releases bigger than free space),
+    # once per lookup
+    reserved = set(st.get("movie_reserved", []))
+    msearch = []
+    for w in wanted:
+        m, mid = w["m"], str(w["m"]["id"])
+        if not w["in"] or w["kind"] != "missing":
+            continue
+        if mid not in reserved and not w.get("fits"):
+            log(f"{label}: reserve {w['size'] / 1e9:.1f} GB for movie {m['title']} ({m.get('year')})", dry)
+        reserved.add(mid)
+        if free >= w["size"] + 1e9 and msearched.get(mid, 0) < w["lookup_ts"]:
+            msearch.append(w)
+    if msearch:
+        log(f"{label}: search movie: {'; '.join(w['m']['title'] for w in msearch)}", dry)
+        if not dry:
+            A["radarr"].call("POST", "/command",
+                             body={"name": "MoviesSearch", "movieIds": [w["m"]["id"] for w in msearch]})
+        for w in msearch:
+            msearched[str(w["m"]["id"])] = time.time()
+    missing = {str(w["m"]["id"]) for w in wanted if w["kind"] == "missing" and w["in"]}
+    # movie_reserved holds every user's movies: only replace this user's part of it
+    my_movie_ids = {str(m["id"]) for m in movies}
+    st["movie_reserved"] = sorted((set(st.get("movie_reserved", [])) - my_movie_ids) | (reserved & missing))
+    still = {str(m["id"]) for m in movies if not m.get("hasFile") and m.get("monitored")} - \
+        {str(w["m"]["id"]) for w in wanted if w["kind"] == "queued"}
+    my_ids = {m["id"] for m in movies}
+    all_ids = {m["id"] for m in d["movies"]}
+    for cache in (msearched, lookups):   # forget movies that got a file, are downloading or left
+        for mid in list(cache):
+            if (int(mid) in my_ids and mid not in still) or int(mid) not in all_ids:
+                cache.pop(mid)
+    # forget season packs once nothing of them is queued and they're a month old
+    for key, pk in list(st.get("packs", {}).items()):
+        if int(key.split(":")[0]) in ctx["my_sids"] and time.time() - pk.get("ts", 0) > 30 * 86400 \
+                and pk.get("dl") not in downloads:
+            st["packs"].pop(key)
+    # season packs for episodes searches can't find: a slow lookup (up to 15 min), so run() does
+    # it after every user's window, with this window's plan
+    if pack_jobs is not None:
+        pack_jobs.append((label, dict(ctx, capacity=capacity)))
+    return False
+
+
+def print_report(report):
+    for label, free, capacity, total, plans, inflight, other, wanted in report:
+        print(f"\n{label}: {free / 1e9:.1f} GB free, {inflight / 1e9:.1f} GB in Downloads, "
+              f"{other / 1e9:.1f} GB other downloads queued; {capacity / 1e9:.1f} GB usable for "
+              f"requested movies + series, window uses {total / 1e9:.1f} GB")
+        for w in wanted:
+            print(f"  movie {w['m']['title']} ({w['m'].get('year')}): {w['kind']}, {w['size'] / 1e9:.1f} GB"
+                  f"{'' if w['in'] else ', outside the window (does not fit)'}")
+        for p in plans:
+            codes = []
+            for it in p["items"]:
+                c = {"present": "F", "queued": "Q", "missing": "M"}[it["kind"]]
+                codes.append(f"S{it['e']['seasonNumber']}E{it['e']['episodeNumber']}{c}{'' if it['in'] else '-'}")
+            print(f"  {p['s']['title']} (fetching season {'+'.join(map(str, p['seasons']))}, "
+                  f"~{p['est'] / 1e9:.1f} GB/ep): {' '.join(codes)}")
+    if report:
+        print("  (F on disk, Q queued, M missing; '-' = outside the window)")
+
+
+# ---------------------------------------------------------------- main
+
+def release(A, st, dry):
+    ids = st.get("deferred", []) + st.get("paused_upgrades", [])
+    log(f"re-monitor {len(ids)} episodes (deferred, or upgrades paused)", dry)
+    if ids and not dry:
+        A["sonarr"].call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": True})
+        st["deferred"], st["paused_upgrades"] = [], []
+        st.pop("fp", None)
+
+
+def undrop_cli(A, st, title, dry):
+    """--undrop TITLE: forget a drop; the deleted episodes and what the show was waiting for are
+    wanted again (so a mis-click gets them downloaded again). Sonarr must have noticed the deletion
+    first: its rescan unmonitors deleted episodes."""
+    dropped = st.get("dropped", {})
+    keys = [k for k, v in dropped.items() if v["title"].lower() == title.lower()] or \
+           [k for k, v in dropped.items() if title.lower() in v["title"].lower()]
+    if len(keys) != 1:
+        names = "; ".join(f"{v['title']} ({v['user']})" for v in dropped.values()) or "none"
+        print(f"no single dropped show matches {title!r} (dropped: {names})")
+        return
+    key, v = keys[0], dropped[keys[0]]
+    S = A["sonarr"]
+    ids = set(v["eps"])
+    all_eps = S.get("/episode", seriesId=int(key))
+    if any(e.get("hasFile") for e in all_eps if e["id"] in ids):
+        # Sonarr still lists the deleted files: its rescan would unmonitor them after we're done
+        if not dry:
+            S.call("POST", "/command", body={"name": "RescanSeries", "seriesId": int(key)})
+        print(f"Sonarr hasn't noticed {v['title']}'s deleted files yet; asked it to rescan. Run this again "
+              f"in a minute.")
+        return
+    eps = [e for e in all_eps if e["id"] in ids | set(v.get("wanted", []))]
+    log(f"undrop {v['title']} ({v['user']}'s): wanted again: "
+        f"{ep_label([(e['seasonNumber'], e['episodeNumber']) for e in eps]) or 'nothing'} "
+        f"(the window fetches them in order)", dry)
+    if not dry:
+        undrop(st, key)
+        st.pop("fp", None)   # next run is a full one
+
+
+def run(args, st):
+    A = make_apis()
+    baseline = not st.get("baseline_done")
+    if args.release:
+        release(A, st, args.dry_run)
+        return
+    if args.undrop:
+        undrop_cli(A, st, args.undrop, args.dry_run)
+        return
+    # first, before anything is fetched or changed: a wrong setting elsewhere stops the run (pushed
+    # once by main()). A check that fails keeps the last result and is alerted after the run
+    check_error = None
+    try:
+        problems = check_setup(A, st, args.dry_run)
+    except Outage:
+        raise                           # (only while a problem is known: nothing runs, outage alert)
+    except Exception as e:
+        if st.get("setup_problems"):
+            raise                       # a problem is known and its fix can't be checked: alert this
+        check_error, problems = e, {}   # nothing was wrong: the run goes on, this is alerted after it
+    if problems:
+        if args.dry_run:
+            print("setup problem: a real run stops here, changes nothing and pushes this:\n"
+                  + str(SetupProblem(problems)))
+            return
+        raise SetupProblem(problems)
+    d = gather(A, st)
+    fp = fingerprint(d)
+    now = time.time()
+    if not args.dry_run and st.get("fp") == fp and now - st.get("last_full", 0) < FULL_RUN_EVERY:
+        if check_error:
+            raise check_error           # nothing else to do: report it now
+        return
+    failure = check_error
+
+    def step(fn, *a):
+        """Steps for everyone: one failing mustn't stop the rest or the users' windows (its error
+        is raised at the end, so main() still alerts); an outage still stops the run."""
+        nonlocal failure
+        try:
+            return fn(*a)
+        except Outage:
+            raise
+        except Exception as e:
+            failure = failure or e
+            return None
+
+    step(check_shared, A, d, st, args.dry_run)   # it may move titles to their requester
+    moved = d.get("_moved", False)               # also when it failed after moving something
+    step(handle_requests, A, d, st, args.dry_run, baseline)
+    step(prune_empty, A, d, st, args.dry_run)
+    step(fix_season_flags, A, d, st, args.dry_run)
+    step(tidy_seerr_deleted, A, d, args.dry_run)
+    step(check_shared_space, d, st, args.dry_run)
+    seen, report, pack_jobs = set(), [], []
+    again = bool(moved) and not args.dry_run            # moved: windows wait for settled data
+    for label, cfg in ([] if again else USERS.items()):
+        try:
+            again |= bool(window(A, d, st, args.dry_run, label, cfg, seen, report, pack_jobs))
+        except Exception as e:   # one user's problem (e.g. an unmounted volume) mustn't stop the others
+            # a real error wins over an outage: it's alerted right away (an outage only after a while)
+            if failure is None or (isinstance(failure, Outage) and not isinstance(e, Outage)):
+                failure = e
+            again = True
+    # episodes we unmonitored (deferred, or upgrades paused) in series that are no longer managed
+    # (untagged, no-window, removed); skipped when a user's window was postponed, since its
+    # episodes aren't in `seen` then
+    for key in ("deferred", "paused_upgrades"):
+        stale = [] if again else [i for i in st.get(key, []) if i not in seen]
+        if stale and A.get("sonarr"):
+            log(f"re-monitor {len(stale)} episodes of series no longer managed ({key})", args.dry_run)
+            if not args.dry_run:
+                try:
+                    A["sonarr"].call("PUT", "/episode/monitor", body={"episodeIds": stale, "monitored": True})
+                except RuntimeError as e:
+                    log(f"  (some no longer exist: {e})")
+            st[key] = [i for i in st.get(key, []) if i in seen]
+    if args.dry_run or args.verbose:
+        print_report(report)
+    # season packs (slow lookups) after every user's window, so none waits on another's lookup.
+    # API errors are logged and retried later; an outage goes to main()'s outage handling.
+    for label, ctx in pack_jobs:
+        try:
+            season_packs(A, st, args.dry_run, label, ctx)
+        except RuntimeError as e:
+            log(f"{label}: season pack step failed, trying again later: {str(e)[:150]}", args.dry_run)
+
+    # a pack grabbed but not yet linked to its download: look again soon (full run next time)
+    again |= any(pk.get("result") == "grabbed" and not pk.get("dl") for pk in st.get("packs", {}).values())
+    # a young ghost's import or removal waits until it's GHOST_MIN_AGE old, and nothing in the
+    # fingerprint changes then: full run next time too (without postponing anything, unlike `again`)
+    young = any(q.get("ghost") and q.get("young") for q in d["queue"])
+    # keep the state from growing forever: forget what no longer exists (not after a postponed or
+    # failed window: its episodes aren't all in `seen` then)
+    if not again and failure is None:
+        req_ids = {r["id"] for r in d["requests"]}
+        st["requests_done"] = sorted(i for i in st.get("requests_done", []) if i in req_ids)
+        series_ids = {x["id"] for x in d["series"]}
+        st["warned"] = [i for i in st.get("warned", []) if i in series_ids]
+        for key in ("searched", "season_searched"):
+            st[key] = {k: v for k, v in st.get(key, {}).items() if int(k) in seen}
+        # every window ran: the deletion history up to this run is judged
+        if "deleted_until" in d:
+            st["deleted_since"] = d["deleted_until"]
+        st["deleted_done"] = {k: v for k, v in st.get("deleted_done", {}).items()
+                              if now - v < DELETED_MAX_BACK + 86400}
+        st["dropped"] = {k: v for k, v in st.get("dropped", {}).items() if int(k) in series_ids}
+        st["forgiven"] = {k: v for k, v in st.get("forgiven", {}).items() if now - v < 7 * 86400}
+    # what was monitored before the next request comes in (owner_waiting); only once check_shared
+    # looked at every request, or a request it didn't get to would be baked into the snapshot
+    if not args.dry_run and d.get("_shared_done"):
+        st["mon_movies"] = sorted(m["id"] for m in d["movies"] if m.get("monitored"))
+    # cleanup keeps a download whose Sonarr/Radarr lookup failed (it's retried every full run): if
+    # that happens in LOOKUP_ALERT_RUNS full runs in a row that tried, leftovers would pile up
+    # unseen: push once. Runs that looked nothing up (e.g. windows postponed) don't count either way
+    if d.get("_lookup_error"):
+        st["lookup_fails"] = st.get("lookup_fails", 0) + 1
+        if st["lookup_fails"] >= LOOKUP_ALERT_RUNS and not st.get("lookup_alerted"):
+            msg = (f"Sonarr/Radarr lookups for leftover downloads failed in {st['lookup_fails']} full runs "
+                   f"in a row, so download cleanup keeps what it can't check: {d['_lookup_error']}")
+            log(msg, args.dry_run)
+            if not args.dry_run:
+                notify("windarr: lookups for leftover downloads keep failing", msg)
+            st["lookup_alerted"] = True
+    elif d.get("_lookup_ok"):
+        st.pop("lookup_fails", None)
+        if st.pop("lookup_alerted", None):
+            log("lookups for leftover downloads work again", args.dry_run)
+    if failure is not None:
+        raise failure            # main() alerts (once per distinct error); next run is a full one
+    st.update({"fp": fp, "last_full": now, "baseline_done": True})
+    if again or young:
+        st.pop("fp", None)   # next run is a full one
+
+
+def main():
+    if sys.version_info < (3, 11):
+        print("windarr needs Python 3.11 or newer (for tomllib)", file=sys.stderr)
+        return 1
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--dry-run", action="store_true", help="show what it would do, change nothing")
+    ap.add_argument("--release", action="store_true", help="re-monitor all deferred episodes")
+    ap.add_argument("--undrop", metavar="TITLE", help="stop treating a show as dropped (deleted unwatched); "
+                    "re-monitor its deleted episodes")
+    ap.add_argument("-v", "--verbose", action="store_true", help="print the windows after a run")
+    ap.add_argument("--config", default=CONFIG_PATH, help=f"config file (default {CONFIG_PATH})")
+    args = ap.parse_args()
+    try:
+        load_config(args.config)
+    except ConfigError as e:
+        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} config problem, nothing done: {e}", flush=True)
+        return 1
+    # one run at a time (launchd never overlaps itself, but a manual run can)
+    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+    lock = open(STATE_PATH + ".lock", "w")
+    try:
+        # by hand (dry run, --release, --undrop): wait for a running job; launchd's runs just skip
+        manual = args.dry_run or args.release or args.undrop
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if manual else fcntl.LOCK_NB))
+    except BlockingIOError:
+        return 0
+    st = load_state() or {}
+    before = json.dumps(st, sort_keys=True)
+    rc = 0
+    try:
+        run(args, st)
+        if st.get("last_error") or st.get("outage_alerted"):
+            log("recovered")
+        st.pop("last_error", None)
+        st.pop("outage_since", None)
+        st.pop("outage_alerted", None)
+    except Outage as e:
+        if args.dry_run:
+            raise
+        st.setdefault("outage_since", time.time())
+        if time.time() - st["outage_since"] > OUTAGE_ALERT_AFTER and not st.get("outage_alerted"):
+            log(f"{e} (for over {OUTAGE_ALERT_AFTER // 60} minutes)")
+            st["outage_alerted"] = True
+            rc = 1
+    except Exception as e:
+        if args.dry_run:
+            raise
+        st.pop("outage_since", None)             # the apps answered: not an outage
+        st.pop("outage_alerted", None)
+        if isinstance(e, SetupProblem):
+            # one line per problem (notify-on-fail pushes the last 15 lines, 200 characters each);
+            # a new or different set of problems alerts again, the same one doesn't
+            sig, msg = e.sig, f"setup problem, windarr changes nothing until it's fixed:\n{e}"
+        else:
+            # identify the error by its type and where it happened, not its message (which can hold
+            # a path or number that differs every run and would make the alert repeat)
+            me = os.path.realpath(__file__)
+            here = [f for f in traceback.extract_tb(e.__traceback__) if os.path.realpath(f.filename) == me]
+            where = f"{here[-1].name}:{here[-1].lineno}" if here else "?"
+            sig, msg = f"{type(e).__name__} in {where}", "error:\n" + traceback.format_exc()
+        if st.get("last_error") != sig:          # alert once per distinct error
+            log(msg)
+            st["last_error"] = sig
+            rc = 1
+    if not args.dry_run and json.dumps(st, sort_keys=True) != before:
+        save_state(st)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

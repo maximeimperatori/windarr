@@ -1,0 +1,1160 @@
+#!/usr/bin/env -S python3 -IB
+"""Scenario tests for windarr, against fake Sonarr/Radarr/qBittorrent/Jellyfin/Seerr APIs. No real
+app, state file, push or download is touched; test files go in a temporary folder.
+
+  tests/test_windarr.py               test ../windarr
+  tests/test_windarr.py --base REV    also run them on windarr as of git REV (e.g. HEAD~1): the
+                                         tests failing there show which bugs a change fixes
+  tests/test_windarr.py --base FILE   the same with another copy of the script
+  -v                                     details for passing tests too
+
+Exit code 1 when a test fails on the script under test. The script is loaded as a module (its main()
+doesn't run, no bytecode is written); os.path.ismount is faked so the temporary folders pass for
+mounted volumes. Written for the 2026-11-27 review: cleanup's re-grab protection, ghost settling,
+the import retry throttle, shared-title moves, window reshuffles (kept/dropped downloads, too-big
+and young ghosts), deferred state on a failing call, the unreadable-volume guard, Jellyfin id
+refetch. A dry run (windarr --dry-run) reaches little of this: add a scenario here when
+changing these paths."""
+import argparse
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True      # before loading the script: no __pycache__ in ~/.local/bin
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+ap.add_argument("--base", help="git revision (or file) of windarr to compare with")
+ap.add_argument("-v", action="store_true", help="details for passing tests too")
+args = ap.parse_args()
+NEW = os.path.join(REPO, "windarr")
+WORK = tempfile.mkdtemp(prefix="windarr-tests-")
+BASE = None
+if args.base:
+    if os.path.isfile(args.base):
+        BASE = args.base
+    else:
+        BASE = os.path.join(WORK, "windarr.base")
+        def show(name):
+            return subprocess.run(["git", "-C", REPO, "show", f"{args.base}:{name}"], capture_output=True, text=True)
+        r = show("windarr")
+        if r.returncode:
+            r = show("arr-window")      # a revision from before the rename (2026-11-29)
+        r.check_returncode()
+        with open(BASE, "w") as f:
+            f.write(r.stdout)
+
+
+def forbid(*a, **k):
+    raise AssertionError("a test reached a real API, the state file or ntfy")
+
+
+def load(path, name):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class Fake:
+    def __init__(self, aw, name, routes=None):
+        self.aw, self.name, self.routes, self.calls = aw, name, routes or {}, []
+
+    def call(self, method, path, params=None, body=None, form=None, timeout=30):
+        self.calls.append((method, path, params, body, form))
+        if (method, path) not in self.routes:
+            raise AssertionError(f"unexpected {self.name} {method} {path}")
+        h = self.routes[(method, path)]
+        return h(params or {}, body, form) if callable(h) else h
+
+    def get(self, path, timeout=30, **params):
+        return self.call("GET", path, params or None)
+
+
+def apis(aw, **routes):
+    A = {k: Fake(aw, k, routes.get(k)) for k in ("sonarr", "radarr", "qbit", "jf", "seerr")}
+    A["cfg"] = {"sonarr": [{"isDefault": True, "activeDirectory": "/Volumes/Media/Series",
+                            "activeProfileId": 7}],
+                "radarr": [{"isDefault": True, "activeDirectory": "/Volumes/Media/Movies",
+                            "activeProfileId": 7}]}
+    return A
+
+
+def run_quiet(fn, *a):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        try:
+            res, err = fn(*a), None
+        except Exception as e:
+            res, err = None, e
+    return res, err, out.getvalue()
+
+
+def iso(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+results = []
+
+
+def check(version, test, cond, detail=""):
+    results.append((version, test, bool(cond), detail))
+
+
+# ------------------------------------------------------------------ cleanup (fixes 6, 7)
+def t_cleanup(aw, ver):
+    vol = os.path.join(WORK, ver, "vol") + "/"
+    tdir = os.path.join(vol, "Downloads/complete/t1")
+    os.makedirs(tdir, exist_ok=True)
+    open(os.path.join(tdir, "ep.mkv"), "w").write("x")
+    now = time.time()
+    H = "A" * 40
+    fpath = lambda v: os.path.join(tdir, "ep.mkv") if v == "disk" else "/nonexistent/ep.mkv"
+
+    def scenario(name, *, completion=3600, sonarr_hist=None, radarr_hist=None, sonarr_err=False,
+                 st=None, expect_deleted, expect_push=None, repeat=False, ep_file=False, queue=None,
+                 managed=frozenset(), ep_mon=True,
+                 movie_file=False):
+        sent = []
+        aw.notify = lambda title, body: sent.append(body)
+
+        def shist(p, b, f):
+            if sonarr_err:
+                raise RuntimeError("Sonarr GET /history: HTTP 500")
+            return {"records": sonarr_hist or []}
+        A = apis(aw, sonarr={("GET", "/history"): shist,
+                             ("GET", "/episode"): [{"id": 101, "hasFile": bool(ep_file), "monitored": ep_mon,
+                                                    "episodeFile": {"path": fpath(ep_file)}}]},
+                 radarr={("GET", "/history"): {"records": radarr_hist or []}},
+                 qbit={("GET", "/torrents/files"): [{"name": "t1/ep.mkv", "priority": 1}],
+                       ("POST", "/torrents/delete"): None})
+        st = st if st is not None else {}
+        for _ in range(2 if repeat else 1):
+            t = {"hash": H.lower(), "content_path": tdir, "progress": 1, "state": "stalledUP",
+                 "completion_on": now - completion, "save_path": os.path.join(vol, "Downloads/complete"),
+                 "name": "Show S01E01", "category": "tv-sonarr"}
+            d = {"queue": list(queue or []), "rqueue": [], "_torrents": [t], "series": [{"id": 10}],
+                 "movies": [{"id": 7, "hasFile": bool(movie_file), "movieFile": {"path": fpath(movie_file)}}]}
+            if "cleanup_downloads" in dir(aw) and aw.cleanup_downloads.__code__.co_varnames[2] == "st":
+                if "managed" in aw.cleanup_downloads.__code__.co_varnames:
+                    res, err, out = run_quiet(aw.cleanup_downloads, A, d, st, vol, False, "alice", {"tv-sonarr"}, managed)
+                else:
+                    res, err, out = run_quiet(aw.cleanup_downloads, A, d, st, vol, False, "alice")
+            else:
+                res, err, out = run_quiet(aw.cleanup_downloads, A, d, vol, False, "alice")
+        deleted = any(c[0] == "POST" and c[1] == "/torrents/delete" for c in A["qbit"].calls)
+        ok = err is None and deleted == expect_deleted
+        if expect_push is not None:
+            ok = ok and len(sent) == expect_push
+        check(ver, f"cleanup: {name}", ok, f"err={err} deleted={deleted} pushes={len(sent)} {sent[:1]}")
+
+    grab = lambda *ages: [{"eventType": "grabbed", "date": iso(now - a), "seriesId": 10, "episodeId": 101}
+                          for a in ages]
+    mgrab = lambda age: [{"eventType": "grabbed", "date": iso(now - age), "movieId": 7}]
+    scenario("recent Sonarr re-grab, finished 1 h ago: kept, no push", sonarr_hist=grab(3600),
+             expect_deleted=False, expect_push=0)
+    scenario("recent Sonarr re-grab, finished 4 h ago: kept, one push over two runs", completion=4 * 3600,
+             sonarr_hist=grab(4 * 3600), expect_deleted=False, expect_push=1, repeat=True)
+    scenario("recent Radarr re-grab: kept", radarr_hist=mgrab(3600), expect_deleted=False)
+    scenario("Sonarr history fails, finished 1 h ago: kept", sonarr_err=True, expect_deleted=False)
+    scenario("Sonarr history fails, finished 4 days ago: still kept (run() pushes if lookups keep failing)", sonarr_err=True,
+             completion=4 * 86400, expect_deleted=False)
+    scenario("imported then watched (newest event an import): deleted",
+             sonarr_hist=[{"eventType": "downloadFolderImported", "date": iso(now - 3600)}], expect_deleted=True)
+    scenario("grab older than 3 days: deleted", sonarr_hist=grab(4 * 86400), expect_deleted=True)
+    scenario("re-grabbed again 1 h ago, first re-grab 4 days ago: deleted", sonarr_hist=grab(3600, 4 * 86400),
+             expect_deleted=True)
+    scenario("grab without a date (treated as old): deleted",
+             sonarr_hist=[{"eventType": "grabbed", "seriesId": 10, "episodeId": 101}], expect_deleted=True)
+    scenario("ghost we imported (ghosts_done), grab newest: deleted", sonarr_hist=grab(3600),
+             st={"ghosts_done": {H: int(now)}}, expect_deleted=True)
+    scenario("duplicate re-grab, episode already has a file: deleted", sonarr_hist=grab(3600), ep_file="disk",
+             expect_deleted=True)
+    scenario("re-grab, Sonarr still lists a file that's gone from disk: kept", sonarr_hist=grab(3600),
+             ep_file="gone", expect_deleted=False)
+    scenario("duplicate re-grab, episode queued in another download: deleted", sonarr_hist=grab(3600),
+             queue=[{"id": 5, "downloadId": "E" * 40, "episodeId": 101, "seriesId": 10}], expect_deleted=True)
+    scenario("window's series: re-grab for an episode the window doesn't want: deleted", sonarr_hist=grab(3600),
+             managed={10}, ep_mon=False, expect_deleted=True)
+    scenario("window's series: re-grab for a wanted episode: kept", sonarr_hist=grab(3600), managed={10},
+             expect_deleted=False)
+    scenario("no-window series: re-grab for an unmonitored episode (to rewatch): kept", sonarr_hist=grab(3600),
+             ep_mon=False, expect_deleted=False)
+    scenario("window's series: release picked by hand (interactive search) for an unwanted episode: kept",
+             sonarr_hist=[dict(r, data={"releaseSource": "InteractiveSearch"}) for r in grab(3600)],
+             managed={10}, ep_mon=False, expect_deleted=False)
+    scenario("re-grab for a series no longer in Sonarr: deleted", sonarr_hist=[dict(r, seriesId=99) for r in grab(3600)],
+             expect_deleted=True)
+    scenario("Radarr re-grab, movie already has a file: deleted", radarr_hist=mgrab(3600), movie_file="disk",
+             expect_deleted=True)
+    scenario("Radarr re-grab, Radarr still lists a file that's gone from disk: kept", radarr_hist=mgrab(3600),
+             movie_file="gone", expect_deleted=False)
+
+
+# ------------------------------------------------------------------ ghost done detection
+def t_ghost_done(aw, ver):
+    vol = os.path.join(WORK, ver, "gvol") + "/"
+    tdir = os.path.join(vol, "Downloads/complete/g1")
+    lib = os.path.join(vol, "Series/S/Season 1")
+    os.makedirs(os.path.join(tdir, "Sample"), exist_ok=True)
+    os.makedirs(lib, exist_ok=True)
+    for f in ("e1.mkv", "e2.mkv", "e1.nfo", "Sample/e1-sample.mkv", "Featurette.mkv"):
+        open(os.path.join(tdir, f), "w").write("x")
+
+    def link(n):
+        if not os.path.exists(os.path.join(lib, n)):
+            os.link(os.path.join(tdir, n), os.path.join(lib, n))
+    link("e1.mkv")                                           # E1 imported (hardlink)
+    H = "B" * 40
+
+    def ep(i, has, mon=True):
+        return {"id": i, "hasFile": has, "monitored": mon,
+                "episodeFile": {"path": os.path.join(lib, f"e{i - 100}.mkv")} if has else None}
+
+    def run_ghost(files, grabbed, eps, st):
+        A = apis(aw, qbit={("GET", "/torrents/files"): [{"name": f"g1/{f}", "priority": 1} for f in files]},
+                 sonarr={("GET", "/history"): {"records": [{"eventType": "grabbed", "id": 9, "seriesId": 10,
+                                                            "episodeId": i} for i in grabbed]},
+                         ("GET", "/episode"): eps})
+        t = {"hash": H, "content_path": tdir, "progress": 1, "state": "stalledUP", "added_on": 0,
+             "save_path": os.path.join(vol, "Downloads/complete"), "name": "S S01", "size": 2}
+        d = {"queue": [], "rqueue": [], "_torrents": [t]}
+        _, err, _ = run_quiet(aw.add_ghost_downloads, A, d, st, vol, [{"id": 10}])
+        return d, err
+
+    def known():
+        return {"ghosts": {H: {"tries": 1}}, "ghosts_done": {}}
+
+    st = known()
+    d, err = run_ghost(["e1.mkv", "e1.nfo", "Sample/e1-sample.mkv"], [101], [ep(101, True)], st)
+    check(ver, "ghost: imported mkv + unimported nfo/sample counts as done", err is None and H in st["ghosts_done"]
+          and not d["queue"], f"err={err} done={list(st['ghosts_done'])} q={len(d['queue'])}")
+    st = known()
+    d, err = run_ghost(["e1.mkv", "Featurette.mkv"], [101], [ep(101, True)], st)
+    check(ver, "ghost: imported episode + an extra no episode matches counts as done",
+          err is None and H in st["ghosts_done"], f"err={err} q={len(d['queue'])}")
+    st = known()
+    d, err = run_ghost(["e1.mkv", "e2.mkv"], [101, 102], [ep(101, True), ep(102, False)], st)
+    check(ver, "ghost: pack partly linked from an earlier import isn't done before its other episode is",
+          err is None and H not in st["ghosts_done"] and len(d["queue"]) == 2, f"err={err} done={st['ghosts_done']}")
+    st = dict(known(), deferred=[102])
+    d, err = run_ghost(["e1.mkv", "e2.mkv"], [101, 102], [ep(101, True), ep(102, False, mon=False)], st)
+    check(ver, "ghost: ...also while its missing episode is deferred (unmonitored, still wanted)",
+          err is None and H not in st["ghosts_done"], f"err={err}")
+    st = {}   # a new re-grab whose wanted episodes all have files already: nothing to import
+    d, err = run_ghost(["e1.mkv", "Featurette.mkv"], [101], [ep(101, True)], st)
+    check(ver, "ghost: a re-grab with nothing left to import isn't a ghost",
+          err is None and not d["queue"] and H not in st.get("ghosts", {}), f"err={err} q={len(d['queue'])}")
+    st = {}
+    d, err = run_ghost(["e1.mkv", "e2.mkv"], [101, 102], [ep(101, True), ep(102, False)], st)
+    check(ver, "ghost: first sighting is detected", err is None and len(d["queue"]) == 2 and H in st.get("ghosts", {}),
+          f"err={err} q={len(d['queue'])}")
+    st = known()   # a pack with a watched (deleted, unmonitored) episode and the wanted one imported
+    os.makedirs(os.path.join(vol, "x"), exist_ok=True)
+    d, err = run_ghost(["e2.mkv", "e1.nfo"], [101, 102], [ep(101, False, mon=False), ep(102, False)], st)
+    check(ver, "ghost: (control) wanted episode not imported yet: not done", err is None and H not in st["ghosts_done"],
+          f"err={err}")
+    st = known()   # its series left this user's window (no-window tag): not settled here
+    A = apis(aw, qbit={("GET", "/torrents/files"): [{"name": "g1/e2.mkv", "priority": 1}]},
+             sonarr={("GET", "/history"): {"records": [{"eventType": "grabbed", "id": 9, "seriesId": 10,
+                                                        "episodeId": 102}]}})
+    t = {"hash": H, "content_path": tdir, "progress": 1, "state": "stalledUP", "added_on": 0,
+         "save_path": os.path.join(vol, "Downloads/complete"), "name": "S S01", "size": 2}
+    d = {"queue": [], "rqueue": [], "_torrents": [t]}
+    _, err, _ = run_quiet(aw.add_ghost_downloads, A, d, st, vol, [{"id": 11}])
+    check(ver, "ghost: grabs for a series that left the window: forgotten, not settled", err is None
+          and H not in st["ghosts_done"] and H not in st["ghosts"] and not d["queue"],
+          f"err={err} done={st['ghosts_done']} ghosts={st['ghosts']}")
+    link("e2.mkv")
+    for f, size in (("S.S01E05.Sample.mkv", 1000), ):
+        open(os.path.join(tdir, f), "w").write("x")
+    A = apis(aw, qbit={("GET", "/torrents/files"): [{"name": "g1/e1.mkv", "priority": 1, "size": 1000},
+                                                     {"name": "g1/S.S01E05.Sample.mkv", "priority": 1, "size": 1000}]},
+             sonarr={("GET", "/history"): {"records": [{"eventType": "grabbed", "id": 9, "seriesId": 10, "episodeId": i}
+                                                       for i in (101, 105)]},
+                     ("GET", "/episode"): [ep(101, True), ep(105, False)]})
+    t = {"hash": H, "content_path": tdir, "progress": 1, "state": "stalledUP", "added_on": 0,
+         "save_path": os.path.join(vol, "Downloads/complete"), "name": "S S01", "size": 2}
+    st = known()
+    d = {"queue": [], "rqueue": [], "_torrents": [t]}
+    _, err, _ = run_quiet(aw.add_ghost_downloads, A, d, st, vol, [{"id": 10}])
+    check(ver, "ghost: an episode titled 'Sample' (full size) keeps a pack ghost open until it's imported",
+          err is None and H not in st["ghosts_done"], f"err={err} done={st['ghosts_done']}")
+    A = apis(aw, qbit={("GET", "/torrents/files"): [{"name": "g1/Featurette.mkv", "priority": 1}]},   # (not linked)
+             sonarr={("GET", "/history"): lambda p, b, f: (_ for _ in ()).throw(aw.Outage("timed out"))})
+    d = {"queue": [], "rqueue": [], "_torrents": [t]}
+    res, err, _ = run_quiet(aw.add_ghost_downloads, A, d, {}, vol, [{"id": 10}])
+    check(ver, "ghost: a history timeout makes the window wait a run", err is None and res is True and not d["queue"],
+          f"err={err!r} res={res}")
+    st = known()   # every video file linked, but its grab also named E3, which the pack lacks: done
+    d, err = run_ghost(["e1.mkv", "e2.mkv"], [101, 102, 103], [ep(101, True), ep(102, True), ep(103, False)], st)
+    check(ver, "ghost: fully linked, though its grab named an episode the pack lacks: done",
+          err is None and H in st["ghosts_done"], f"err={err} done={st['ghosts_done']} q={len(d['queue'])}")
+    st = known()
+    d, err = run_ghost(["e2.mkv", "Featurette.mkv"], [101, 102], [ep(101, False, mon=False), ep(102, True)], st)
+    check(ver, "ghost: pack with a watched episode is done once the wanted one is imported",
+          err is None and H in st["ghosts_done"], f"err={err}")
+
+
+# ------------------------------------------------------------------ lookup flags, file names
+def t_lookup_and_media(aw, ver):
+    old = [{"eventType": "grabbed", "date": iso(time.time() - 10 * 86400), "seriesId": 10, "episodeId": 101}]
+    A = apis(aw, sonarr={("GET", "/history"): {"records": old}}, radarr={("GET", "/history"): {"records": []}})
+    d = {"queue": [], "rqueue": [], "movies": [], "series": [{"id": 10}]}
+    res, err, _ = run_quiet(aw.waiting_grab, A, d, "F" * 40)
+    check(ver, "lookup: a successful lookup of an old grab counts as working",
+          err is None and res == "" and d.get("_lookup_ok") and not d.get("_lookup_error"), f"err={err} d={d}")
+
+    def boom(p, b, f):
+        raise RuntimeError("Sonarr GET /history: HTTP 500")
+    A = apis(aw, sonarr={("GET", "/history"): boom})
+    d = {"queue": [], "rqueue": [], "movies": [], "series": []}
+    res, err, _ = run_quiet(aw.waiting_grab, A, d, "F" * 40)
+    check(ver, "lookup: a failed lookup is noted and keeps the torrent",
+          err is None and res is None and d.get("_lookup_error") and not d.get("_lookup_ok"), f"err={err} d={d}")
+    calls = []
+
+    def hang(p, b, f):
+        calls.append(1)
+        raise aw.Outage("Sonarr unreachable: timed out")
+    A = apis(aw, sonarr={("GET", "/history"): hang})
+    d = {"queue": [], "rqueue": [], "movies": [], "series": []}
+    r1, err1, _ = run_quiet(aw.waiting_grab, A, d, "F" * 40)
+    r2, err2, _ = run_quiet(aw.waiting_grab, A, d, "E" * 40)
+    check(ver, "lookup: a timeout counts as a failure, and the app isn't asked again that run",
+          err1 is None and err2 is None and r1 is None and r2 is None and d.get("_lookup_error") and len(calls) == 1,
+          f"err={err1, err2} res={r1, r2} calls={len(calls)} d={d}")
+    cases = {"g1/sample.mkv": False, "g1/Sample.mkv": False, "Sample/x.mkv": False, "show-sample.mkv": False,
+             "sample1.mkv": False, "Show - S03E07 - Sample Size.mkv": True, "The.Sample.S01E01.mkv": True,
+             "Show.S01E02.Sample.Day.mkv": True, "g1/Show.S01E01.1080p.mkv": True, "e1.nfo": False,
+             "VIDEO_TS/VTS_01_1.VOB": False, "x.divx": True}
+    bad = {n: aw.is_media(n) for n, want in cases.items() if aw.is_media(n) != want}
+    if "largest" in aw.is_media.__code__.co_varnames:   # sample by name AND size
+        for args, want in ((("Show.S01E05.Sample.mkv", 900, 1000), True), (("x-sample.mkv", 50, 1000), False),
+                           (("Sample/x.mkv", 40, 1000), False)):
+            if aw.is_media(*args) != want:
+                bad[args] = aw.is_media(*args)
+    check(ver, "files: samples are skipped, episodes with 'sample' in the title aren't", not bad, f"wrong: {bad}")
+
+
+# ------------------------------------------------------------------ settings of other apps
+def t_setup(aw, ver):
+    saved = {k: getattr(aw, k) for k in ("SAB_INI", "STATE_PATH", "load_state", "save_state", "run")
+             if hasattr(aw, k)}
+    try:
+        _t_setup(aw, ver)
+    finally:
+        for k, v in saved.items():
+            setattr(aw, k, v)   # (later tests keep the harness's guards)
+
+
+def _t_setup(aw, ver):
+    if not hasattr(aw, "SetupProblem"):
+        return check(ver, "setup: wrong settings stop the run, alert once", False, "no check_setup")
+    ini = os.path.join(WORK, ver + "-sabnzbd.ini")
+    os.makedirs(os.path.dirname(ini), exist_ok=True)
+    with open(ini, "w") as f:
+        f.write("[misc]\ncomplete_dir = /Volumes/Media/Downloads/complete\n[categories]\n"
+                + "".join(f"[[{u}-{k}]]\nname = {u}-{k}\ndir = /Volumes/{u.capitalize()}/Downloads/complete\n"
+                          for u in ("alice", "bob") for k in ("tv", "movies")))
+    aw.SAB_INI = ini
+    cfg = {"hard": True, "unmon": True, "path": "/Volumes/Alice/Downloads", "search_off": True}
+
+    def clients(catfield, prefix):
+        out = []
+        for tag, u in ((1, "alice"), (2, "bob")):
+            out += [{"name": f"qBittorrent ({u})", "implementation": "QBittorrent", "enable": True, "tags": [tag],
+                     "fields": [{"name": catfield, "value": f"{prefix}-{u}"}]},
+                    {"name": f"SABnzbd ({u})", "implementation": "Sabnzbd", "enable": True, "tags": [tag],
+                     "fields": [{"name": catfield, "value": f"{u}-{'tv' if catfield == 'tvCategory' else 'movies'}"}]}]
+        return out
+
+    def cats(p, b, f):
+        c = {}
+        for u in ("alice", "bob"):
+            base = cfg["path"] if u == "alice" else "/Volumes/Bob/Downloads"
+            for prefix in ("tv-sonarr", "radarr"):
+                c[f"{prefix}-{u}"] = {"savePath": base + "/complete", "download_path": base + "/incomplete"}
+        return c
+    mm = lambda noun: (lambda p, b, f: {"copyUsingHardlinks": cfg["hard"],
+                                        f"autoUnmonitorPreviouslyDownloaded{noun}": cfg["unmon"]})
+    tags = [{"label": "alice", "id": 1}, {"label": "bob", "id": 2}]
+    prefs = {"use_category_paths_in_manual_mode": True, "temp_path_enabled": True,
+             "save_path": "/Volumes/Media/Downloads/complete",
+             "temp_path": "/Volumes/Media/Downloads/incomplete"}
+    A = apis(aw, qbit={("GET", "/app/preferences"): lambda p, b, f: dict(prefs),
+                       ("GET", "/torrents/categories"): cats},
+             sonarr={("GET", "/config/mediamanagement"): mm("Episodes"), ("GET", "/tag"): tags,
+                     ("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Series"}, {"path": "/Volumes/Bob/Series"}],
+                     ("GET", "/config/downloadclient"): {"enableCompletedDownloadHandling": True},
+                     ("GET", "/downloadclient"): clients("tvCategory", "tv-sonarr")},
+             radarr={("GET", "/config/mediamanagement"): mm("Movies"), ("GET", "/tag"): tags,
+                     ("GET", "/config/downloadclient"): {"enableCompletedDownloadHandling": True},
+                     ("GET", "/downloadclient"): clients("movieCategory", "radarr"),
+                     ("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Movies"}, {"path": "/Volumes/Bob/Movies"}]},
+             seerr={("GET", "/user/3"): {"jellyfinUsername": "alice"}, ("GET", "/user/2"): {"jellyfinUsername": "bob"},
+                    ("GET", "/user/1"): {"jellyfinUsername": "carol"}})
+    def run_check(st):
+        A["cfg"]["sonarr"][0]["preventSearch"] = cfg["search_off"]
+        return run_quiet(aw.check_setup, A, st, False)
+    st = {}
+    probs, err, out = run_check(st)
+    check(ver, "setup: the current settings raise nothing", err is None and probs == {} and not st["setup_problems"],
+           f"err={err} problems={probs} out={out}")
+    cfg.update(hard=False, path="/Volumes/Media/Downloads", search_off=False)
+    st["setup_checked"] -= aw.SETUP_CHECK_EVERY   # an hour later: due
+    probs, err, _ = run_check(st)
+    probs2, err2, _ = run_check(st)     # not due, but checked again every run while something is wrong
+    real_prefs = A["qbit"].routes[("GET", "/app/preferences")]
+
+    def down(p, b, f):
+        raise aw.Outage("qBittorrent unreachable")
+    A["qbit"].routes[("GET", "/app/preferences")] = down
+    probs_out, err_out, _ = run_check(st)   # an app down while something is wrong: still wrong
+    A["qbit"].routes[("GET", "/app/preferences")] = real_prefs
+    st["setup_problems"] = {}
+    probs3, _, _ = run_check(st)        # (fine and not due: not checked)
+    check(ver, "setup: wrong settings found in both apps, rechecked every run while wrong",
+           err is None and len(probs) == 5 and probs2 == probs and probs3 == {} and isinstance(err_out, aw.Outage)
+           and all(len(m) <= 195 for m in probs.values()), f"err={err} problems={list(probs)} {probs3}")
+
+    # Seerr answering with an error isn't "user missing" (the check raises: last result stands); a 404 is
+    cfg.update(hard=True, path="/Volumes/Alice/Downloads", search_off=True)
+    st = {}
+    A["seerr"].routes[("GET", "/user/3")] = err500 = lambda p, b, f: (_ for _ in ()).throw(RuntimeError("HTTP 500"))
+    probs, err, _ = run_check(st)
+    A["seerr"].routes[("GET", "/user/3")] = lambda p, b, f: (_ for _ in ()).throw(RuntimeError("Seerr: HTTP 404"))
+    probs404, err404, _ = run_check(st)
+    A["seerr"].routes[("GET", "/user/3")] = {"jellyfinUsername": "alice"}
+    check(ver, "setup: a Seerr error is no problem found (the check fails), a 404 is one",
+          isinstance(err, RuntimeError) and probs is None and err404 is None and list(probs404) == ["seerr:user:alice"],
+          f"err={err!r} probs={probs} 404={probs404} {err404!r}")
+    # relative folders: qBittorrent's under its default save folder, SABnzbd's under complete_dir;
+    # SABnzbd category names in any case
+    with open(ini, "w") as f:
+        f.write("[misc]\ncomplete_dir = /Volumes/Bob/Downloads\n[categories]\n"
+                "[[Alice-TV]]\ndir = /Volumes/Alice/Downloads/complete\n[[alice-movies]]\n"
+                "dir = /Volumes/Alice/Downloads/complete\n[[bob-tv]]\ndir = complete\n[[bob-movies]]\ndir = \"\"\n")
+    sab = aw.sab_category_dirs()
+    prefs["save_path"] = "/Volumes/Alice/Downloads"
+    real_cats = A["qbit"].routes[("GET", "/torrents/categories")]
+    A["qbit"].routes[("GET", "/torrents/categories")] = lambda p, b, f: dict(
+        real_cats(p, b, f), **{"tv-sonarr-alice": {"savePath": "complete", "download_path": "/Volumes/Alice/Downloads/incomplete"}})
+    probs, err, out = run_check({})
+    A["qbit"].routes[("GET", "/torrents/categories")] = real_cats
+    check(ver, "setup: relative folders and SABnzbd's category case are understood",
+          err is None and probs == {} and sab.get("alice-tv") == "/Volumes/Alice/Downloads/complete"
+          and sab.get("bob-tv") == "/Volumes/Bob/Downloads/complete" and sab.get("bob-movies") == "/Volumes/Bob/Downloads",
+          f"err={err} problems={probs} sab={sab}")
+
+    # run(): a check error while a problem is known stops the run as that error (its own alert); with
+    # nothing known wrong, the run goes on (past the check: gather is reached)
+    real = {k: getattr(aw, k) for k in ("make_apis", "check_setup", "gather")}
+    try:
+        aw.make_apis = lambda: A
+
+        def broken(*a):
+            raise RuntimeError("Seerr: HTTP 500")
+
+        def reached(*a):
+            raise LookupError("gather reached")
+        aw.check_setup, aw.gather = broken, reached
+        args = type("Args", (), {"release": False, "undrop": None, "dry_run": False, "verbose": False})()
+        _, e1, _ = run_quiet(aw.run, args, {"setup_problems": {"sonarr:hardlinks": "x"}})
+        _, e2, _ = run_quiet(aw.run, args, {})
+    finally:
+        for k, v in real.items():
+            setattr(aw, k, v)
+    check(ver, "setup: a failing check stops the run if a problem is known, else the run goes on",
+          isinstance(e1, RuntimeError) and "500" in str(e1) and isinstance(e2, LookupError), f"e1={e1!r} e2={e2!r}")
+
+    # the whole path: run() stops before changing anything, main() alerts once per distinct set
+    store, lines = {}, []
+    aw.STATE_PATH = os.path.join(WORK, ver + "-state", "state.json")
+    aw.load_state, aw.save_state = (lambda: json.loads(json.dumps(store))), (lambda st: store.update(st) or None)
+    real_run, real_argv = aw.run, sys.argv
+    sys.argv = ["windarr"]
+    seq = [{"sonarr:hardlinks": "Sonarr: hardlinks off"}, {"sonarr:hardlinks": "Sonarr: hardlinks off"},
+           {"sonarr:hardlinks": "Sonarr: hardlinks off", "seerr:search": "Seerr: search on"}, {}]
+    rcs = []
+    try:
+        for probs in seq:
+            def fake_run(args, st, probs=probs):
+                if probs:
+                    raise aw.SetupProblem(probs)
+            aw.run = fake_run
+            rc, err, out = run_quiet(aw.main)
+            rcs.append(rc)
+            lines.append(out)
+    finally:
+        aw.run, sys.argv = real_run, real_argv
+    check(ver, "setup: a wrong setting fails the run and alerts once per distinct set, then 'recovered'",
+           rcs == [1, 0, 1, 0] and "Traceback" not in "".join(lines) and "- Sonarr: hardlinks off" in lines[0]
+           and not lines[1] and "recovered" in lines[3], f"rcs={rcs} out={lines}")
+
+
+# ------------------------------------------------------------------ retry throttle (fix 2)
+def t_throttle(aw, ver):
+    G, X = "C" * 40, "D" * 40
+    st = {"manual_import": {G: time.time(), X: time.time()}, "ghosts": {G: {"tries": 1}}}
+    d = {"queue": [], "rqueue": [], "series": []}
+    _, err, _ = run_quiet(aw.unblock_imports, apis(aw), d, st, "/Volumes/Alice/", False, "alice")
+    check(ver, "throttle: another user's known ghost keeps its retry timer",
+          err is None and G in st["manual_import"] and X not in st["manual_import"], f"err={err} {list(st['manual_import'])}")
+
+
+# ------------------------------------------------------------------ shared titles (fixes 1, 10)
+def t_shared(aw, ver):
+    def setup(path, requests):
+        show = {"id": 50, "tvdbId": 500, "title": "X", "year": 2020, "path": path, "tags": [],
+                "statistics": {"episodeFileCount": 0}, "status": "ended", "seriesType": "standard"}
+        d = {"series": [show], "movies": [], "tags": {"alice": 1, "bob": 2}, "rtags": {"alice": 1, "bob": 2},
+             "queue": [], "rqueue": [], "requests": requests, "_eps": {50: []}}
+        A = apis(aw, sonarr={("GET", "/series/50"): lambda p, b, f: dict(show),
+                             ("PUT", "/series/50"): None, ("PUT", "/series/editor"): None})
+        sent = []
+        aw.notify = lambda title, body: sent.append(body)
+        return show, d, A, sent
+
+    def req(rid, uid, status):
+        root = {3: "/Volumes/Alice/Series", 2: "/Volumes/Bob/Series"}.get(uid)
+        return {"id": rid, "type": "tv", "status": status, "media": {"tvdbId": 500}, "requestedBy": {"id": uid},
+                "seasons": [{"seasonNumber": 1}], "rootFolder": root, "profileId": 9}
+
+    # 1: bob requests alice's empty show; alice's old completed request is listed after it
+    show, d, A, sent = setup("/Volumes/Alice/Series/X", [req(2, 2, 2), req(1, 3, 5)])
+    st = {"shared_seen": []}
+    _, err, out = run_quiet(aw.check_shared, A, d, st, False)
+    moves = [c for c in A["sonarr"].calls if c[0] == "PUT" and c[1] == "/series/50"]
+    check(ver, "shared: owner's old request doesn't move the title back (same run)",
+          err is None and len(moves) == 1 and moves[0][3]["path"].startswith("/Volumes/Bob/") and not sent,
+          f"err={err} moves={[m[3]['path'] for m in moves]} pushes={len(sent)}")
+    # ... and not in the next run either (title now in bob's library)
+    show2, d2, A2, sent2 = setup(show["path"], [req(2, 2, 2), req(1, 3, 5)])
+    _, err, out = run_quiet(aw.check_shared, A2, d2, st, False)
+    moves = [c for c in A2["sonarr"].calls if c[0] == "PUT" and c[1] == "/series/50"]
+    check(ver, "shared: owner's old request doesn't move it back (next run)", err is None and not moves and not sent2,
+          f"err={err} moves={len(moves)} pushes={len(sent2)} path={show2['path']}")
+    # 10: alice and bob both request carol's empty show in one run
+    show, d, A, sent = setup("/Volumes/Media/Series/X", [req(3, 3, 2), req(4, 2, 2)])
+    st = {"shared_seen": []}
+    _, err, out = run_quiet(aw.check_shared, A, d, st, False)
+    moves = [c for c in A["sonarr"].calls if c[0] == "PUT" and c[1] == "/series/50"]
+    check(ver, "shared: two requests in one run: one move, one push",
+          err is None and len(moves) == 1 and len(sent) == 1 and "just moved" in sent[0],
+          f"err={err} moves={[m[3]['path'] for m in moves]} pushes={sent}")
+
+
+# ------------------------------------------------------------------ pruning empty shows (2026-11-29)
+def t_prune(aw, ver):
+    now = time.time()
+
+    def ep(i, season, mon, days_ago):
+        return {"id": i, "seasonNumber": season, "episodeNumber": 1, "monitored": mon, "hasFile": False,
+                "airDateUtc": iso(now - days_ago * 86400)}
+
+    def case(status, eps):
+        """One empty alice show (id 60), first seen empty long ago: is it removed?"""
+        show = {"id": 60, "tvdbId": 600, "title": "X", "year": 2020, "path": "/Volumes/Alice/Series/X",
+                "tags": [1], "statistics": {"episodeFileCount": 0}, "status": status, "monitorNewItems": "all"}
+        d = {"series": [show], "movies": [], "queue": [], "rqueue": [], "_eps": {60: eps}}
+        st = {"prune_seen": {"series:60": now - aw.PRUNE_AFTER - 60}, "deferred": [], "paused_upgrades": []}
+        A = apis(aw, sonarr={("DELETE", "/series/60"): None},
+                 seerr={("GET", "/media"): {"results": [], "pageInfo": {"results": 0}}})
+        _, err, _ = run_quiet(aw.prune_empty, A, d, st, False)
+        return err, any(c[:2] == ("DELETE", "/series/60") for c in A["sonarr"].calls)
+
+    # an ended show, everything deleted, only the specials from the request still monitored
+    err, gone = case("ended", [ep(1, 0, True, 5000), ep(2, 1, False, 5000)])
+    check(ver, "prune: monitored specials alone don't keep an empty show", err is None and gone, f"err={err!r}")
+    # a monitored regular episode still keeps it
+    err, gone = case("ended", [ep(1, 0, True, 5000), ep(2, 1, True, 10)])
+    check(ver, "prune: show with a monitored episode is kept", err is None and not gone, f"err={err!r}")
+    # a running show that monitors new seasons: kept
+    err, gone = case("continuing", [ep(1, 3, False, 40)])
+    check(ver, "prune: running show monitoring new seasons is kept", err is None and not gone, f"err={err!r}")
+
+
+# ------------------------------------------------------------------ carol as a user (2026-11-29)
+def t_users(aw, ver):
+    if "carol" not in aw.USERS:
+        return check(ver, "users: carol has a window", False, "carol not in USERS")
+    now = time.time()
+    old = iso(now - 30 * 86400)
+
+    # every show keeps its next 3 unwatched episodes ready, and nothing past them is fetched
+    def ahead(name, played=(), on_disk=()):
+        vol, d, st = window_setup(aw, ver, name, 100e9, [], [], [(100 + n, n, True) for n in range(1, 7)])
+        for e in d["_eps"][10]:
+            if e["id"] in on_disk:
+                path = vol + f"Series/S/e{e['episodeNumber']}.mkv"
+                open(path, "w").close()
+                e.update(hasFile=True, episodeFile={"id": e["id"], "path": path, "size": 1e9})
+        d["played"]["alice"] = [vol + "Series/S/" + p for p in played]
+        A = apis(aw, sonarr={("PUT", "/episode/monitor"): None, ("POST", "/command"): None})
+        cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+        _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), [], None)
+        return err, st, out
+    err, st, out = ahead("a1")
+    check(ver, "users: with plenty of room, only the next 3 episodes are fetched",
+          err is None and set(st["deferred"]) == {104, 105, 106}, f"err={err!r} deferred={st.get('deferred')}\n{out}")
+    err, st, out = ahead("a2", played=["e1.mkv"], on_disk=(101,))
+    check(ver, "users: once one is watched, the next one joins (still 3 ahead)",
+          err is None and set(st["deferred"]) == {105, 106}, f"err={err!r} deferred={st.get('deferred')}\n{out}")
+    err, st, out = ahead("a3", on_disk=(104,))
+    check(ver, "users: an episode past the next 3 already on disk stays, upgrades paused",
+          err is None and 104 in st.get("paused_upgrades", []) and "delete" not in out
+          and {105, 106} <= set(st["deferred"]),
+          f"err={err!r} deferred={st.get('deferred')} paused={st.get('paused_upgrades')}\n{out}")
+
+    # the margin a user's entry sets
+    for name, cfg_margin, want in (("m1", None, 70e9 - aw.MARGIN), ("m2", 60e9, 10e9)):
+        vol, d, st = window_setup(aw, ver, name, 70e9, [], [], [(101, 1, True)])
+        cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+        if cfg_margin:
+            cfg["margin"] = cfg_margin
+        report = []
+        A = apis(aw, sonarr={("PUT", "/episode/monitor"): None, ("POST", "/command"): None})
+        _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), report, None)
+        check(ver, f"users: window keeps the user's margin free ({name})",
+              err is None and report and abs(report[0][2] - want) < 1, f"err={err!r} report={report[:1]}")
+
+    # tags follow the volume
+    tags = {"alice": 3, "bob": 4, "carol": 6}
+    series = [{"id": 1, "title": "A", "path": "/Volumes/Media/Series/A", "tags": []},
+              {"id": 2, "title": "B", "path": "/Volumes/Alice/Series/B", "tags": [6]},
+              {"id": 3, "title": "C", "path": "/Volumes/Other/C", "tags": [3]},
+              {"id": 4, "title": "D", "path": "/Volumes/Media/Series/D", "tags": [6, 2]}]
+    d = {"series": series, "movies": [{"id": 9, "title": "M", "path": "/Volumes/Media/Movies/M", "tags": []}],
+         "tags": tags, "rtags": tags, "queue": [], "rqueue": [], "requests": []}
+    A = apis(aw, sonarr={("PUT", "/series/editor"): None}, radarr={("PUT", "/movie/editor"): None})
+    _, err, out = run_quiet(aw.check_shared, A, d, {"shared_seen": []}, False)
+    calls = [(c[1], c[3]["applyTags"], tuple(c[3].get("seriesIds") or c[3].get("movieIds")), tuple(c[3]["tags"]))
+             for c in A["sonarr"].calls + A["radarr"].calls]
+    want = {("/series/editor", "add", (1,), (6,)), ("/series/editor", "remove", (2,), (6,)),
+            ("/series/editor", "add", (2,), (3,)), ("/series/editor", "remove", (3,), (3,)),
+            ("/movie/editor", "add", (9,), (6,))}
+    check(ver, "users: tags follow the volume (added, removed, nothing for titles on no user's volume)",
+          err is None and set(calls) == want and series[0]["tags"] == [6] and series[1]["tags"] == [3],
+          f"err={err!r} calls={calls}\n{out}")
+
+    # Seerr requests: a series on a user's volume is the window's, even untagged; elsewhere searched
+    d = {"series": [{"id": 1, "tvdbId": 11, "title": "Mine", "path": "/Volumes/Media/Series/Mine", "tags": []},
+                    {"id": 2, "tvdbId": 12, "title": "Else", "path": "/Volumes/Other/Else", "tags": []}],
+         "tags": tags, "requests": [{"id": i, "type": "tv", "status": 2, "media": {"tvdbId": tv},
+                                     "requestedBy": {"id": 1, "displayName": "carol"}, "updatedAt": old}
+                                    for i, tv in ((1, 11), (2, 12))]}
+    A = apis(aw, sonarr={("POST", "/command"): None})
+    _, err, out = run_quiet(aw.handle_requests, A, d, {}, False, False)
+    searched = [c[3].get("seriesId") for c in A["sonarr"].calls]
+    check(ver, "users: new request: series on a user's volume left to its window, others searched",
+          err is None and searched == [2], f"err={err!r} searched={searched}")
+
+    # whose requests define a show's seasons
+    t0 = aw.parse_ts(old)
+    s = {"tvdbId": 1000}
+    eps = [{"seasonNumber": n, "airDateUtc": iso(now - (400 - n) * 86400)} for n in (1, 2, 3)]
+    def seasons(reqs, user="carol"):
+        return aw.requested_seasons({"tv_requests": {1000: reqs}}, s, eps, user)
+    check(ver, "users: someone else's request for a show in my library doesn't set my seasons",
+          seasons([("alice", t0, {1}, "alice")]) is None and seasons([("carol", t0, {2}, None)]) == {2}
+          and seasons([("alice", t0, {3}, "carol")]) == {3},
+          f"{seasons([('alice', t0, {1}, 'alice')])} {seasons([('carol', t0, {2}, None)])}")
+
+    # cleanup only touches the categories Sonarr/Radarr use; none known yet: nothing
+    vol = os.path.join(WORK, ver, "cat") + "/"
+    os.makedirs(vol + "Downloads/complete", exist_ok=True)
+    t = {"hash": "abc", "content_path": vol + "Downloads/complete/x", "progress": 1, "state": "stalledUP",
+         "completion_on": now - 86400, "save_path": vol + "Downloads/complete", "name": "x", "category": "prowlarr"}
+    for cats in ({"tv-sonarr"}, None):
+        d = {"queue": [], "rqueue": [], "_torrents": [dict(t, category="prowlarr" if cats else "tv-sonarr")],
+             "series": [], "movies": []}
+        A = apis(aw)
+        _, err, out = run_quiet(aw.cleanup_downloads, A, d, {}, vol, False, "carol", cats)
+        check(ver, f"users: cleanup leaves torrents outside Sonarr's/Radarr's categories ({cats})",
+              err is None and not A["qbit"].calls, f"err={err!r} calls={A['qbit'].calls}")
+
+    # Seerr labels: a title on a user's volume keeps its requests (label reset); one on no user's
+    # volume, or gone from Sonarr, is cleared
+    d = {"series": [{"id": 1, "tvdbId": 21, "title": "Mine", "path": "/Volumes/Media/Series/Mine",
+                     "statistics": {"episodeFileCount": 0}},
+                    {"id": 2, "tvdbId": 22, "title": "Else", "path": "/Volumes/Other/Else",
+                     "statistics": {"episodeFileCount": 0}}],
+         "movies": [], "requests": [],
+         "_seerr_media": [{"id": 31, "mediaType": "tv", "tvdbId": 21, "status": 7, "updatedAt": old},
+                          {"id": 32, "mediaType": "tv", "tvdbId": 22, "status": 7, "updatedAt": old},
+                          {"id": 33, "mediaType": "tv", "tvdbId": 23, "status": 7, "updatedAt": old}]}
+    A = apis(aw, seerr={("POST", "/media/31/unknown"): None, ("DELETE", "/media/32"): None,
+                        ("DELETE", "/media/33"): None})
+    _, err, out = run_quiet(aw.tidy_seerr_deleted, A, d, False)
+    got = sorted((c[0], c[1]) for c in A["seerr"].calls)
+    check(ver, "users: Seerr labels: reset on a user's volume, cleared elsewhere or once gone",
+          err is None and got == [("DELETE", "/media/32"), ("DELETE", "/media/33"), ("POST", "/media/31/unknown")],
+          f"err={err!r} calls={got}")
+
+    # a running show counts as waiting (won't move to another requester) when its owner gets new seasons
+    def waiting(owner, reqs):
+        it = {"id": 5, "tvdbId": 1000, "status": "continuing", "monitorNewItems": "all"}
+        d = {"tv_requests": {1000: reqs}, "_eps": {5: [dict(e, id=i, episodeNumber=1, monitored=False, hasFile=False)
+                                                       for i, e in enumerate(eps)]}}
+        return aw.owner_waiting(apis(aw), d, {}, it, True, owner, {1})
+    check(ver, "users: running show waits for new seasons only if its owner would get them",
+          waiting("carol", []) and waiting("alice", [("alice", aw.parse_ts(iso(now)), {1, 2, 3}, "alice")])
+          and not waiting("alice", [("alice", aw.parse_ts(iso(now)), {3}, "alice")]), "")
+
+    # setup: a user without download clients of their own is checked against the untagged ones; the
+    # categories cleanup may touch are kept
+    saved_ini = aw.SAB_INI
+    ini = os.path.join(WORK, ver + "-sab2.ini")
+    with open(ini, "w") as f:
+        f.write("[misc]\ncomplete_dir = /Volumes/Media/Downloads/complete\n[categories]\n"
+                "[[tv]]\nname = tv\ndir = \n[[movies]]\nname = movies\ndir = \n")
+    aw.SAB_INI = ini
+    try:
+        for save, want_problem in (("/Volumes/Media/Downloads/complete", False),
+                                   ("/Volumes/Alice/Downloads/complete", True)):
+            def clients(catfield, cat, sabcat):
+                return [{"implementation": "QBittorrent", "enable": True, "tags": [],
+                         "fields": [{"name": catfield, "value": cat},
+                                    {"name": catfield.replace("Category", "ImportedCategory"), "value": cat + "-done"}]},
+                        {"implementation": "Sabnzbd", "enable": True, "tags": [], "fields": [{"name": catfield, "value": sabcat}]}]
+            common = lambda noun: {("GET", "/config/mediamanagement"): {"copyUsingHardlinks": True,
+                                                                        f"autoUnmonitorPreviouslyDownloaded{noun}": True},
+                                   ("GET", "/config/downloadclient"): {"enableCompletedDownloadHandling": True},
+                                   ("GET", "/tag"): [{"label": "carol", "id": 6}]}
+            A = apis(aw, qbit={("GET", "/app/preferences"): {"use_category_paths_in_manual_mode": True,
+                                                             "save_path": "/Volumes/Media/Downloads/complete"},
+                               ("GET", "/torrents/categories"): {c: {"savePath": save} for c in ("tv-sonarr", "radarr")}},
+                     sonarr={**common("Episodes"), ("GET", "/downloadclient"): clients("tvCategory", "tv-sonarr", "tv"),
+                             ("GET", "/rootfolder"): [{"path": "/Volumes/Media/Series"}]},
+                     radarr={**common("Movies"), ("GET", "/downloadclient"): clients("movieCategory", "radarr", "movies"),
+                             ("GET", "/rootfolder"): [{"path": "/Volumes/Media/Movies"}]},
+                     seerr={("GET", f"/user/{c['seerr_id']}"): {"jellyfinUsername": c["jellyfin_user"]}
+                            for c in aw.USERS.values()})
+            A["cfg"]["sonarr"][0]["preventSearch"] = True
+            st = {}
+            probs, err, out = run_quiet(aw.check_setup, A, st, False)
+            ok = err is None and bool(probs) == want_problem and (not want_problem or "qbit:tv-sonarr" in probs)
+            check(ver, f"users: setup check uses the untagged clients for a user without their own "
+                       f"({'wrong folder' if want_problem else 'fine'})",
+                  ok and st.get("arr_categories") == ["radarr", "radarr-done", "tv-sonarr", "tv-sonarr-done"],
+                  f"err={err!r} problems={probs} cats={st.get('arr_categories')}")
+        # their own qBittorrent client but no SABnzbd one: Sonarr sends their usenet grabs to the
+        # untagged SABnzbd client, so that one's folder is checked too
+        with open(ini, "w") as f:
+            f.write("[misc]\ncomplete_dir = /Volumes/Alice/Downloads/complete\n[categories]\n"
+                    "[[tv]]\nname = tv\ndir = \n[[movies]]\nname = movies\ndir = \n")
+        for app in ("sonarr", "radarr"):
+            for c in A[app].routes[("GET", "/downloadclient")]:
+                if c["implementation"] == "QBittorrent":
+                    c["tags"] = [6]
+        A["qbit"].routes[("GET", "/torrents/categories")] = {c: {"savePath": "/Volumes/Media/Downloads/complete"}
+                                                           for c in ("tv-sonarr", "radarr")}
+        probs, err, out = run_quiet(aw.check_setup, A, {}, False)
+        check(ver, "users: setup check: no usenet client of their own: the untagged one is checked",
+              err is None and "sab:tv" in (probs or {}) and "sab:movies" in (probs or {}),
+              f"err={err!r} problems={probs}")
+    finally:
+        aw.SAB_INI = saved_ini
+
+
+# ------------------------------------------------------------------ making room (2026-11-29)
+def t_room(aw, ver):
+    """Show A has E1-E8 on disk (2 GB each), show B is new (E1-E6 missing, ~3 GB each)."""
+    now = time.time()
+
+    def setup(name, free):
+        vol = os.path.join(WORK, ver, name) + "/"
+        eps = {10: [], 11: []}
+        for n in range(1, 9):
+            path = vol + f"Series/A/e{n}.mkv"
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "w").close()
+            eps[10].append({"id": 100 + n, "seasonNumber": 1, "episodeNumber": n, "monitored": True, "hasFile": True,
+                            "airDateUtc": iso(now - 400 * 86400),
+                            "episodeFile": {"id": 900 + n, "path": path, "size": 2e9}})
+        os.makedirs(vol + "Series/B", exist_ok=True)
+        for n in range(1, 7):
+            eps[11].append({"id": 200 + n, "seasonNumber": 1, "episodeNumber": n, "monitored": True, "hasFile": False,
+                            "airDateUtc": iso(now - 400 * 86400)})
+        series = [{"id": sid, "tags": [1], "path": vol + "Series/" + t, "title": t, "runtime": 50,
+                   "qualityProfileId": 9, "tvdbId": sid, "monitored": True, "seasons": []}
+                  for sid, t in ((10, "A"), (11, "B"))]
+        d = {"series": series, "tags": {"alice": 1}, "rtags": {}, "queue": [], "rqueue": [], "movies": [],
+             "requests": [], "roots": [{"path": vol + "Series", "freeSpace": free}], "played": {"alice": []},
+             "tv_requests": {}, "_eps": eps, "_torrents": [], "deleted": [], "deleted_until": iso(now)}
+        st = {"searched": {}, "deferred": []}
+        routes = {("PUT", "/episode/monitor"): None, ("POST", "/command"): None}
+        routes.update({("DELETE", f"/episodefile/{900 + n}"): None for n in range(1, 9)})
+        A = apis(aw, sonarr=routes)
+        cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+        _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), [], None)
+        deleted = sorted(int(c[1].rsplit("/", 1)[1]) - 900 for c in A["sonarr"].calls if c[0] == "DELETE")
+        return err, deleted, st, out
+    # room for B's first 3 but not more: nothing of A is deleted, B's E4-E6 wait
+    err, deleted, st, out = setup("r1", 15e9)
+    check(ver, "room: past the next 3, nothing on disk is deleted for a new show",
+          err is None and not deleted and {204, 205, 206} <= set(st["deferred"]),
+          f"err={err!r} deleted A E{deleted} deferred={st.get('deferred')}\n{out}")
+    # A has its next 3 on disk and E4 downloading (8 GB, past the next 3); B has E1-E5 on disk. Too
+    # little room for both: the download goes, none of B's files is deleted for it
+    vol = os.path.join(WORK, ver, "rq") + "/"
+    eps = {10: [], 11: []}
+    for sid, t, n_files in ((10, "A", 3), (11, "B", 5)):
+        for n in range(1, (5 if sid == 10 else 6)):
+            e = {"id": sid * 10 + n, "seasonNumber": 1, "episodeNumber": n, "monitored": True, "hasFile": False,
+                 "airDateUtc": iso(now - 400 * 86400)}
+            if n <= n_files:
+                path = vol + f"Series/{t}/e{n}.mkv"
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                open(path, "w").close()
+                e.update(hasFile=True, episodeFile={"id": 900 + sid * 10 + n, "path": path, "size": 2e9})
+            eps[sid].append(e)
+    q = {"id": 1, "downloadId": "QQQ", "seriesId": 10, "episodeId": 104, "size": 8e9, "sizeleft": 8e9,
+         "title": "A E4", "outputPath": "/elsewhere/QQQ", "trackedDownloadState": "downloading", "protocol": "usenet"}
+    d = {"series": [{"id": sid, "tags": [1], "path": vol + "Series/" + t, "title": t, "runtime": 50,
+                     "qualityProfileId": 9, "tvdbId": sid, "monitored": True, "seasons": []}
+                    for sid, t in ((10, "A"), (11, "B"))],
+         "tags": {"alice": 1}, "rtags": {}, "queue": [q], "rqueue": [], "movies": [], "requests": [],
+         "roots": [{"path": vol + "Series", "freeSpace": 7e9}], "played": {"alice": []}, "tv_requests": {},
+         "_eps": eps, "_torrents": [], "deleted": [], "deleted_until": iso(now)}
+    routes = {("PUT", "/episode/monitor"): None, ("POST", "/command"): None, ("DELETE", "/queue/1"): None}
+    routes.update({("DELETE", f"/episodefile/{900 + i}"): None for i in range(100, 130)})
+    A = apis(aw, sonarr=routes)
+    cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+    _, err, out = run_quiet(aw.window, A, d, {"searched": {}, "deferred": []}, False, "alice", cfg, set(), [], None)
+    dels = [c[1] for c in A["sonarr"].calls if c[0] == "DELETE"]
+    check(ver, "room: a download past the next 3 never gets a file deleted for it (it goes instead)",
+          err is None and dels == ["/queue/1"], f"err={err!r} deletes={dels}\n{out}")
+    # a grab by hand from a later season stays while there's room
+    def later_season(name, free):
+        vol, d, st = window_setup(aw, ver, name, free, [], [], [(100 + n, n, True) for n in range(1, 6)])
+        d["_eps"][10].append({"id": 201, "seasonNumber": 2, "episodeNumber": 1, "monitored": False, "hasFile": False,
+                              "airDateUtc": iso(now - 300 * 86400)})
+        d["queue"] = [{"id": 7, "downloadId": "MMM", "seriesId": 10, "episodeId": 201, "size": 2e9, "sizeleft": 2e9,
+                       "title": "S S02E01", "outputPath": "/elsewhere/MMM", "trackedDownloadState": "downloading",
+                       "protocol": "usenet"}]
+        A = apis(aw, sonarr={("PUT", "/episode/monitor"): None, ("POST", "/command"): None,
+                             ("DELETE", "/queue/7"): None})
+        cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+        _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), [], None)
+        return err, [c for c in A["sonarr"].calls if c[0] == "DELETE"], out
+    err, dels, out = later_season("r3", 50e9)
+    check(ver, "room: a grab by hand from a later season stays while there's room",
+          err is None and not dels, f"err={err!r} deletes={dels}\n{out}")
+    # no free space: B's first episodes still push out A's furthest-ahead files
+    err, deleted, st, out = setup("r2", 1e9)
+    check(ver, "room: a new show's first episodes still make room, furthest ahead first",
+          err is None and deleted and min(deleted) > 4 and 8 in deleted,
+          f"err={err!r} deleted A E{deleted} deferred={st.get('deferred')}\n{out}")
+
+
+# ------------------------------------------------------------------ Sonarr or Radarr only (2026-11-29)
+def t_one_app(aw, ver):
+    now = time.time()
+    vol = os.path.join(WORK, ver, "oneapp") + "/"
+    os.makedirs(vol + "Movies/M", exist_ok=True)
+    open(vol + "Movies/M/m.mkv", "w").close()
+    movie = {"id": 7, "title": "M", "year": 2020, "path": vol + "Movies/M", "tags": [5], "monitored": True,
+             "hasFile": True, "movieFile": {"path": vol + "Movies/M/m.mkv"}, "sizeOnDisk": 2e9}
+    # Radarr only: gathering, then a window for a user with only a Radarr tag
+    A = apis(aw, radarr={("GET", "/queue"): {"records": []}, ("GET", "/movie"): [movie],
+                         ("GET", "/tag"): [{"label": "alice", "id": 5}],
+                         ("GET", "/rootfolder"): [{"path": vol + "Movies", "freeSpace": 50e9}]},
+             seerr={("GET", "/request"): {"results": [], "pageInfo": {"results": 0}}},
+             qbit={("GET", "/torrents/info"): []})
+    A["sonarr"] = None
+    d, err, out = run_quiet(aw.gather, A, {})
+    check(ver, "one app: Radarr only: gathering works (free space from Radarr's root folders)",
+          err is None and d["series"] == [] and d["movies"] == [movie] and d["roots"][0]["freeSpace"] == 50e9,
+          f"err={err!r}")
+    if err is None:
+        report = []
+        cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+        _, err, out = run_quiet(aw.window, A, dict(d, _torrents=[]), {}, False, "alice", cfg, set(), report, None)
+        check(ver, "one app: Radarr only: a user with only a Radarr tag gets a window", err is None and report,
+              f"err={err!r} report={report}\n{out}")
+        for fn, args in (("handle_requests", (A, d, {}, False, False)), ("tidy_seerr_deleted", (A, dict(d, _seerr_media=[]), False)),
+                         ("prune_empty", (A, d, {}, False)), ("fix_season_flags", (A, d, {}, False))):
+            _, err, out = run_quiet(getattr(aw, fn), *args)
+            check(ver, f"one app: Radarr only: {fn} doesn't need Sonarr", err is None, f"err={err!r}\n{out}")
+    # Radarr only: the setup check looks at Radarr alone (no Sonarr settings, no Seerr Sonarr search)
+    A = apis(aw, qbit={("GET", "/app/preferences"): {"use_category_paths_in_manual_mode": True,
+                                                     "save_path": vol + "Downloads/complete"},
+                       ("GET", "/torrents/categories"): {"radarr": {"savePath": vol + "Downloads/complete"}}},
+             radarr={("GET", "/config/mediamanagement"): {"copyUsingHardlinks": True,
+                                                          "autoUnmonitorPreviouslyDownloadedMovies": True},
+                     ("GET", "/config/downloadclient"): {"enableCompletedDownloadHandling": True},
+                     ("GET", "/downloadclient"): [{"implementation": "QBittorrent", "enable": True, "tags": [],
+                                                   "fields": [{"name": "movieCategory", "value": "radarr"}]}],
+                     ("GET", "/rootfolder"): [{"path": vol + "Movies"}], ("GET", "/tag"): [{"label": "alice", "id": 5}]},
+             seerr={("GET", f"/user/{c['seerr_id']}"): {"jellyfinUsername": c["jellyfin_user"]} for c in aw.USERS.values()})
+    A["sonarr"], A["cfg"] = None, {"radarr": A["cfg"]["radarr"]}
+    saved_users, saved_ini = aw.USERS, aw.SAB_INI
+    aw.USERS, aw.SAB_INI = {"alice": dict(aw.USERS["alice"], volume=vol)}, None
+    try:
+        st = {}
+        probs, err, out = run_quiet(aw.check_setup, A, st, False)
+        check(ver, "one app: Radarr only: the setup check needs no Sonarr", err is None and probs == {}
+              and st.get("arr_categories") == ["radarr"], f"err={err!r} problems={probs}")
+    finally:
+        aw.USERS, aw.SAB_INI = saved_users, saved_ini
+    # Sonarr only: gathering
+    A = apis(aw, sonarr={("GET", "/series"): [], ("GET", "/tag"): [], ("GET", "/queue"): {"records": []},
+                         ("GET", "/rootfolder"): [{"path": vol + "Series", "freeSpace": 50e9}]},
+             seerr={("GET", "/request"): {"results": [], "pageInfo": {"results": 0}}},
+             qbit={("GET", "/torrents/info"): []})
+    A["radarr"] = None
+    d, err, out = run_quiet(aw.gather, A, {})
+    check(ver, "one app: Sonarr only: gathering works", err is None and d["movies"] == [] and d["rqueue"] == [],
+          f"err={err!r}")
+
+
+# ------------------------------------------------------------------ config file (2026-11-29)
+def t_config(aw, ver):
+    if not hasattr(aw, "real_load_config"):
+        return check(ver, "config: settings come from a config file", False, "no load_config")
+    load_config = aw.real_load_config
+    names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "SAB_INI", "NTFY_URL", "SHARED_VOLUME",
+             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
+             "EST_PER_MIN", "EST_PER_MIN_DEFAULT")
+    saved = {k: getattr(aw, k) for k in names}
+    try:
+        example = os.path.join(REPO, "config.example.toml")
+        _, err, _ = run_quiet(load_config, example)
+        check(ver, "config: config.example.toml loads", err is None and sorted(aw.USERS) == ["alice", "bob"]
+              and aw.USERS["alice"]["volume"] == "/Volumes/Alice/" and aw.AHEAD == 3 and aw.MARGIN == 5e9
+              and aw.PRUNE_AFTER == 7 * 86400 and aw.EST_PER_MIN_DEFAULT == 60e6 and aw.FUTURE_DAYS == 7,
+              f"err={err!r} users={aw.USERS}")
+        path = os.path.join(WORK, ver + "-config.toml")
+        with open(path, "w") as f:
+            f.write('[users.x]\nvolume = "/Volumes/X"\njellyfin_user = "x"\nseerr_id = 4\nmargin_gb = 60\n'
+                    '[seerr]\nsettings = "~/s.json"\n[ntfy]\nurl = "https://ntfy.sh/t"\n'
+                    '[window]\nahead = 5\n[prune]\nafter_days = 0\n[size_estimates]\nprofiles = { 7 = 250 }\n')
+        _, err, _ = run_quiet(load_config, path)
+        check(ver, "config: values and units (GB, days, MB/min, a trailing / on volumes, ~ expanded)",
+              err is None and aw.USERS == {"x": {"volume": "/Volumes/X/", "jellyfin_user": "x", "seerr_id": 4, "margin": 60e9}}
+              and aw.AHEAD == 5 and aw.PRUNE_AFTER == 0 and aw.EST_PER_MIN == {7: 250e6}
+              and aw.SEERR_SETTINGS == os.path.expanduser("~/s.json") and aw.NTFY_URL == "https://ntfy.sh/t",
+              f"err={err!r} users={aw.USERS} ahead={aw.AHEAD}")
+        with open(path, "w") as f:
+            f.write('[users.x]\nvolume = "/Volumes/X"\njellyfin_user = "x"\nseerr_id = 4\nmargn_gb = 60\n'
+                    '[seerr]\nsettings = "s"\n')
+        _, err, _ = run_quiet(load_config, path)
+        check(ver, "config: a typo is refused, not ignored", isinstance(err, aw.ConfigError) and "margn_gb" in str(err),
+              f"err={err!r}")
+    finally:
+        for k, v in saved.items():
+            setattr(aw, k, v)
+
+
+# ------------------------------------------------------------------ window (fixes 3, 5, 9)
+def window_setup(aw, ver, name, free, queue, searched, eps_spec):
+    vol = os.path.join(WORK, ver, name) + "/"
+    os.makedirs(vol + "Series/S", exist_ok=True)
+    now = time.time()
+    eps = [{"id": i, "seasonNumber": 1, "episodeNumber": n, "monitored": mon, "hasFile": False,
+            "airDateUtc": iso(now - 400 * 86400)} for i, n, mon in eps_spec]
+    d = {"series": [{"id": 10, "tags": [1], "path": vol + "Series/S", "title": "S", "runtime": 50,
+                     "qualityProfileId": 9, "tvdbId": 1000, "monitored": True, "seasons": []}],
+         "tags": {"alice": 1}, "rtags": {}, "queue": queue, "rqueue": [], "movies": [], "requests": [],
+         "roots": [{"path": vol + "Series", "freeSpace": free}], "played": {"alice": []}, "tv_requests": {},
+         "_eps": {10: eps}, "_torrents": [], "deleted": [], "deleted_until": iso(now)}
+    st = {"searched": {str(i): now for i in searched}, "deferred": []}
+    return vol, d, st
+
+
+def t_window(aw, ver):
+    real_ismount = os.path.ismount
+    os.path.ismount = lambda p: True
+    try:
+        # fix 3: oversized A (E1) is dropped; B (E2) fits again at the estimate and must be kept
+        q = lambda qid, dl, ep, size: {"id": qid, "downloadId": dl, "seriesId": 10, "episodeId": ep, "size": size,
+                                        "sizeleft": size, "title": dl, "outputPath": "/elsewhere/" + dl,
+                                        "trackedDownloadState": "downloading", "protocol": "usenet"}
+        vol, d, st = window_setup(aw, ver, "w3", 11.5e9, [q(1, "AAA", 101, 9e9), q(2, "BBB", 102, 3e9)],
+                                  [101, 102], [(101, 1, True), (102, 2, True), (103, 3, True)])
+        A = apis(aw, sonarr={("DELETE", "/queue/1"): None, ("DELETE", "/queue/2"): None,
+                             ("PUT", "/episode/monitor"): None, ("POST", "/command"): None})
+        cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+        _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), [], None)
+        dels = {c[1]: c[2] for c in A["sonarr"].calls if c[0] == "DELETE"}
+        searches = [c[3] for c in A["sonarr"].calls if c[0] == "POST"]
+        check(ver, "window: oversized A blocklisted, fitting B kept, E2 not searched",
+              err is None and dels.get("/queue/1", {}).get("blocklist") == "true" and "/queue/2" not in dels
+              and not any(102 in (s.get("episodeIds") or []) for s in searches) and 103 in st["deferred"],
+              f"err={err} deletes={dels} searches={searches} deferred={st['deferred']}\n{out}")
+
+        # review finding 2: a pack (E2-E4) only partly fitting again is removed (not kept), and its
+        # in-window episode E2 loses its "searched" mark so it gets searched again
+        pk = lambda qid, ep: dict(q(qid, "PPP", ep, 9e9), trackedDownloadState="importPending", sizeleft=0)
+        vol, d, st = window_setup(aw, ver, "w3p", 11.5e9, [q(1, "AAA", 101, 9e9), pk(2, 102), pk(3, 103), pk(4, 104)],
+                                  [101, 102, 103, 104],
+                                  [(101, 1, True), (102, 2, True), (103, 3, True), (104, 4, True)])
+        A = apis(aw, sonarr={("DELETE", "/queue/1"): None, ("DELETE", "/queue/2"): None,
+                             ("PUT", "/episode/monitor"): None, ("POST", "/command"): None})
+        cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+        _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), [], None)
+        dels = {c[1]: c[2] for c in A["sonarr"].calls if c[0] == "DELETE"}
+        check(ver, "window: pack only partly back in the window is removed, its episode searched again",
+              err is None and dels.get("/queue/1", {}).get("blocklist") == "true"
+              and dels.get("/queue/2", {}).get("blocklist") == "false" and "102" not in st["searched"],
+              f"err={err} deletes={dels} searched={sorted(st['searched'])}\n{out}")
+
+        # review 3 finding 5: the same with P a young ghost: not removed yet, so E2 keeps its mark
+        gk = lambda ep: dict(pk(0, ep), id="ghost:PPP", ghost=True, young=True)
+        vol, d, st = window_setup(aw, ver, "w3g", 11.5e9, [q(1, "AAA", 101, 9e9), gk(102), gk(103), gk(104)],
+                                  [101],
+                                  [(101, 1, True), (102, 2, True), (103, 3, True), (104, 4, True)])
+        A = apis(aw, sonarr={("DELETE", "/queue/1"): None, ("PUT", "/episode/monitor"): None,
+                             ("POST", "/command"): None})
+        cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+        _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), [], None)
+        searches = [c[3] for c in A["sonarr"].calls if c[0] == "POST"]
+        check(ver, "window: a young ghost pack that isn't removed yet: its episode isn't searched",
+              err is None and not A["qbit"].calls and not any(102 in (x.get("episodeIds") or []) for x in searches),
+              f"err={err} qbit={A['qbit'].calls} searches={searches}\n{out}")
+
+        # a too-big ghost for E1 (B for E2 fits again and is kept): blocklisted by marking its grab
+        # failed, removed; E1 searched by Sonarr (Redownload Failed on: no search of ours), by us
+        # (setting off), or not at all when blocklisting failed (it would grab the same release);
+        # a young one is left alone (no blocklist, no removal, no search)
+        def err(code):
+            def h(p, b, f):
+                raise RuntimeError(f"Sonarr call: HTTP {code}")
+            return h
+        on = {"autoRedownloadFailed": True, "autoRedownloadFailedFromInteractiveSearch": True}
+        for i, (case, conf, failed, young, src, mon, want, age) in enumerate((
+                ("Sonarr redownloads", on, None, False, None, True,
+                 {"failed": 1, "qdel": 1, "search101": 0, "marked": 1}, 0),
+                ("Sonarr doesn't redownload", {"autoRedownloadFailed": False}, None, False, None, True,
+                 {"failed": 1, "qdel": 1, "search101": 1}, 0),
+                ("interactive grab, Sonarr doesn't redownload those", dict(on, autoRedownloadFailedFromInteractiveSearch=False),
+                 None, False, "InteractiveSearch", True, {"failed": 1, "qdel": 1, "search101": 1}, 0),
+                ("episode not monitored yet (Sonarr's search skips it)", on, None, False, None, False,
+                 {"failed": 1, "qdel": 1, "search101": 1}, 0),
+                ("blocklisting fails for now: left for the next run", on, err(500), False, None, True,
+                 {"failed": 1, "qdel": 0, "search101": 0, "marked": 0}, 0),
+                ("blocklisting still fails a day after the grab: removed anyway", on, err(500), False, None, True,
+                 {"failed": 1, "qdel": 1, "search101": 0, "marked": 1}, 2 * 86400),
+                ("its grab is gone: removed, not searched", on, err(404), False, None, True,
+                 {"failed": 1, "qdel": 1, "search101": 0, "marked": 1}, 0),
+                ("Sonarr's settings unreadable: our search", err(500), None, False, None, True,
+                 {"failed": 1, "qdel": 1, "search101": 1}, 0),
+                ("young", on, None, True, None, True, {"failed": 0, "qdel": 0, "search101": 0}, 0))):
+            gA = dict(q(0, "GGG", 101, 9e9), id="ghost:GGG", ghost=True, young=young, grabId=77, releaseSource=src,
+                      grabbedAt=time.time() - age)
+            vol, d, st = window_setup(aw, ver, f"w3t{i}", 11.5e9,
+                                      [gA, q(2, "BBB", 102, 3e9)], [], [(101, 1, mon), (102, 2, True), (103, 3, True)])
+            A = apis(aw, sonarr={("DELETE", "/queue/2"): None, ("PUT", "/episode/monitor"): None,
+                                 ("POST", "/command"): None, ("POST", "/history/failed/77"): failed,
+                                 ("GET", "/config/downloadclient"): conf},
+                     qbit={("POST", "/torrents/delete"): None})
+            cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+            _, e, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), [], None)
+            got = {"failed": sum(c[1] == "/history/failed/77" for c in A["sonarr"].calls),
+                   "qdel": sum(c[1] == "/torrents/delete" for c in A["qbit"].calls),
+                   "search101": sum(101 in ((c[3] or {}).get("episodeIds") or []) for c in A["sonarr"].calls
+                                    if c[0] == "POST" and c[1] == "/command"),
+                   "marked": int("101" in st["searched"])}
+            ok = e is None and all(got[k] == v for k, v in want.items()) \
+                and not any(c[1] == "/queue/2" for c in A["sonarr"].calls)
+            check(ver, f"window: too-big ghost, {case}", ok, f"err={e} got={got} want={want}\n{out}")
+
+        # fix 5: E2 leaves the window (unmonitored), then E1's search fails: E2 must stay deferred
+        vol, d, st = window_setup(aw, ver, "w5", 8.0e9, [], [], [(101, 1, True), (102, 2, True)])
+
+        def boom(p, b, f):
+            raise RuntimeError("Sonarr POST /command: HTTP 503")
+        A = apis(aw, sonarr={("PUT", "/episode/monitor"): None, ("POST", "/command"): boom})
+        cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+        _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), [], None)
+        unmon = [c[3] for c in A["sonarr"].calls if c[0] == "PUT" and c[3].get("monitored") is False]
+        check(ver, "window: a failing search after an unmonitor keeps the episode deferred",
+              isinstance(err, RuntimeError) and unmon and 102 in st["deferred"],
+              f"err={err!r} unmonitored={unmon} deferred={st['deferred']}")
+
+        # fix 9: an unreadable volume stops the window before anything is judged
+        vol, d, st = window_setup(aw, ver, "w9", 8.0e9, [], [], [(101, 1, True)])
+        real_listdir = os.listdir
+
+        def denied(p):
+            if os.path.normpath(p) == os.path.normpath(vol):
+                raise PermissionError(1, "Operation not permitted", p)
+            return real_listdir(p)
+        os.listdir = denied
+        try:
+            A = apis(aw, sonarr={("PUT", "/episode/monitor"): None, ("POST", "/command"): None})
+            cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+            _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), [], None)
+        finally:
+            os.listdir = real_listdir
+        check(ver, "window: unreadable volume raises before acting",
+              isinstance(err, RuntimeError) and "can't read" in str(err) and not A["sonarr"].calls,
+              f"err={err!r} calls={len(A['sonarr'].calls)}")
+    finally:
+        os.path.ismount = real_ismount
+
+
+# ------------------------------------------------------------------ Jellyfin ids (fix 12)
+def t_jf(aw, ver):
+    def items(uid):
+        def h(p, b, f):
+            if uid == "old":
+                raise RuntimeError("Jellyfin GET /Users/old/Items: HTTP 404")
+            return {"Items": [{"Path": "/Volumes/Alice/Series/S/e1.mkv"}]}
+        return h
+    A = apis(aw, sonarr={("GET", "/series"): [], ("GET", "/tag"): [{"label": "alice", "id": 1}],
+                         ("GET", "/queue"): {"records": []}, ("GET", "/rootfolder"): []},
+             radarr={("GET", "/queue"): {"records": []}, ("GET", "/movie"): [], ("GET", "/tag"): []},
+             seerr={("GET", "/request"): {"results": [], "pageInfo": {"results": 0}}},
+             qbit={("GET", "/torrents/info"): []},
+             jf={("GET", "/Users"): [{"Name": "alice", "Id": "new"}], ("GET", "/Users/old/Items"): items("old"),
+                 ("GET", "/Users/new/Items"): items("new")})
+    st = {"jf_uids": {"alice": "old"}}
+    d, err, _ = run_quiet(aw.gather, A, st)
+    check(ver, "gather: stale Jellyfin user id is refetched", err is None and st["jf_uids"]["alice"] == "new"
+          and d["played"]["alice"], f"err={err!r}")
+
+
+os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_window, t_jf)
+try:
+    for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
+        aw = load(path, f"aw_{ver}")
+        aw.make_apis = aw.save_state = aw.load_state = forbid
+        if hasattr(aw, "load_config"):   # main() must never read the real config file
+            aw.real_load_config, aw.load_config = aw.load_config, lambda path: None
+        # the setup the tests are written for (what a config file sets: load_config)
+        aw.USERS = {"alice": {"volume": "/Volumes/Alice/", "jellyfin_user": "alice", "seerr_id": 3},
+                    "bob": {"volume": "/Volumes/Bob/", "jellyfin_user": "bob", "seerr_id": 2},
+                    "carol": {"volume": "/Volumes/Media/", "jellyfin_user": "carol", "seerr_id": 1, "margin": 60e9}}
+        aw.SHARED_VOLUME = "/Volumes/Media/"
+        aw.EST_PER_MIN = {7: 250e6, 10: 130e6}
+        aw.notify = lambda title, body: None    # tests that check pushes replace it
+        for t in TESTS:
+            try:
+                t(aw, ver)
+            except Exception as e:
+                check(ver, t.__name__, False, f"harness error: {e!r}")
+finally:
+    shutil.rmtree(WORK, ignore_errors=True)
+
+new = [(test, ok, detail) for v, test, ok, detail in results if v == "new"]
+for test, ok, detail in new:
+    print(f"{'PASS' if ok else 'FAIL'}  {test}" + (f"\n      {detail}" if detail and (not ok or args.v) else ""))
+failed = sum(not ok for _, ok, _ in new)
+print(f"\n{len(new) - failed} passed, {failed} failed")
+if BASE:
+    base_fail = [test for v, test, ok, _ in results if v == "base" and not ok]
+    print(f"\non --base {args.base}, {len(base_fail)} of them fail:" + "".join(f"\n  {t}" for t in base_fail))
+sys.exit(1 if failed else 0)

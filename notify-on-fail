@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# notify-on-fail NAME COMMAND [ARGS...]
+# Runs COMMAND with its output passed through unchanged (so launchd/cron logs still work). If it
+# exits non-zero, sends an ntfy push with the last lines of output.
+# The ntfy topic URL comes from $NTFY_URL, or from the line NTFY_URL=https://ntfy.sh/<topic> in
+# ~/.config/notify-on-fail/config (or the file $NOTIFY_ON_FAIL_CONFIG names). Without one, the
+# command still runs; only the push is skipped.
+if (( $# < 2 )); then
+  echo "usage: notify-on-fail NAME COMMAND [ARGS...]" >&2
+  exit 2
+fi
+conf=${NOTIFY_ON_FAIL_CONFIG:-$HOME/.config/notify-on-fail/config}
+if [[ -z ${NTFY_URL:-} && -r $conf ]]; then
+  NTFY_URL=$(sed -n 's/^NTFY_URL=//p' "$conf" | tail -n 1)
+fi
+name=$1; shift
+tmp=$(mktemp "${TMPDIR:-/tmp}/notify-on-fail.XXXXXX") || exit 1
+"$@" 2>&1 | tee "$tmp"
+rc=${PIPESTATUS[0]}
+if (( rc )) && [[ -n ${NTFY_URL:-} ]]; then
+  curl -s --max-time 20 -o /dev/null \
+    -H "Title: $name failed (exit $rc)" -H "Priority: 4" -H "Tags: warning,$name" \
+    --data-binary "$(tail -n 15 "$tmp" | cut -c1-200)" "$NTFY_URL"
+fi
+rm -f "$tmp"
+exit "$rc"

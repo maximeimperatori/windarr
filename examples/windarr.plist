@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Replace YOU with your user name (and the Python path if yours differs), save as
+     ~/Library/LaunchAgents/org.example.windarr.plist, then:
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.example.windarr.plist -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>/Users/YOU</string>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>Label</key>
+	<string>org.example.windarr</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/YOU/.local/bin/notify-on-fail</string>
+		<string>windarr</string>
+		<string>/opt/homebrew/bin/python3</string>
+		<string>-I</string>
+		<string>/Users/YOU/.local/bin/windarr</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/Users/YOU/Library/Logs/windarr.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/YOU/Library/Logs/windarr.log</string>
+	<key>StartInterval</key>
+	<integer>60</integer>
+	<key>WorkingDirectory</key>
+	<string>/Users/YOU</string>
+</dict>
+</plist>

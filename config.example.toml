@@ -1,0 +1,53 @@
+# windarr configuration. Copy to ~/.config/windarr/config.toml (or point --config or
+# $WINDARR_CONFIG at it) and fill it in. Everything except [seerr] settings and the users is
+# optional; the values shown are the defaults.
+
+# One section per user, named after their Sonarr/Radarr tag. A user's series and movies are the
+# ones carrying that tag and stored on their volume (windarr keeps tags in line with volumes).
+[users.alice]
+volume = "/Volumes/Alice/"        # the user's own volume: their library and Downloads folders
+jellyfin_user = "alice"           # whose played state counts as watched
+seerr_id = 2                      # their Seerr user id (Settings > Users)
+
+[users.bob]
+volume = "/Volumes/Bob/"
+jellyfin_user = "bob"
+seerr_id = 3
+# margin_gb = 5                   # free space kept on this user's volume ([window] margin_gb otherwise)
+
+[seerr]
+settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Radarr addresses and the API keys
+# url = "http://localhost:5055"
+
+# [jellyfin]
+# url = "http://localhost:8096"
+
+# [qbittorrent]
+# url = "http://localhost:8080"   # needs Options > Web UI > "Bypass authentication for clients on localhost"
+
+# [sabnzbd]
+# config = "~/Library/Application Support/SABnzbd/sabnzbd.ini"   # to check its category folders
+
+# [ntfy]
+# url = "https://ntfy.sh/your-secret-topic"   # pushes for things that need a look; without it, only the log
+
+# A volume whose free space other volumes share (e.g. a drive with several APFS volumes): a push
+# when it runs low.
+# [shared_volume]
+# path = "/Volumes/Media/"
+# alert_below_gb = 50
+# clear_above_gb = 60
+
+# [window]
+# ahead = 3                       # unwatched episodes every show keeps ready; nothing past them is fetched
+# next_season_at = 2              # the next season joins once this many unwatched are left in the current one
+# margin_gb = 5                   # free space kept on every user's volume (a user's margin_gb overrides it)
+# future_days = 7                 # an unaired episode holds space once it airs within this many days
+
+# [prune]
+# after_days = 7                  # remove titles that stayed empty this long from Sonarr/Radarr (0: never)
+
+# Size estimate for a show with nothing on disk yet, by Sonarr quality profile id.
+# [size_estimates]
+# default_mb_per_min = 60         # about 1080p WEB
+# profiles = { 7 = 250, 10 = 130 }   # e.g. 7 = a 2160p remux profile, 10 = an anime BD profile
