@@ -42,11 +42,17 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
 # [clients.Transmission]
 # url = "http://localhost:9091"
 
-# Pushes for things that need a look. Without [ntfy] url: $NTFY_URL, or the NTFY_URL= line in
-# notify-on-fail's config (~/.config/notify-on-fail/config); without any of those, only the log.
-# url = "" turns windarr's own pushes off (notify-on-fail still pushes runs that fail).
+# Pushes for things that need a look, through ntfy (built in) and any other notifier set up below.
+# Without [ntfy] url: $NTFY_URL, or the NTFY_URL= line in notify-on-fail's config
+# (~/.config/notify-on-fail/config). url = "" turns ntfy off. With no notifier at all, only the
+# log (and notify-on-fail, if it wraps the job, pushes the problems as failed runs).
 # [ntfy]
 # url = "https://ntfy.sh/your-secret-topic"
+
+# Another notifier an installed package adds (see the README), named after it; what goes in it is
+# up to that notifier.
+# [notifiers.gotify]
+# url = "https://gotify.example.com"
 
 # A drive whose free space several users' spaces share (e.g. a drive with several APFS volumes, or
 # users' folders on one disk, whose caps can add up to more than it holds): a push when it runs low.

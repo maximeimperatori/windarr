@@ -89,6 +89,9 @@ class Facade:
                     where.setdefault(x, m)
         object.__setattr__(self, "_where", where)
         object.__setattr__(self, "_own", {})
+        # each module by its name in the package ("util", "clients", "notifiers.ntfy"): for names two
+        # modules define (available, build)
+        object.__setattr__(self, "_mods", {m.__name__.split(".", 1)[1]: m for m in modules if "." in m.__name__})
 
     def __getattr__(self, name):
         if name in self._own:
@@ -191,7 +194,7 @@ def t_cleanup(aw, ver):
                  managed=frozenset(), ep_mon=True,
                  movie_file=False):
         sent = []
-        aw.notify = lambda title, body: sent.append(body)
+        aw.notify = lambda title, body, urgent=False: sent.append(body)
 
         def shist(p, b, f):
             if sonarr_err:
@@ -590,7 +593,7 @@ def t_shared(aw, ver):
         A = apis(aw, sonarr={("GET", "/series/50"): lambda p, b, f: dict(show),
                              ("PUT", "/series/50"): None, ("PUT", "/series/editor"): None})
         sent = []
-        aw.notify = lambda title, body: sent.append(body)
+        aw.notify = lambda title, body, urgent=False: sent.append(body)
         return show, d, A, sent
 
     def req(rid, uid, status):
@@ -1394,7 +1397,7 @@ def t_clients(aw, ver):
           err is None and "sonarr:alice:client" in (probs or {}), f"err={err!r} problems={probs}")
     # a download outside its user's folders is pushed once (any client; not a setup problem)
     sent = []
-    aw.notify = lambda title, body: sent.append(body)
+    aw.notify = lambda title, body, urgent=False: sent.append(body)
     try:
         q = {"downloadId": "Q1", "seriesId": 10, "title": "S.E01", "outputPath": "/Volumes/Media/Downloads/complete/S.E01.mkv"}
         d = {"series": [{"id": 10, "path": "/Volumes/Alice/Series/S"}], "queue": [q,
@@ -1403,7 +1406,7 @@ def t_clients(aw, ver):
         _, e1, _ = run_quiet(aw.misplaced_downloads, d, st, False)
         _, e2, _ = run_quiet(aw.misplaced_downloads, d, st, False)
     finally:
-        aw.notify = lambda title, body: None
+        aw.notify = lambda title, body, urgent=False: None
     check(ver, "clients: a download outside its user's download folders is pushed once (any client)",
           e1 is None and e2 is None and len(sent) == 1 and "S.E01" in sent[0] and "S.E02" not in sent[0], f"sent={sent}")
     # with an adapter, a torrent it doesn't list (another client, another instance) counts by the queue
@@ -1542,7 +1545,7 @@ def t_adapters(aw, ver):
                                 dict(grab, date=iso(now - 90000))]}
         return {"records": [{"eventType": "downloadFolderImported", "date": iso(now - 60)}]}
     sent = []
-    aw.notify = lambda title, body: sent.append(body)
+    aw.notify = lambda title, body, urgent=False: sent.append(body)
     try:
         A = apis(aw, sonarr={("GET", "/history/since"): [grab, dict(grab, downloadId="H2"),
                                                          dict(grab, downloadId="H3", date=iso(now - 3600))],
@@ -1554,7 +1557,7 @@ def t_adapters(aw, ver):
         _, err, out = run_quiet(aw.stuck_regrabs, A, d, st, False)
         _, err2, _ = run_quiet(aw.stuck_regrabs, A, dict(d), st, False)
     finally:
-        aw.notify = lambda title, body: None
+        aw.notify = lambda title, body, urgent=False: None
     check(ver, "adapters: without one, a re-grab Sonarr won't import is pushed once, 3 h after the grab "
                "(a first grab, or a younger one, isn't)",
           err is None and err2 is None and len(sent) == 1 and "Show.S01E01" in sent[0]
@@ -1563,7 +1566,7 @@ def t_adapters(aw, ver):
 
     # a grab sent to a client with an adapter isn't judged here (the windows handle it)
     sent = []
-    aw.notify = lambda title, body: sent.append(body)
+    aw.notify = lambda title, body, urgent=False: sent.append(body)
     try:
         q_grab = dict(grab, downloadId="H5", data={"downloadClientName": "qBittorrent", "protocol": "2"})
         A = apis(aw, sonarr={("GET", "/history/since"): [q_grab], ("GET", "/history"): history,
@@ -1572,7 +1575,7 @@ def t_adapters(aw, ver):
         _, err, _ = run_quiet(aw.stuck_regrabs, A, {"queue": [], "rqueue": [], "series": [{"id": 10}], "movies": []},
                               {"torrent_clients_without_adapter": ["sonarr:Transmission"]}, False)
     finally:
-        aw.notify = lambda title, body: None
+        aw.notify = lambda title, body, urgent=False: None
     check(ver, "adapters: a grab sent to a client with an adapter isn't judged by the history check",
           err is None and not sent and not [c for c in A["sonarr"].calls if c[1] == "/history"], f"sent={sent}")
 
@@ -1584,7 +1587,7 @@ def t_adapters(aw, ver):
     def history4(p, b, f):
         return {"records": events.get(p.get("downloadId"), [])}
     sent = []
-    aw.notify = lambda title, body: sent.append(body)
+    aw.notify = lambda title, body, urgent=False: sent.append(body)
     try:
         A = apis(aw, sonarr={("GET", "/history/since"): lambda p, b, f: [events["H4"][0]], ("GET", "/history"): history4,
                              ("GET", "/episode"): [{"id": 101, "hasFile": False, "monitored": True}]})
@@ -1594,7 +1597,7 @@ def t_adapters(aw, ver):
         events["H4"] = [again, {"eventType": "downloadFolderImported", "date": iso(now - 40 * 3600)}, first]
         run_quiet(aw.stuck_regrabs, A, {"queue": [], "rqueue": [], "series": [{"id": 10}], "movies": []}, st, False)
     finally:
-        aw.notify = lambda title, body: None
+        aw.notify = lambda title, body, urgent=False: None
     check(ver, "adapters: a later re-grab of a download id judged before is judged again",
           len(sent) == 1 and "Show.S01E01" in sent[0], f"sent={sent} seen={st.get('stuck_seen')}")
 
@@ -1626,7 +1629,7 @@ def t_review9(aw, ver):
              "episodeId": 100 + i, "sourceTitle": "Show.S01.1080p", "data": {"downloadClientName": "T", "protocol": "2"}}
             for i in range(1, 4)]
     sent = []
-    aw.notify = lambda title, body: sent.append(body)
+    aw.notify = lambda title, body, urgent=False: sent.append(body)
     try:
         A = apis(aw, sonarr={("GET", "/history/since"): recs,
                              ("GET", "/history"): {"records": recs + [{"eventType": "downloadFolderImported",
@@ -1636,13 +1639,13 @@ def t_review9(aw, ver):
         _, err, _ = run_quiet(aw.stuck_regrabs, A, {"queue": [], "rqueue": [], "series": [{"id": 10}], "movies": []},
                               {"torrent_clients_without_adapter": ["sonarr:T"]}, False)
     finally:
-        aw.notify = lambda title, body: None
+        aw.notify = lambda title, body, urgent=False: None
     check(ver, "review 9: a re-grabbed season pack is reported once, not once per episode",
           err is None and len(sent) == 1 and sent[0].count("Show.S01.1080p") == 1, f"err={err!r} sent={sent}")
 
     # a misplaced download that drops out of the queue for a run isn't pushed again when it's back
     sent = []
-    aw.notify = lambda title, body: sent.append(body)
+    aw.notify = lambda title, body, urgent=False: sent.append(body)
     try:
         q1 = {"downloadId": "M1", "seriesId": 10, "title": "S.E01", "outputPath": "/Volumes/Media/Downloads/x"}
         full = {"series": [{"id": 10, "path": "/Volumes/Alice/Series/S"}], "queue": [q1], "rqueue": []}
@@ -1650,7 +1653,7 @@ def t_review9(aw, ver):
         for queue in ([q1], [], [q1]):
             run_quiet(aw.misplaced_downloads, dict(full, queue=queue), st, False)
     finally:
-        aw.notify = lambda title, body: None
+        aw.notify = lambda title, body, urgent=False: None
     check(ver, "review 9: a misplaced download is pushed once, also after a gap in the queue", len(sent) == 1, f"sent={sent}")
 
     # the setup check runs right away when its newest result is missing (an upgrade)
@@ -1666,7 +1669,8 @@ def t_plugins(aw, ver):
     """Adapters other packages add: found through entry points, set up in [clients.<name>]."""
     if not hasattr(aw, "available"):
         return check(ver, "plugins: adapters from other packages (entry points)", False, "no clients.available")
-    mod = aw._where["available"]          # (the clients module: its `metadata` is replaced below)
+    mod = next(m for m in (aw._mods.get("util"), aw._mods.get("clients")) if m is not None and hasattr(m, "metadata"))
+    # (the module that lists entry points: util.load_plugins; clients before it: its `metadata` is replaced below)
 
     class Adapter:                         # the methods every adapter has
         def begin_check(self): pass
@@ -1732,7 +1736,7 @@ def t_plugins(aw, ver):
     logged = []
     aw.log = lambda msg, dry=False: logged.append(msg)
     pushed = []
-    aw.notify = lambda title, body: pushed.append(body)
+    aw.notify = lambda title, body, urgent=False: pushed.append(body)
     try:
         found, broken = aw.available()
         check(ver, "plugins: an installed adapter is found, a built-in's name stays built-in, one that can't be "
@@ -1943,6 +1947,170 @@ def t_folders(aw, ver):
           isinstance(runs["gone"][0], RuntimeError) and runs["gone"][3] == 0, f"{runs['gone']}")
 
 
+def t_notifiers(aw, ver):
+    """Notifiers: ntfy built in, others from installed packages ([notifiers.<name>]); main() pushes
+    the problems it alerts itself, and exits 1 only when that push didn't go out."""
+    if not hasattr(aw, "_mods") or "notifiers" not in aw._mods:
+        return check(ver, "notifiers: pushes go through notifier plugins", False, "not in this version")
+    N, U = aw._mods["notifiers"], aw._mods["util"]
+
+    class Gotify:
+        name = "gotify"
+
+        def __init__(self, options):
+            self.options, self.sent = options, []
+
+        @classmethod
+        def create(cls, options):
+            return cls(options)
+
+        def send(self, title, body, urgent=False):
+            self.sent.append((title, body))
+
+    class EP:
+        def __init__(self, name, obj):
+            self.name, self.value, self.obj = name, f"{name}:{name}", obj
+
+        def load(self):
+            return self.obj
+
+    class Old:                             # a send() without urgent
+        name = "old"
+
+        @classmethod
+        def create(cls, options):
+            return cls()
+
+        def send(self, title, body):
+            pass
+
+    class EPBoom(EP):
+        def load(self):
+            raise AssertionError("an unconfigured notifier was loaded")
+
+    class Metadata:
+        @staticmethod
+        def entry_points(group):
+            return ([EP("gotify", Gotify), EP("bad", object), EP("old", Old), EPBoom("unused", None)]
+                    if group == "windarr.notifiers" else [])
+    saved = {k: getattr(aw, k) for k in ("NTFY_URL", "NOTIFIERS", "PUSHES_ON", "notify", "log")}
+    real_metadata, U.metadata = U.metadata, Metadata
+    logged = []
+    aw.log = lambda msg, dry=False: logged.append(msg)
+    try:
+        aw.NTFY_URL = None
+        none, p0 = N.build({})
+        aw.NTFY_URL = "https://ntfy.sh/t"
+        only_ntfy, p1 = N.build({})
+        both, p2 = N.build({"gotify": {"url": "http://g"}, "pushover": {}, "bad": {}, "old": {}})
+        check(ver, "notifiers: ntfy when it has a URL; an installed notifier only with its section; a missing or "
+                   "broken one is a problem",
+              none == [] and not p0 and [n.name for n in only_ntfy] == ["ntfy"] and not p1
+              and sorted(n.name for n in both) == ["gotify", "ntfy"] and sorted(p2) == ["bad", "old", "pushover"]
+              and "urgent" in p2["old"]   # ("unused" isn't even loaded)
+              and [n for n in both if n.name == "gotify"][0].options == {"url": "http://g"}, f"{both} {p2}")
+
+        class Failing:
+            name = "failing"
+
+            def send(self, title, body, urgent=False):
+                raise OSError("unreachable")
+        g = Gotify({})
+        aw.UNSENT.clear()
+        aw.PUSHES_ON = True
+        aw.NOTIFIERS = [Failing(), g]
+        sent = aw.real_notify("t", "b")
+        unsent_after_sent = list(aw.UNSENT)
+        aw.NOTIFIERS = [Failing()]
+        not_sent = aw.real_notify("t2", "b")
+        unsent = list(aw.UNSENT)
+        aw.UNSENT.clear()
+        aw.PUSHES_ON, aw.NOTIFIERS = False, []
+        off = aw.real_notify("t3", "b")
+        check(ver, "notifiers: every notifier gets the push; one failing is logged, the others still send; a push "
+                   "none got is remembered (main() exits 1 for it), unless no notifier is set up (pushes off)",
+              sent is True and not_sent is False and g.sent == [("t", "b")] and any("failing push failed" in m for m in logged)
+              and unsent_after_sent == [] and unsent == [("t2", "b")] and off is False and aw.UNSENT == [],
+              f"{sent} {not_sent} {g.sent} {logged} {unsent} {aw.UNSENT}")
+        aw.UNSENT.clear()
+    finally:
+        U.metadata = real_metadata
+        for k, v in saved.items():
+            setattr(aw, k, v)
+
+    # main(): a problem it alerts is pushed by windarr itself; exit 1 only when that push didn't go out
+    store, pushes, rcs = {}, [], []
+    names = ("STATE_PATH", "load_state", "save_state", "run", "notify", "load_config", "NOTIFIERS", "PUSHES_ON")
+    saved = {k: getattr(aw, k) for k in names}
+    aw.STATE_PATH = os.path.join(WORK, ver + "-nstate", "state.json")
+    aw.load_state, aw.save_state = (lambda: json.loads(json.dumps(store))), (lambda st: store.update(st) or None)
+    aw.load_config = lambda p: None
+    real_argv = sys.argv
+    sys.argv = ["windarr"]
+    try:
+        for i, works in enumerate((True, False)):
+            def fake_run(args, st, i=i):
+                raise aw.SetupProblem({f"sonarr:x{i}": f"Sonarr: problem {i}"})
+            aw.run = fake_run
+            aw.notify = lambda title, body, urgent=False, works=works: pushes.append((title, body)) or works
+            rc, err, out = run_quiet(aw.main)
+            rcs.append(rc)
+    finally:
+        sys.argv = real_argv
+        for k, v in saved.items():
+            setattr(aw, k, v)
+    check(ver, "notifiers: main() pushes a setup problem itself (exit 0, notify-on-fail stays quiet); exit 1 when "
+               "the push didn't go out",
+          rcs == [0, 1] and len(pushes) == 2 and pushes[0][0] == "windarr: setup problem" and "problem 0" in pushes[0][1],
+          f"rcs={rcs} pushes={pushes}")
+    store.clear()
+    pushes.clear()
+    saved = {k: getattr(aw, k) for k in names}
+    aw.STATE_PATH = os.path.join(WORK, ver + "-nstate2", "state.json")
+    aw.load_state, aw.save_state = (lambda: json.loads(json.dumps(store))), (lambda st: store.update(st) or None)
+    aw.load_config = lambda p: None
+    aw.notify = lambda title, body, urgent=False: pushes.append(title) or True
+    real_argv = sys.argv
+    try:
+        def failing(args, st):
+            raise aw.SetupProblem({"sonarr:y": "Sonarr: y"})
+        aw.run = failing
+        sys.argv = ["windarr", "--release"]
+        rc_hand, _, out_hand = run_quiet(aw.main)
+        hand_state = dict(store)
+        sys.argv = ["windarr"]
+        rc_job, _, _ = run_quiet(aw.main)
+
+        def unsent(args, st):
+            aw.UNSENT.append(("windarr: a download won't be imported", "Show S1E2 is for alice but..."))
+            aw.log("20 other lines")              # (the run goes on logging)
+        aw.run = unsent
+        rc_unsent, _, out_unsent = run_quiet(aw.main)
+        # a config problem: pushed by windarr itself through ntfy, when a topic is known without the config
+        def broken(p):
+            raise aw.ConfigError("config.toml: [users.a]: unknown key(s) magin_gb")
+        aw.load_config, aw.run = broken, (lambda args, st: None)
+        store.clear()
+        os.environ["NTFY_URL"] = "https://ntfy.example/t"
+        try:
+            rc_cfg, _, _ = run_quiet(aw.main)
+            cfg_notifiers = [type(n).__name__ for n in aw.NOTIFIERS]
+        finally:
+            os.environ.pop("NTFY_URL", None)
+    finally:
+        sys.argv = real_argv
+        for k, v in saved.items():
+            setattr(aw, k, v)
+        aw.UNSENT.clear()
+    check(ver, "notifiers: by hand a problem is said (exit 1), not pushed or remembered: the scheduled job still "
+               "pushes it once; a push in a run that no notifier got exits 1",
+          rc_hand == 1 and "Sonarr: y" in out_hand and "last_error" not in hand_state and rc_job == 0
+          and pushes[:1] == ["windarr: setup problem"] and rc_unsent == 1
+          and out_unsent.splitlines()[-1].endswith("- windarr: a download won't be imported: Show S1E2 is for alice but...")
+          and rc_cfg == 0 and pushes[1:] == ["windarr: config problem"] and cfg_notifiers == ["Ntfy"],
+          f"{rc_hand} {hand_state} {rc_job} {pushes} {rc_unsent} {out_unsent[-300:]!r} {rc_cfg} {cfg_notifiers}")
+
+
 def window_setup(aw, ver, name, free, queue, searched, eps_spec):
     vol = os.path.join(WORK, ver, name) + "/"
     os.makedirs(vol + "Series/S", exist_ok=True)
@@ -2113,7 +2281,7 @@ def t_jf(aw, ver):
 
 
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_folders, t_review9, t_window, t_jf)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")
@@ -2130,7 +2298,8 @@ try:
                               "jellyfin_user": "carol", "seerr_id": 1, "margin": 60e9}}
         aw.SHARED_VOLUME = "/Volumes/Media/"
         aw.EST_PER_MIN = {7: 250e6, 10: 130e6}
-        aw.notify = lambda title, body: None    # tests that check pushes replace it
+        aw.real_notify = aw.notify              # (t_notifiers tests the real one)
+        aw.notify = lambda title, body, urgent=False: None    # tests that check pushes replace it
         for t in TESTS:
             try:
                 t(aw, ver)

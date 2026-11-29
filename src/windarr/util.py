@@ -6,6 +6,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from importlib import metadata
 from datetime import datetime, timezone
 from . import settings
 
@@ -129,19 +130,77 @@ def paged(api, path, **params):
             return out
 
 
-def notify(title, body):
-    """Push to NTFY_URL: [ntfy] url in the config, else $NTFY_URL or notify-on-fail's topic; with
-    none (or url = "") it's only in the log. (Header values must be ASCII: a non-ASCII title is sent
-    in the body's first line instead.)"""
-    if not settings.NTFY_URL:
-        return
+NOTIFIERS = []                 # the notifiers set up (main() builds them from the config: notifiers.build)
+PUSHES_ON = False              # whether the config sets a notifier up (one that's broken too): main()
+UNSENT = []                    # (title, body) of this run's pushes no notifier got, while PUSHES_ON
+
+
+def notify(title, body, urgent=False):
+    """Push to every notifier that's set up (NOTIFIERS); True when one of them got it. With pushes
+    on (PUSHES_ON), one none got (every one failed or is broken) goes into UNSENT: main() then prints
+    it last and exits 1, so notify-on-fail (if it wraps the job) pushes it. With no notifier set up
+    at all, pushes are off: only the log. urgent: an error, a setup problem or an outage (ntfy:
+    priority 4)."""
+    sent = False
+    for n in NOTIFIERS:
+        try:
+            n.send(title, body, urgent=urgent)
+            sent = True
+        except Exception as e:
+            log(f"({n.name} push failed: {e})")
+    if not sent and PUSHES_ON:
+        UNSENT.append((title, body))
+    return sent
+
+
+def report_once(st, key, problems, title, what, dry):
+    """Logs and pushes each of `problems` ({name: why}: plugins that can't be used) once: remembered
+    in st[key] until it's gone or changes. windarr goes on without them."""
+    seen = st.get(key) or {}
+    for name, why in sorted(problems.items()):
+        if seen.get(name) != why:
+            log(f"{what} {name}: {why} (windarr goes on without it)", dry)
+            if not dry:
+                notify(title, f"{name}: {why}")
+    if problems:
+        st[key] = dict(problems)
+    else:
+        st.pop(key, None)
+
+
+def missing_plugins(options, classes, problems, section, what):
+    """Adds to `problems` the config's [<section>.<name>] sections (`options`) no installed plugin
+    (`classes`) is for."""
+    for name in options:
+        if name not in classes and name not in problems and "?" not in problems:   # ("?": none could be listed)
+            problems[name] = (f"the config has [{section}.{name}], but no installed {what} is called {name} "
+                              f"(installed: {', '.join(sorted(classes))})")
+
+
+def load_plugins(group, builtin, problem, only=None):
+    """The classes `builtin` ({name: class}) plus the ones installed packages add through the entry
+    point group `group` (a built-in's name stays built-in; `only`: just these names are loaded).
+    `problem(cls)` says why a class can't be used (None: it can). Returns (classes, problems);
+    problems maps a name to why it was left out ("?": the installed ones couldn't be listed)."""
+    found, problems = dict(builtin), {}
     try:
-        if not title.isascii():
-            title, body = "windarr", f"{title}\n{body}"
-        req = urllib.request.Request(settings.NTFY_URL, data=body.encode(), headers={"Title": title, "Tags": "windarr"})
-        urllib.request.urlopen(req, timeout=20).read()
-    except Exception as e:
-        log(f"(ntfy push failed: {e})")
+        eps = list(metadata.entry_points(group=group))
+    except Exception as e:             # (a broken installed distribution's metadata)
+        return found, {"?": f"the installed plugins can't be listed: {type(e).__name__}: {e}"}
+    for ep in eps:
+        if ep.name in found or ep.name in problems or (only is not None and ep.name not in only):
+            continue
+        try:
+            cls = ep.load()
+        except Exception as e:
+            problems[ep.name] = f"{ep.value} can't be loaded: {type(e).__name__}: {e}"
+            continue
+        why = problem(cls)
+        if why:
+            problems[ep.name] = f"{ep.value} {why}"
+            continue
+        found[ep.name] = cls
+    return found, problems
 
 
 def space_there(vol, mount=True):

@@ -75,7 +75,7 @@ user does the same, when Seerr accepts one. Sonarr's MissingFromDisk history is 
 
 A title lives in one folder. When someone requests a show/movie that's in another user's
 library: if it has nothing on disk (watched and deleted), it moves to the requester (folder,
-quality profile, tag); otherwise an ntfy notification is pushed once (they can't watch it
+quality profile, tag); otherwise a push goes out once (they can't watch it
 there). Tags follow the volume: a user's tag is removed from titles not on their volume (they'd
 split its downloads) and added to titles on it (Seerr doesn't tag an admin's requests).
 For a show, the seasons a user requested themselves define what the window fetches.
@@ -96,7 +96,7 @@ Optionally, a push when a shared volume runs low (shared_volume: e.g. a drive wh
 draw on the same free space; quotas are ceilings, nothing is reserved).
 
 Configuration: ~/.config/windarr/config.toml (or --config FILE, or $WINDARR_CONFIG): the
-users, app addresses, the ntfy topic and the window's settings (numbers above are the defaults).
+users, app addresses, the notifiers (ntfy built in: notifiers/) and the window's settings (numbers above are the defaults).
 See config.example.toml. Sonarr/Radarr addresses and the API keys come from Seerr's settings.json.
 
   windarr            normal run (prints only when it changes something)
@@ -113,7 +113,7 @@ import os
 import sys
 import time
 import traceback
-from . import settings, util, apps, checks, clients, downloads, state, titles, window
+from . import settings, util, apps, checks, clients, downloads, notifiers, state, titles, window
 
 
 def release(A, st, dry):
@@ -302,6 +302,13 @@ def run(args, st):
         st.pop("fp", None)   # next run is a full one
 
 
+def alert(title, msg):
+    """Push a problem a scheduled run alerts once (its last 15 lines, urgent). The exit code: 1 when
+    no notifier got it (notify-on-fail, when it wraps the job, pushes it then), else 0."""
+    sent = util.notify(title, "\n".join(line[:200] for line in msg.splitlines()[-15:]), urgent=True)
+    return 0 if sent else 1
+
+
 def main():
     if sys.version_info < (3, 11):
         print("windarr needs Python 3.11 or newer (for tomllib)", file=sys.stderr)
@@ -326,8 +333,13 @@ def main():
     st = state.load_state() or {}
     before = json.dumps(st, sort_keys=True)
     rc = 0
+    by_hand = manual or sys.stdout.isatty()   # (said, not pushed: the scheduled job still alerts it once)
+    util.UNSENT.clear()
     try:
         settings.load_config(args.config)      # a problem in it alerts once, like any other error (below)
+        util.NOTIFIERS, notifier_problems = notifiers.build(settings.NOTIFIER_OPTIONS)
+        util.PUSHES_ON = bool(util.NOTIFIERS or notifier_problems)
+        notifiers.report(st, notifier_problems, args.dry_run)
         run(args, st)
         if st.get("last_error") or st.get("outage_alerted"):
             util.log("recovered")
@@ -339,18 +351,27 @@ def main():
             raise
         st.setdefault("outage_since", time.time())
         if time.time() - st["outage_since"] > settings.OUTAGE_ALERT_AFTER and not st.get("outage_alerted"):
-            util.log(f"{e} (for over {settings.OUTAGE_ALERT_AFTER // 60} minutes)")
-            st["outage_alerted"] = True
-            rc = 1
+            msg = f"{e} (for over {settings.OUTAGE_ALERT_AFTER // 60} minutes)"
+            util.log(msg)
+            if by_hand:
+                rc = 1
+            else:
+                st["outage_alerted"] = True
+                rc = alert("windarr: an app can't be reached", msg)
     except settings.ConfigError as e:
-        if manual or sys.stdout.isatty():   # by hand: always said; the scheduled job still alerts it once
+        if by_hand:                         # by hand: always said; the scheduled job still alerts it once
             print(f"config problem, nothing done: {e}")
             return 1
         sig = f"config: {e}"
         if st.get("last_error") != sig:          # alert once per distinct problem
-            util.log(f"config problem, windarr does nothing until it's fixed: {e}")
+            msg = f"config problem, windarr does nothing until it's fixed: {e}"
+            util.log(msg)
             st["last_error"] = sig
-            rc = 1
+            # its notifiers come from the config: ntfy, if a topic is known without it (else exit 1:
+            # notify-on-fail's push)
+            url = os.environ.get("NTFY_URL") or settings.notify_on_fail_url()
+            util.NOTIFIERS = [notifiers.ntfy.Ntfy(url)] if url else []
+            rc = alert("windarr: config problem", msg)
     except Exception as e:
         if args.dry_run:
             if isinstance(e, util.SetupProblem):     # (e.g. from make_apis, before run()'s own check)
@@ -360,7 +381,7 @@ def main():
         st.pop("outage_since", None)             # the apps answered: not an outage
         st.pop("outage_alerted", None)
         if isinstance(e, util.SetupProblem):
-            # one line per problem (notify-on-fail pushes the last 15 lines, 200 characters each);
+            # one line per problem (a push takes the last 15 lines, 200 characters each: alert());
             # a new or different set of problems alerts again, the same one doesn't
             sig, msg = e.sig, f"setup problem, windarr changes nothing until it's fixed:\n{e}"
         else:
@@ -372,10 +393,18 @@ def main():
             mod = mod.replace(os.sep, ".").removesuffix("__init__").rstrip(".")
             where = f"{mod}.{here[-1].name}:{here[-1].lineno}" if here else "?"
             sig, msg = f"{type(e).__name__} in {where}", "error:\n" + traceback.format_exc()
-        if st.get("last_error") != sig:          # alert once per distinct error
+        if by_hand:                              # (always said; not remembered, so the scheduled job alerts it)
+            util.log(msg)
+            rc = 1
+        elif st.get("last_error") != sig:        # alert once per distinct error
             util.log(msg)
             st["last_error"] = sig
-            rc = 1
+            rc = alert("windarr: setup problem" if isinstance(e, util.SetupProblem) else "windarr failed", msg)
+    if util.UNSENT:                              # pushes no notifier got: last in the output (notify-on-fail
+        util.log("not pushed (no notifier got them):")   # pushes its last 15 lines), and exit 1
+        for title, body in util.UNSENT[-7:]:
+            util.log(f"- {title}: {body.splitlines()[0][:150] if body else ''}")
+        rc = 1
     if not args.dry_run and json.dumps(st, sort_keys=True) != before:
         state.save_state(st)
     return rc

@@ -18,11 +18,13 @@ SAB_INI = None                 # SABnzbd's sabnzbd.ini: its category folders are
 
 CLIENT_OPTIONS = {}            # [clients.<name>] sections: the settings of adapters other packages add
 
+NOTIFIER_OPTIONS = {}          # [notifiers.<name>] sections: the settings of notifiers other packages add
+
 FOLDER_MARKER = ".windarr"     # made in a user's folder ([users.<tag>] folder) the first time: once it was
                                # there, a folder without it is missing (util.space_problem)
 
-NTFY_URL = None                # pushes go to this ntfy topic URL ([ntfy] url, $NTFY_URL or
-                               # notify-on-fail's); None: logged only
+NTFY_URL = None                # the built-in ntfy notifier's topic URL ([ntfy] url, $NTFY_URL or
+                               # notify-on-fail's); None: ntfy is off
 SHARED_VOLUME = None           # push when this volume's free space drops below LOW_SPACE_ALERT...
 LOW_SPACE_ALERT = 50e9
 LOW_SPACE_CLEAR = 60e9         # ...and again only after it went back above this
@@ -138,7 +140,8 @@ def load_config(path):
             raise ConfigError(f"{path}: {where} must be an absolute path")
         return v.rstrip("/") + "/"
 
-    unknown = set(c) - {"users", "seerr", "jellyfin", "qbittorrent", "sabnzbd", "clients", "ntfy", "shared_volume",
+    unknown = set(c) - {"users", "seerr", "jellyfin", "qbittorrent", "sabnzbd", "clients", "ntfy", "notifiers",
+                        "shared_volume",
                         "window", "prune", "size_estimates"}
     if unknown:
         raise ConfigError(f"{path}: unknown section(s) {', '.join(sorted(unknown))}")
@@ -189,12 +192,18 @@ def load_config(path):
     client_opts = c.get("clients", {})
     if not isinstance(client_opts, dict) or any(not isinstance(v, dict) for v in client_opts.values()):
         raise ConfigError(f"{path}: [clients] holds one table per adapter: [clients.<name>]")
+    notifier_opts = c.get("notifiers", {})
+    if not isinstance(notifier_opts, dict) or any(not isinstance(v, dict) for v in notifier_opts.values()):
+        raise ConfigError(f"{path}: [notifiers] holds one table per notifier: [notifiers.<name>]")
+    if "ntfy" in notifier_opts:
+        raise ConfigError(f"{path}: [notifiers.ntfy]: the built-in notifier, set up in [ntfy]")
     for name in client_opts:               # (one no installed adapter is called: reported by run())
         if name in ("QBittorrent", "Sabnzbd"):
             raise ConfigError(f"{path}: [clients.{name}]: a built-in adapter, set up in [{name.lower()}]")
     if ntfy.get("url") == "":
-        ntfy_url = None                    # url = "": none of windarr's own pushes (notify-on-fail, if
-                                           # it wraps the job, still pushes failed runs to its topic)
+        ntfy_url = None                    # url = "": ntfy off (with no other notifier, none of windarr's
+                                           # own pushes; notify-on-fail, if it wraps the job, still pushes
+                                           # failed runs to its topic)
     else:
         ntfy_url = text(ntfy, "ntfy", "url") or os.environ.get("NTFY_URL") or notify_on_fail_url()
     alert = num(shared, "shared_volume", "alert_below_gb", D["LOW_SPACE_ALERT"], 1e9)
@@ -214,6 +223,7 @@ def load_config(path):
            "QBIT_URL": text(qb, "qbittorrent", "url", D["QBIT_URL"]).rstrip("/"),
            "SAB_INI": text(sab, "sabnzbd", "config", as_path=True),
            "CLIENT_OPTIONS": {name: dict(v) for name, v in client_opts.items()},
+           "NOTIFIER_OPTIONS": {name: dict(v) for name, v in notifier_opts.items()},
            "NTFY_URL": ntfy_url,
            "SHARED_VOLUME": volume(shared["path"], "[shared_volume] path") if shared else None,
            "LOW_SPACE_ALERT": alert, "LOW_SPACE_CLEAR": clear,

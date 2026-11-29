@@ -38,44 +38,28 @@ and its settings go in the config as [clients.Transmission] (passed to create() 
 adapter checks them).
 """
 
-from importlib import metadata
-
 from .. import util
 from . import qbittorrent, sabnzbd
 
 CLIENTS = {"QBittorrent": qbittorrent.QBittorrent, "Sabnzbd": sabnzbd.SABnzbd}
 
 
+def _problem(cls):
+    """Why `cls` can't be a download client adapter (None: it can)."""
+    needs = {"torrent": ("torrents", "files", "delete", "resume"), "usenet": ("leftovers",)}
+    kind = getattr(cls, "kind", None)
+    if kind not in needs:
+        return "isn't a download client adapter (no kind \"torrent\" or \"usenet\")"
+    missing = [m for m in ("create", "begin_check", "covers", "check") + needs[kind] if not callable(getattr(cls, m, None))]
+    missing += [m for m in ("name",) + (("partial_suffix",) if kind == "torrent" else ()) if not hasattr(cls, m)]
+    return f"isn't a complete {kind} adapter (missing {', '.join(missing)})" if missing else None
+
+
 def available():
     """The adapter classes: CLIENTS, plus the ones installed packages add (entry points; a
     built-in's name stays built-in). Returns (classes, problems); problems maps the name of an
     installed adapter that can't be used to why."""
-    found, problems = dict(CLIENTS), {}
-    needs = {"torrent": ("torrents", "files", "delete", "resume"), "usenet": ("leftovers",)}
-    try:
-        eps = list(metadata.entry_points(group="windarr.clients"))
-    except Exception as e:             # (a broken installed distribution's metadata)
-        return found, {"?": f"the installed adapters can't be listed: {type(e).__name__}: {e}"}
-    for ep in eps:
-        if ep.name in found or ep.name in problems:
-            continue
-        try:
-            cls = ep.load()
-        except Exception as e:
-            problems[ep.name] = f"{ep.value} can't be loaded: {type(e).__name__}: {e}"
-            continue
-        kind = getattr(cls, "kind", None)
-        if kind not in needs:
-            problems[ep.name] = f"{ep.value} isn't a download client adapter (no kind \"torrent\" or \"usenet\")"
-            continue
-        missing = [m for m in ("create", "begin_check", "covers", "check") + needs[kind]
-                   if not callable(getattr(cls, m, None))]
-        missing += [m for m in ("name",) + (("partial_suffix",) if kind == "torrent" else ()) if not hasattr(cls, m)]
-        if missing:
-            problems[ep.name] = f"{ep.value} isn't a complete {kind} adapter (missing {', '.join(missing)})"
-            continue
-        found[ep.name] = cls
-    return found, problems
+    return util.load_plugins("windarr.clients", CLIENTS, _problem)
 
 
 def build(options):
@@ -89,26 +73,15 @@ def build(options):
             adapters[name] = cls.create(options.get(name, {}))
         except Exception as e:
             problems[name] = f"its create() fails: {type(e).__name__}: {e}"
-    for name in options:
-        if name not in classes and name not in problems and "?" not in problems:   # ("?": none could be listed)
-            problems[name] = (f"the config has [clients.{name}], but no installed adapter is called {name} "
-                              f"(installed: {', '.join(sorted(classes))})")
+    util.missing_plugins(options, classes, problems, "clients", "adapter")
     return adapters, problems
 
 
 def report(st, problems, dry):
     """Logs and pushes each adapter problem (from build()) once: remembered in st["adapter_problems"]
     until it's gone or changes. windarr goes on without that adapter."""
-    seen = st.get("adapter_problems") or {}
-    for name, why in sorted(problems.items()):
-        if seen.get(name) != why:
-            util.log(f"download client adapter {name}: {why} (windarr goes on without it)", dry)
-            if not dry:
-                util.notify("windarr: a download client adapter doesn't work", f"{name}: {why}")
-    if problems:
-        st["adapter_problems"] = dict(problems)
-    else:
-        st.pop("adapter_problems", None)
+    util.report_once(st, "adapter_problems", problems, "windarr: a download client adapter doesn't work",
+                     "download client adapter", dry)
 
 
 def client_adapters(A, st):

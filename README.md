@@ -45,7 +45,7 @@ requested, as long as they fit. As you watch, the next episodes come in.
     it moves the title to them.
 - **Checks and pushes.** Every hour it checks the settings it relies on in the other apps (see
   [Settings windarr checks](#settings-windarr-checks)). While one is wrong, it changes nothing,
-  and it sends a push about each problem once, through [ntfy](https://ntfy.sh).
+  and it sends a push about each problem once (see [Pushes](#pushes)).
 
 `windarr --dry-run` shows every user's window and what windarr would do, without changing
 anything:
@@ -165,11 +165,14 @@ Then run `windarr --dry-run` and read what it would do.
 
 windarr is meant to run every minute. A run prints only what it changes, so a log stays short.
 
-[`examples/notify-on-fail`](examples/notify-on-fail) is an optional wrapper that sends an ntfy
-push when a run fails. To use it, copy it into `~/.local/bin` (`install -m 755
-examples/notify-on-fail ~/.local/bin/`) and put `NTFY_URL=https://ntfy.sh/<your-topic>` in
-`~/.config/notify-on-fail/config`. windarr uses the same topic for its own pushes, unless its
-config's `[ntfy]` section says otherwise.
+windarr pushes the problems it finds itself (see [Pushes](#pushes)).
+[`examples/notify-on-fail`](examples/notify-on-fail) is an optional safety net for when it can't.
+It's a wrapper that sends an ntfy push when a run exits with an error. windarr only does that
+when its own push didn't go out: it has no config, can't read it, has no working notifier, or
+crashed. To use it, copy it into `~/.local/bin` (`install -m 755 examples/notify-on-fail
+~/.local/bin/`) and put `NTFY_URL=https://ntfy.sh/<your-topic>` in
+`~/.config/notify-on-fail/config`. windarr then uses the same topic for its own pushes, unless
+its config's `[ntfy]` section says otherwise.
 
 **macOS (launchd):** edit and load [`examples/windarr.plist`](examples/windarr.plist); its
 comment says how. A launchd job may only read external volumes if the program itself was given
@@ -209,6 +212,21 @@ windarr --config FILE    another config file (or set $WINDARR_CONFIG)
   over, but it also forgets what was held back, so run `windarr --release` first.
 - To stop using windarr, run `windarr --release` and stop running it. Sonarr then downloads
   everything that's monitored again.
+- The exit code is 1 when a scheduled run hit a problem nobody was told about, because no
+  notifier got its push. A problem windarr pushed itself exits 0, so `notify-on-fail` doesn't
+  push it twice. A run by hand exits 1 for any problem, and prints it instead of pushing it.
+
+## Pushes
+
+windarr pushes only when something needs a look, and each problem once. That covers a setting
+that's wrong, an app it can't reach for a while, a download that won't be imported, a request
+for a title in someone else's library, or an error. Every notifier that's set up gets every
+push.
+
+- **ntfy** is built in: set `[ntfy] url` in the config to your topic's URL, on
+  [ntfy.sh](https://ntfy.sh) or a server of your own (or set `$NTFY_URL`).
+- **Other notifiers** can come from packages (see [Writing a plugin](#writing-a-plugin)), set
+  up in a `[notifiers.<name>]` section.
 
 ## Download clients
 
@@ -231,29 +249,37 @@ until they restart, and a torrent of the same release has the same id. So when o
 again, they won't import it. Without an adapter, windarr sends a push about each such re-grab
 once, so you can import it by hand. Usenet doesn't have this problem.
 
-### Writing an adapter
-
-An adapter is a class; the built-in ones are in
-[`src/windarr/clients/`](src/windarr/clients/), and
-[`clients/__init__.py`](src/windarr/clients/__init__.py) describes the methods one needs.
 windarr uses one adapter per kind (torrent and usenet). With two torrent clients that both have
 an adapter, the second one is handled like a client without an adapter.
-A separate package can add one for another client through the `windarr.clients` entry point
-group. The entry point's name is the implementation name Sonarr/Radarr report for that client:
+
+## Writing a plugin
+
+Download client adapters and notifiers are plugins: classes a separate package can add through
+an entry point group. The built-in ones show what's needed:
+
+| plugin | entry point group | built in | the methods one needs | its config section |
+| --- | --- | --- | --- | --- |
+| download client adapter | `windarr.clients` | [`src/windarr/clients/`](src/windarr/clients/) | [`clients/__init__.py`](src/windarr/clients/__init__.py) | `[clients.<name>]` |
+| notifier | `windarr.notifiers` | [`src/windarr/notifiers/`](src/windarr/notifiers/) | [`notifiers/__init__.py`](src/windarr/notifiers/__init__.py) | `[notifiers.<name>]` |
+
+An adapter's entry point is named after the implementation name Sonarr/Radarr report for its
+client. A notifier's is named after its config section:
 
 ```toml
-# the adapter package's pyproject.toml
+# the plugin package's pyproject.toml
 [project.entry-points."windarr.clients"]
 Transmission = "windarr_transmission:Transmission"
 ```
 
 Install it into windarr's environment with `pipx inject windarr windarr-transmission`. Its
-settings go in windarr's config, in a section named after it, and are passed to the adapter:
+settings go in windarr's config and are passed to the plugin:
 
 ```toml
 [clients.Transmission]
 url = "http://localhost:9091"
 ```
+
+windarr goes on without a plugin it can't load or that fails, and pushes once about it.
 
 ## Development
 
@@ -279,6 +305,7 @@ The code is in [`src/windarr/`](src/windarr/):
 | `downloads.py` | queues and history, cleanup, re-grabs, imports refused for free space |
 | `checks.py` | the hourly setup check |
 | `clients/` | the download client adapters |
+| `notifiers/` | where pushes go (ntfy built in) |
 | `state.py`, `util.py` | the state file; logging, pushes, the API client |
 
 ## License
