@@ -2,13 +2,14 @@
 
 import os
 import re
+import sys
 
 HOME = os.path.expanduser("~")
 
 CONFIG_PATH = os.environ.get("WINDARR_CONFIG") or os.path.join(HOME, ".config/windarr/config.toml")
 # From the config file (load_config(); the values here are its defaults; tests set them directly):
-USERS = {}                     # tag label -> {"volume", "downloads", "jellyfin_user", "seerr_id",
-                               # optional "margin" (bytes)}
+USERS = {}                     # tag label -> {"volume" (their volume or folder), "downloads", "jellyfin_user",
+                               # "seerr_id", optional "margin" and "cap" (bytes), "mount": False for a folder}
 SEERR_URL = "http://localhost:5055"
 SEERR_SETTINGS = None          # Seerr's settings.json (Sonarr/Radarr addresses, API keys)
 JELLYFIN_URL = "http://localhost:8096"
@@ -16,6 +17,9 @@ QBIT_URL = "http://localhost:8080"   # needs "Bypass authentication for clients 
 SAB_INI = None                 # SABnzbd's sabnzbd.ini: its category folders are checked when it's set
 
 CLIENT_OPTIONS = {}            # [clients.<name>] sections: the settings of adapters other packages add
+
+FOLDER_MARKER = ".windarr"     # made in a user's folder ([users.<tag>] folder) the first time: once it was
+                               # there, a folder without it is missing (util.space_problem)
 
 NTFY_URL = None                # pushes go to this ntfy topic URL ([ntfy] url, $NTFY_URL or
                                # notify-on-fail's); None: logged only
@@ -143,25 +147,34 @@ def load_config(path):
         raise ConfigError(f"{path}: no [users.<tag>] sections: at least one user is needed")
     new_users = {}
     for label, u in users.items():
-        sec = check(u, f"users.{label}", ("volume", "downloads", "jellyfin_user", "seerr_id", "margin_gb"),
-                    ("volume", "downloads", "jellyfin_user", "seerr_id"))
+        sec = check(u, f"users.{label}", ("volume", "folder", "downloads", "jellyfin_user", "seerr_id", "margin_gb",
+                                          "cap_gb"), ("downloads", "jellyfin_user", "seerr_id"))
+        if ("volume" in sec) == ("folder" in sec):
+            raise ConfigError(f"{path}: [users.{label}]: " + ("volume or folder, not both" if "volume" in sec else
+                              "missing volume (a mounted volume of their own) or folder (any folder)"))
         if isinstance(sec["seerr_id"], bool) or not isinstance(sec["seerr_id"], int):
             raise ConfigError(f"{path}: [users.{label}] seerr_id must be a whole number")
-        vol = volume(sec["volume"], f"[users.{label}] volume")
+        key = "volume" if "volume" in sec else "folder"
+        vol = volume(sec[key], f"[users.{label}] {key}")
         dls = sec["downloads"] if isinstance(sec["downloads"], list) else [sec["downloads"]]
         dls = [volume(x, f"[users.{label}] downloads") for x in dls]
         if not dls or any(not x.startswith(vol) for x in dls):
-            raise ConfigError(f"{path}: [users.{label}] downloads: one or more folders on their volume ({vol}): "
+            raise ConfigError(f"{path}: [users.{label}] downloads: one or more folders in their {key} ({vol}): "
                               f"imports are hardlinks, so downloads and library share it")
         new_users[label] = {"volume": vol, "downloads": tuple(dls),
                             "jellyfin_user": text(sec, f"users.{label}", "jellyfin_user"),
                             "seerr_id": sec["seerr_id"]}
+        if key == "folder":
+            new_users[label]["mount"] = False   # (a volume must be mounted; a folder keeps its marker: util.space_problem)
         if "margin_gb" in sec:
             new_users[label]["margin"] = num(sec, f"users.{label}", "margin_gb", None, 1e9)
+        if "cap_gb" in sec:
+            new_users[label]["cap"] = num(sec, f"users.{label}", "cap_gb", None, 1e9, minimum=1)
     vols = [u["volume"] for u in new_users.values()]
-    for i, a in enumerate(vols):           # (macOS volume names ignore case)
-        if any(j != i and b.casefold().startswith(a.casefold()) for j, b in enumerate(vols)):
-            raise ConfigError(f"{path}: user volumes can't be the same or contain one another ({a})")
+    fold = str.casefold if sys.platform == "darwin" else str   # (macOS paths ignore case, Linux's don't)
+    for i, a in enumerate(vols):
+        if any(j != i and fold(b).startswith(fold(a)) for j, b in enumerate(vols)):
+            raise ConfigError(f"{path}: users' volumes and folders can't be the same or contain one another ({a})")
     for key in ("seerr_id", "jellyfin_user"):   # (Jellyfin user names ignore case)
         values = [u[key].casefold() if isinstance(u[key], str) else u[key] for u in new_users.values()]
         if len(set(values)) != len(values):

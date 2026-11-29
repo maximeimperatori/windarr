@@ -144,6 +144,92 @@ def notify(title, body):
         log(f"(ntfy push failed: {e})")
 
 
+def space_there(vol, mount=True):
+    """Is a user's volume mounted (mount) or folder there (it holds its marker file)?"""
+    path = vol.rstrip("/") or "/"
+    return os.path.ismount(path) if mount else os.path.isfile(os.path.join(path, settings.FOLDER_MARKER))
+
+
+def space_problem(cfg, st, roots, dry=False):
+    """Why a user's volume or folder isn't there (None: it is), so that what's missing in it would
+    not really be gone: on a drive that isn't mounted every show would look deleted, and dropped.
+    A volume must be mounted. A folder gets a marker file (settings.FOLDER_MARKER) the first time,
+    made once the Sonarr/Radarr root folders in it (`roots`) exist, and remembered in
+    st["folder_markers"]; from then on it must still be there. (With its drive unplugged, a download
+    client may make the download folders again on the system disk, but nothing makes the
+    library's root folders, or the marker.) A dry run doesn't make it."""
+    vol = cfg["volume"]
+    mount = cfg.get("mount", True)
+    if not mount:
+        try:
+            os.listdir(vol)
+        except PermissionError:
+            return None               # (there, but unreadable: window() reports that)
+        except OSError:
+            pass                      # (missing: below)
+    if space_there(vol, mount):
+        if not mount and vol not in st.get("folder_markers", []):
+            st.setdefault("folder_markers", []).append(vol)   # (seen again, e.g. after the state was reset)
+        return None
+    if mount:
+        return f"{vol} is not mounted"
+    marker = os.path.join(vol.rstrip("/") or "/", settings.FOLDER_MARKER)
+    if vol in st.get("folder_markers", []):
+        return (f"{marker} is gone: is the drive mounted? (If {vol} is the right folder, put the file "
+                f"back: touch '{marker}')")
+    if not os.path.isdir(vol):
+        return f"{vol} is missing (is the drive mounted?)"
+    if not roots:
+        return f"no Sonarr/Radarr root folder in {vol} (Settings > Media Management > Root Folders)"
+    missing = [r for r in roots if not os.path.isdir(r)]
+    if missing:
+        return (f"{', '.join(missing)} missing: windarr starts on {vol} once its Sonarr/Radarr root folders "
+                f"exist (is the drive mounted?)")
+    if not dry:
+        try:
+            open(marker, "x").close()
+        except FileExistsError:
+            pass
+        except OSError as e:
+            return (f"can't make {marker} ({e.strerror}): windarr marks the folder so it can tell when it's "
+                    f"gone. Let it write there, or make the file yourself: touch '{marker}'")
+        st.setdefault("folder_markers", []).append(vol)
+        log(f"(made {marker}: windarr leaves {vol} alone if it's ever gone)")
+    return None
+
+
+SYSTEM_FOLDERS = {".Trashes", ".Spotlight-V100", ".fseventsd", ".DocumentRevisions-V100", ".TemporaryItems",
+                  "lost+found"}   # (folder_bytes: unreadable for a job, not anyone's media)
+
+
+def folder_bytes(path):
+    """Disk use of a folder, every file counted once however many hardlinks it has (an imported
+    download and its library copy are the same bytes). Everything under it counts, a filesystem
+    mounted in it too (a btrfs subvolume is one: leaving those out would let the cap be passed
+    unseen). Files vanishing meanwhile are skipped, and so are the system folders a job may not
+    read (SYSTEM_FOLDERS: a volume's .Trashes or .Spotlight-V100, lost+found); any other
+    unreadable folder raises (its files would go uncounted)."""
+    def fail(e):
+        if isinstance(e, FileNotFoundError):
+            return
+        if isinstance(e, PermissionError) and os.path.basename(e.filename or "") in SYSTEM_FOLDERS:
+            return
+        raise e
+    seen, total = set(), 0
+    for root, _, files in os.walk(path, onerror=fail):
+        for f in files:
+            try:
+                st = os.lstat(os.path.join(root, f))
+            except FileNotFoundError:
+                continue
+            if st.st_nlink > 1:
+                if (st.st_dev, st.st_ino) in seen:
+                    continue
+                seen.add((st.st_dev, st.st_ino))
+            total += st.st_blocks * 512
+    return total
+
+
 def tree_bytes(path):
     """Disk use of a file or folder, counting only single-link files (hardlinked ones are in the
     library already). Files vanishing meanwhile are skipped; unreadable folders raise."""

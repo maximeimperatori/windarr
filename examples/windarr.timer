@@ -1,0 +1,10 @@
+# Starts windarr.service every minute (a run still going is never started twice).
+[Unit]
+Description=Run windarr every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

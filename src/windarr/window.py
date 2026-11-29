@@ -1,6 +1,7 @@
 """The windows: each user's next episodes, dropped shows, season packs, the report."""
 
 import os
+import sys
 import time
 from datetime import datetime, timezone
 from . import settings, util, apps, downloads, titles
@@ -286,16 +287,17 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None):
               and rskip not in (m.get("tags") or []) and (m.get("path") or "").startswith(vol)]
     if not mine and not movies:
         return
-    if not os.path.ismount(vol.rstrip("/")):
-        raise RuntimeError(f"{vol} is not mounted")
+    why = util.space_problem(cfg, st, [r["path"] for r in d["roots"] if r["path"].startswith(vol)], dry)
+    if why:
+        raise RuntimeError(why)
     # os.path.exists()/isdir() answer False when access is denied: on a volume this job can't read
-    # (launchd losing its removable-volume access) every file and folder would look deleted, and
+    # (on macOS: launchd losing its removable-volume access) every file and folder would look deleted, and
     # every show with unwatched episodes would be dropped
     try:
         os.listdir(vol)
     except PermissionError as e:
-        raise RuntimeError(f"can't read {vol} ({e.strerror}); has launchd lost its access to removable "
-                           f"volumes? Skipping {label} until that's fixed") from None
+        hint = " Has launchd lost its access to removable volumes?" if sys.platform == "darwin" else ""
+        raise RuntimeError(f"can't read {vol} ({e.strerror}).{hint} Skipping {label} until that's fixed.") from None
     # before the cleanup: it would delete them as orphans. A history lookup that timed out leaves the
     # picture incomplete (a ghost's space and episodes unknown): this user waits for the next run
     if downloads.add_ghost_downloads(A, d, st, vol, mine):
@@ -303,12 +305,14 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None):
     cats = st.get("arr_categories")
     cats = None if cats is None else set(cats)
     if downloads.cleanup_downloads(A, d, st, vol, dry, label, cats, managed={s["id"] for s in mine},
-                         folders=cfg.get("downloads", ())) and not dry:
+                         folders=cfg.get("downloads", ()), mount=cfg.get("mount", True)) and not dry:
         return True   # deletions settle in the background: redo this user next run with real numbers
     roots =[r for r in d["roots"] if r["path"].startswith(vol) and r.get("freeSpace") is not None]
     if not roots:
         raise RuntimeError(f"no Sonarr/Radarr root folder with free space info on {vol}")
     free = roots[0]["freeSpace"]
+    if cfg.get("cap") is not None:      # a size cap: what's left under it, if the disk has that much
+        free = min(free, cfg["cap"] - util.folder_bytes(vol))   # (below 0 over the cap: the window shrinks)
     downloads.unblock_imports(A, d, st, vol, dry, label)
     downloads.resume_errored(A, d, st, vol, free, dry, label, cats)
     played = set(d["played"].get(label, []))
@@ -723,7 +727,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None):
         else:
             deferred.add(eid)                          # already unmonitored: just remember it
 
-    report.append((label, free, capacity, total, plans, inflight, other, wanted))
+    report.append((label, free, capacity, total, plans, inflight, other, wanted, cfg.get("cap")))
 
     def names(lst):
         by = {}
@@ -913,8 +917,9 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None):
 
 
 def print_report(report):
-    for label, free, capacity, total, plans, inflight, other, wanted in report:
-        print(f"\n{label}: {free / 1e9:.1f} GB free, {inflight / 1e9:.1f} GB in Downloads, "
+    for label, free, capacity, total, plans, inflight, other, wanted, cap in report:
+        print(f"\n{label}: {free / 1e9:.1f} GB free{f' (cap {cap / 1e9:.0f} GB)' if cap else ''}, "
+              f"{inflight / 1e9:.1f} GB in Downloads, "
               f"{other / 1e9:.1f} GB other downloads queued; {capacity / 1e9:.1f} GB usable for "
               f"requested movies + series, window uses {total / 1e9:.1f} GB")
         for w in wanted:

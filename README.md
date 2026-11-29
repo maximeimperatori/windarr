@@ -1,13 +1,14 @@
 # windarr
 
-windarr makes Sonarr download each user's shows a few episodes at a time, in order, within the
-space on that user's own volume. It does the same for requested movies in Radarr. It's meant for
-a small home media server shared by a few people, each with their own Jellyfin (or Emby) account
-and Seerr requests.
+windarr makes Sonarr download each user's shows a few episodes at a time, in order, within that
+user's own space: a volume of their own, or a folder with a size cap. Movies requested in Radarr
+get the room that's left after every show's next episodes. It's meant for a small home media
+server shared by a few people, each with their own Jellyfin (or Emby) account and Seerr
+requests. It runs on macOS and Linux.
 
-**The problem it solves.** Sonarr downloads everything that's monitored, as soon as it can. On a
-volume with limited space, one big request fills the disk, and a season pack lands where only
-one episode was wanted. Meanwhile seeding copies of watched episodes keep taking up room.
+**The problem it solves.** Sonarr downloads everything that's monitored, as soon as it can. With
+limited space, one big request fills the disk, and a season pack lands where only one episode
+was wanted. Meanwhile seeding copies of watched episodes keep taking up room.
 
 **What windarr does instead.** It runs every minute and decides what Sonarr may download right
 now: the next few unwatched episodes of every show you're watching, and the movies you
@@ -36,10 +37,10 @@ requested, as long as they fit. As you watch, the next episodes come in.
   - With qBittorrent, it removes finished torrents once the library copy is gone (watched and
     deleted).
   - It imports downloads that Sonarr/Radarr refuse only because of their free-space check. That
-    check is pointless for a hardlink on the same volume.
+    check is pointless for a hardlink, which takes no extra space.
   - It handles re-grabs that Sonarr/Radarr won't import (see [Download clients](#download-clients)).
   - It removes titles that stayed empty for a week from Sonarr/Radarr, and clears them in Seerr.
-  - It keeps each title's tag in line with whose volume the title is on.
+  - It keeps each title's tag in line with whose space the title is in.
   - When someone requests a title that's in another user's library and has nothing on disk,
     it moves the title to them.
 - **Checks and pushes.** Every hour it checks the settings it relies on in the other apps (see
@@ -60,7 +61,7 @@ The full rules are described at the top of [`src/windarr/cli.py`](src/windarr/cl
 
 ## What you need
 
-- **Python 3.11 or newer.** windarr uses only the standard library.
+- **macOS or Linux, with Python 3.11 or newer.** windarr uses only the standard library.
 - **Sonarr v4, Radarr v5, or both.** The TV parts need Sonarr and the movie parts need Radarr.
 - **[Seerr](https://github.com/seerr-team/seerr)** (or Jellyseerr), with a default server for
   Sonarr, Radarr or both. windarr reads their addresses and API keys, and the media server's API
@@ -70,9 +71,13 @@ The full rules are described at the top of [`src/windarr/cli.py`](src/windarr/cl
 - **Something that deletes watched files**, such as Media Cleaner for Jellyfin.
 - **Any download client** Sonarr/Radarr support. qBittorrent and SABnzbd get extras (see
   [Download clients](#download-clients)).
-- **One volume per user**, holding that user's library and download folders. They must be on
-  the same volume, because imports are hardlinks. APFS volumes with a quota on one drive work
-  well, and so do separate disks.
+- **A space of their own for each user**, holding that user's library and download folders.
+  Both must be on the same disk, because imports are hardlinks. The space is either:
+  - **a volume**: a disk, a partition, or an APFS volume with a quota. windarr uses its free
+    space.
+  - **a folder** on a disk shared with others, such as `/srv/media/alice/`, usually with a size
+    cap (`cap_gb`). windarr counts what's in the folder, a hardlinked file once, and uses what's
+    left under the cap, or the disk's free space if that's less.
 
 ## Install
 
@@ -86,13 +91,13 @@ into `~/.local/bin`. To upgrade, use `pipx upgrade windarr`. You can also use pl
 
 ## Set up the other apps
 
-windarr only steers Sonarr and Radarr. Each user's downloads still have to land on that user's
-volume, which is set up in the apps themselves:
+windarr only steers Sonarr and Radarr. Each user's downloads still have to land in that user's
+space, which is set up in the apps themselves:
 
-1. **Volumes and folders.** Each user gets a volume with a library folder (as a Sonarr/Radarr
-   root folder) and one or more download folders.
+1. **Spaces.** Each user gets a volume or folder, with a library folder in it (as a
+   Sonarr/Radarr root folder) and one or more download folders.
 2. **Tags.** In Sonarr and Radarr, create a tag named after each user. A user's titles are the
-   ones that carry their tag and are stored on their volume.
+   ones that carry their tag and are stored in their space.
 3. **Download clients.** Give each user a download client, or a category in a shared one, that
    saves to their download folders and carries their tag in Sonarr/Radarr. A user without
    download clients of their own uses the untagged ones.
@@ -101,7 +106,7 @@ volume, which is set up in the apps themselves:
    account. Turn off "Enable Automatic Search" for Sonarr in Seerr, because windarr does the
    searching.
 5. **Deleting watched files.** Set up Media Cleaner (or similar) to delete what each user has
-   watched on their volume.
+   watched in their space.
 
 ### Settings windarr checks
 
@@ -111,11 +116,12 @@ windarr checks these settings every hour, and stops changing anything while one 
   "Completed Download Handling" are on.
 - In Seerr: "Enable Automatic Search" is off for Sonarr, and each user's `seerr_id` is the Seerr
   account of their Jellyfin user.
-- For qBittorrent and SABnzbd: each category's folder is on the right volume. For qBittorrent,
-  "Use Category paths in Manual Mode" is on too.
+- For qBittorrent and SABnzbd: each category's folder is in its user's download folders. For
+  qBittorrent, "Use Category paths in Manual Mode" is on too.
 
 Separately, windarr sends a push once about each queued download that isn't in its user's
-download folders. That one doesn't stop it: importing it would copy it across volumes.
+download folders, since it counts against the wrong space and may be copied instead of
+hardlinked. That one doesn't stop it.
 
 ## Configure
 
@@ -125,10 +131,17 @@ required:
 
 ```toml
 [users.alice]                      # named after alice's Sonarr/Radarr tag
-volume = "/Volumes/Alice/"
+volume = "/Volumes/Alice/"         # a volume of her own
 downloads = "/Volumes/Alice/Downloads/"
 jellyfin_user = "alice"
 seerr_id = 2
+
+[users.bob]
+folder = "/srv/media/bob/"         # or a folder, here with a 500 GB cap
+cap_gb = 500
+downloads = "/srv/media/bob/downloads/"
+jellyfin_user = "bob"
+seerr_id = 3
 
 [seerr]
 settings = "~/.config/seerr/settings.json"
@@ -136,6 +149,14 @@ settings = "~/.config/seerr/settings.json"
 
 - Write paths exactly as Sonarr, Radarr and your download clients report them, letter case
   included. windarr compares them as written.
+- windarr reads the files at those paths too, and has no path mapping. If Sonarr, Radarr or a
+  download client runs in a container, mount the media at the same path everywhere, or run
+  windarr where those paths exist.
+- windarr leaves a user alone while their space isn't there. On a drive that isn't mounted,
+  everything would look deleted and every show dropped. A volume has to be mounted. In a
+  folder, windarr makes an empty `.windarr` file the first time, once the Sonarr/Radarr root
+  folders in it exist, and remembers it. If that file is gone later, windarr stops for that
+  user. If the folder moved on purpose, put the file back (`touch <folder>/.windarr`).
 - If the file holds your ntfy topic, make it readable only by you (`chmod 600`).
 
 Then run `windarr --dry-run` and read what it would do.
@@ -156,7 +177,17 @@ access to removable volumes. Here that program is the Python of windarr's pipx e
 link to the Python pipx used). If macOS shows a prompt on the Mac's screen, approve it; otherwise
 grant access under System Settings > Privacy & Security (Files and Folders, or Full Disk Access).
 
-**cron:**
+**Linux (systemd):** copy [`examples/windarr.service`](examples/windarr.service) and
+[`examples/windarr.timer`](examples/windarr.timer) to `~/.config/systemd/user/`, then:
+
+```
+systemctl --user daemon-reload
+systemctl --user enable --now windarr.timer
+loginctl enable-linger "$USER"     # keep it running while you're logged out
+journalctl --user -u windarr       # its output
+```
+
+**cron** (either system):
 
 ```
 * * * * * $HOME/.local/bin/notify-on-fail windarr $HOME/.local/bin/windarr >> $HOME/windarr.log 2>&1

@@ -1,7 +1,8 @@
 """windarr: download each user's TV in order, a few episodes ahead, within the room on their volume.
 
-Meant to run every minute (e.g. from launchd or cron, through notify-on-fail). Each user has their
-own volume (an APFS volume with a quota, a disk, ...) with their download folders, a Sonarr/Radarr
+Meant to run every minute (from launchd, a systemd timer or cron, through notify-on-fail), on macOS
+or Linux. Each user has their own volume (an APFS volume with a quota, a disk, ...) or folder (with
+a size cap: cap_gb) with their download folders, a Sonarr/Radarr
 tag, a Jellyfin (or Emby) account and a Seerr account; the config file says which (see Configuration below).
 It works with Sonarr, Radarr or both: whichever Seerr has a default server for. The TV parts
 below need Sonarr, the movie parts Radarr.
@@ -103,7 +104,7 @@ See config.example.toml. Sonarr/Radarr addresses and the API keys come from Seer
   windarr --release  re-monitor everything it deferred, then forget it
   windarr --undrop TITLE  stop treating a show as dropped; want its deleted episodes again
 Series tagged "no-window" in Sonarr are left alone.
-State: ~/.local/state/windarr/state.json   Log: ~/Library/Logs/windarr.log"""
+State: ~/.local/state/windarr/state.json   Log: the job's output (see examples/)"""
 
 import argparse
 import fcntl
@@ -313,11 +314,11 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true", help="print the windows after a run")
     ap.add_argument("--config", default=settings.CONFIG_PATH, help=f"config file (default {settings.CONFIG_PATH})")
     args = ap.parse_args()
-    # one run at a time (launchd never overlaps itself, but a manual run can)
+    # one run at a time (launchd and systemd timers never overlap a job with itself, but a manual run can)
     os.makedirs(os.path.dirname(state.STATE_PATH), exist_ok=True)
     lock = open(state.STATE_PATH + ".lock", "w")
     try:
-        # by hand (dry run, --release, --undrop): wait for a running job; launchd's runs just skip
+        # by hand (dry run, --release, --undrop): wait for a running job; scheduled runs just skip
         manual = args.dry_run or args.release or args.undrop
         fcntl.flock(lock, fcntl.LOCK_EX | (0 if manual else fcntl.LOCK_NB))
     except BlockingIOError:

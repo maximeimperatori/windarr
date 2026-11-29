@@ -1786,6 +1786,163 @@ def t_plugins(aw, ver):
             setattr(aw, k, v)
 
 
+def t_folders(aw, ver):
+    """A user's folder (any folder, e.g. on a disk shared with others) and a size cap (cap_gb), besides
+    a volume of their own."""
+    if not hasattr(aw, "folder_bytes"):
+        return check(ver, "folders: a folder with a size cap instead of a volume", False, "not in this version")
+    names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "SAB_INI", "NTFY_URL", "SHARED_VOLUME",
+             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
+             "EST_PER_MIN", "EST_PER_MIN_DEFAULT", "CLIENT_OPTIONS")
+    saved = {k: getattr(aw, k) for k in names}
+    path = os.path.join(WORK, ver + "-folders.toml")
+
+    def load(user):
+        with open(path, "w") as f:
+            f.write('[users.x]\n' + user + 'downloads = "/srv/x/dl"\njellyfin_user = "x"\nseerr_id = 4\n'
+                    '[seerr]\nsettings = "s"\n')
+        return run_quiet(aw.real_load_config, path)[1]
+    try:
+        err = load('folder = "/srv/x"\ncap_gb = 500\n')
+        check(ver, "folders: folder and cap_gb in the config",
+              err is None and aw.USERS["x"] == {"volume": "/srv/x/", "downloads": ("/srv/x/dl/",), "jellyfin_user": "x",
+                                                "seerr_id": 4, "mount": False, "cap": 500e9}, f"err={err!r} {aw.USERS}")
+        err = load('volume = "/srv/x"\ncap_gb = 100\n')
+        check(ver, "folders: a volume can have a cap too (and must still be mounted)",
+              err is None and aw.USERS["x"].get("cap") == 100e9 and "mount" not in aw.USERS["x"], f"err={err!r} {aw.USERS}")
+        errs = [load('folder = "/srv/x"\nvolume = "/srv/x"\n'), load(''), load('folder = "/srv/x"\ncap_gb = 0\n')]
+        check(ver, "folders: volume and folder both, neither, or a cap of 0 GB are refused",
+              all(isinstance(e, aw.ConfigError) for e in errs), f"{errs}")
+    finally:
+        for k, v in saved.items():
+            setattr(aw, k, v)
+
+    # folder_bytes: a hardlinked file counts once
+    base = os.path.join(WORK, ver, "fb")
+    os.makedirs(base + "/lib")
+    os.makedirs(base + "/dl")
+    with open(base + "/dl/a.mkv", "wb") as f:
+        f.write(b"x" * 300000)
+    os.link(base + "/dl/a.mkv", base + "/lib/a.mkv")
+    with open(base + "/lib/b.mkv", "wb") as f:
+        f.write(b"y" * 500000)
+    want = sum(os.lstat(base + p).st_blocks * 512 for p in ("/dl/a.mkv", "/lib/b.mkv"))
+    os.makedirs(base + "/.Spotlight-V100/x")
+    with open(base + "/.Spotlight-V100/x/idx", "wb") as f:
+        f.write(b"z" * 100000)
+    os.makedirs(base + "/lib/Show")
+    with open(base + "/lib/Show/e1.mkv", "wb") as f:
+        f.write(b"w" * 200000)
+    os.chmod(base + "/.Spotlight-V100", 0)        # (a system folder this job can't read)
+    try:
+        got, err, _ = run_quiet(aw.folder_bytes, base)
+        os.chmod(base + "/lib/Show", 0)           # (a media folder it can't read: its files would go uncounted)
+        _, err_media, _ = run_quiet(aw.folder_bytes, base)
+    finally:
+        os.chmod(base + "/.Spotlight-V100", 0o755)
+        os.chmod(base + "/lib/Show", 0o755)
+    want += os.lstat(base + "/lib/Show/e1.mkv").st_blocks * 512
+    if os.geteuid() != 0:                         # (root reads them anyway)
+        check(ver, "folders: a folder's size counts a hardlinked file once, and leaves out the system folders "
+                   "it can't read; another unreadable folder is an error",
+              err is None and got == want and isinstance(err_media, PermissionError),
+              f"got {got}, want {want}, err={err!r} err_media={err_media!r}")
+
+    # space_problem: a folder gets its marker the first time (once its root folders exist), and is
+    # missing once the marker is gone; a volume must be mounted
+    real_ismount = os.path.ismount
+    marker = os.path.join(base, aw.FOLDER_MARKER)
+    cfg = {"volume": base + "/", "mount": False}
+    try:
+        os.path.ismount = lambda p: False
+        st = {}
+        no_roots = aw.space_problem(cfg, st, [base + "/tv"])                 # (a root folder that doesn't exist)
+        dry = aw.space_problem(cfg, st, [base + "/lib"], dry=True)
+        dry_made = os.path.exists(marker)
+        first = run_quiet(aw.space_problem, cfg, st, [base + "/lib"])[0]
+        made = os.path.isfile(marker) and st.get("folder_markers") == [base + "/"]
+        os.remove(marker)
+        gone = aw.space_problem(cfg, st, [base + "/lib"])
+        remade = os.path.exists(marker)
+        open(marker, "w").close()
+        st2 = {}
+        reset = aw.space_problem(cfg, st2, [])                               # (the state was deleted)
+        vol = aw.space_problem({"volume": base + "/"}, {}, [base + "/lib"])
+        os.remove(marker)
+        os.chmod(base, 0o300)                     # (can't list it: the caller reports that, not "gone")
+        try:
+            unreadable = aw.space_problem(cfg, st, [base + "/lib"])
+        finally:
+            os.chmod(base, 0o755)
+        open(marker, "w").close()
+        # a folder it can read but not write: a clear message, not a crash
+        ro = os.path.join(WORK, ver, "fb-ro")
+        os.makedirs(ro + "/lib")
+        os.chmod(ro, 0o555)
+        try:
+            readonly, ro_err, _ = run_quiet(aw.space_problem, {"volume": ro + "/", "mount": False}, {}, [ro + "/lib"])
+        finally:
+            os.chmod(ro, 0o755)
+    finally:
+        os.path.ismount = real_ismount
+    if os.geteuid() != 0:
+        check(ver, "folders: a folder windarr can't write its marker in is a clear problem, not a crash",
+              ro_err is None and readonly and "can't make" in readonly, f"{readonly!r} {ro_err!r}")
+    check(ver, "folders: windarr makes a folder's marker the first time (once its root folders exist, not in a "
+               "dry run) and remembers it",
+          no_roots and dry is None and not dry_made and first is None and made, f"{no_roots!r} {dry!r} {dry_made} {first!r} {st}")
+    check(ver, "folders: once the marker was there, a folder without it is missing (not made again); a volume "
+               "must be mounted",
+          gone and "is gone" in gone and not remade and reset is None and st2.get("folder_markers") == [base + "/"]
+          and vol and "not mounted" in vol and (unreadable is None or os.geteuid() == 0),
+          f"{gone!r} {remade} {reset!r} {st2} {vol!r} {unreadable!r}")
+
+    # the window: a cap leaves room for one 3 GB episode (9 GB under the cap, minus the 5 GB margin)
+    real_ismount = os.path.ismount
+    os.path.ismount = lambda p: False     # (a folder: never asked)
+    try:
+        runs = {}
+        for name, cap, known in (("nocap", None, False), ("cap", 9e9, False), ("gone", 9e9, True)):
+            vol, d, st = window_setup(aw, ver, "f-" + name, 100e9, [], [], [(101, 1, True), (102, 2, True), (103, 3, True)])
+            if known:                      # (windarr made its marker before; it's gone now)
+                st["folder_markers"] = [vol]
+            A = apis(aw, sonarr={("PUT", "/episode/monitor"): None, ("POST", "/command"): None})
+            cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3, "mount": False}
+            if cap:
+                cfg["cap"] = cap
+            _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), [], None)
+            searched = sorted(i for c in A["sonarr"].calls if c[0] == "POST" for i in (c[3] or {}).get("episodeIds") or [])
+            seasons = [(c[3] or {}).get("seasonNumber") for c in A["sonarr"].calls
+                       if c[0] == "POST" and (c[3] or {}).get("name") == "SeasonSearch"]
+            runs[name] = (err, searched or seasons and f"season {seasons}", sorted(st["deferred"]), len(A["sonarr"].calls))
+    finally:
+        os.path.ismount = real_ismount
+    check(ver, "folders: without a cap all 3 next episodes are fetched (the whole season: a season search); "
+               "with a cap only what fits under it",
+          runs["nocap"][0] is None and runs["nocap"][1] == "season [1]" and runs["nocap"][2] == []
+          and runs["cap"][0] is None and runs["cap"][1] == [101] and runs["cap"][2] == [102, 103], f"{runs}")
+    # over the cap: 2 GB too much on disk -> free below 0
+    os.path.ismount = lambda p: False
+    try:
+        vol, d, st = window_setup(aw, ver, "f-over", 100e9, [], [], [(101, 1, True)])
+        open(os.path.join(vol, aw.FOLDER_MARKER), "w").close()
+        with open(vol + "Series/S/extra.bin", "wb") as f:
+            f.truncate(0)
+            f.write(b"\0" * 4096)
+        used = aw.folder_bytes(vol)
+        report = []
+        cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3, "mount": False, "cap": used - 2e9}
+        A = apis(aw, sonarr={("PUT", "/episode/monitor"): None, ("POST", "/command"): None})
+        _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), report, None)
+    finally:
+        os.path.ismount = real_ismount
+    check(ver, "folders: over the cap, free space is below 0 (not 0), so the window gives it back",
+          err is None and report and abs(report[0][1] - (-2e9)) < 1e6 and report[0][-1] == cfg["cap"]
+          and "(cap " in run_quiet(aw.print_report, report)[2], f"err={err!r} report={report and report[0][:3]}")
+    check(ver, "folders: a folder whose marker is gone (drive not mounted?) stops before acting",
+          isinstance(runs["gone"][0], RuntimeError) and runs["gone"][3] == 0, f"{runs['gone']}")
+
+
 def window_setup(aw, ver, name, free, queue, searched, eps_spec):
     vol = os.path.join(WORK, ver, name) + "/"
     os.makedirs(vol + "Series/S", exist_ok=True)
@@ -1956,7 +2113,7 @@ def t_jf(aw, ver):
 
 
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_review9, t_window, t_jf)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_folders, t_review9, t_window, t_jf)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")

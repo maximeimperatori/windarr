@@ -33,8 +33,8 @@ def misplaced_downloads(d, st, dry):
         if not util.in_folders(out, settings.USERS[owner]["downloads"]) and dl not in seen:
             seen[dl] = int(now)
             msgs.append(f"{q.get('title', dl)[:70]} is for {owner} but downloads to {out[:80]}, outside their "
-                        f"download folders: its import would be a copy, on another volume. Check which folder "
-                        f"that client gives {owner}'s downloads.")
+                        f"download folders: it counts against the wrong space, and its import may be a copy "
+                        f"(on another disk). Check which folder that client gives {owner}'s downloads.")
     st["misplaced_seen"] = {k: v for k, v in seen.items() if now - v < 7 * 86400}   # (a week: not again on a blip)
     for m in msgs:
         util.log(m, dry)
@@ -233,7 +233,7 @@ def waiting_grab(A, d, h, managed=frozenset(), kept=frozenset()):
     return ""
 
 
-def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset(), folders=()):
+def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset(), folders=(), mount=True):
     """Free space from download leftovers on a volume: finished torrents whose files are no longer
     hardlinked into the library (watched and deleted by Media Cleaner, or never imported) and old
     _FAILED_ SABnzbd folders (in `folders`, the user's download folders, or one level down). Only torrents in `categories`: the qBittorrent categories Sonarr and
@@ -242,8 +242,9 @@ def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset()
     kept: a push once it has been finished for REGRAB_PING_AFTER, removed once its grab is
     GRAB_PROTECT old. One that can't be told is kept too. Returns bytes freed."""
     freed = 0
-    if not os.path.ismount(vol.rstrip("/")):
-        return 0                      # volume gone: its torrents' files would all look "missing"
+    if mount and not util.space_there(vol):
+        return 0                      # volume gone: its torrents' files would all look "missing" (a folder:
+                                      # window() checked it, util.space_problem)
     tracked = tracked_hashes(d)
     ghosts_done, kept = st.get("ghosts_done", {}), util.kept_ids(st)
     pinged = st.setdefault("regrab_pinged", {})

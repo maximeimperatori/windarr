@@ -1,0 +1,14 @@
+# windarr as a systemd user service, started every minute by windarr.timer.
+# Copy both to ~/.config/systemd/user/, then:
+#   systemctl --user daemon-reload && systemctl --user enable --now windarr.timer
+#   loginctl enable-linger "$USER"   (so it runs while you're logged out)
+# Its output goes to the journal: journalctl --user -u windarr
+# Drop notify-on-fail from ExecStart if you don't use it.
+[Unit]
+Description=windarr: each user's next episodes, within their space
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/notify-on-fail windarr %h/.local/bin/windarr
+# a oneshot has no start timeout: a run stuck on a stalled network drive would block the timer
+TimeoutStartSec=15min
