@@ -35,7 +35,8 @@ implementation name, value: the class), e.g. in their pyproject.toml:
     Transmission = "windarr_transmission:Transmission"
 
 and its settings go in the config as [clients.Transmission] (passed to create() unchecked: the
-adapter checks them).
+adapter checks them). The built-in ones' sections ([clients.QBittorrent], [clients.Sabnzbd]) hold
+their class's config_keys, which settings.load_config checks and reads into the settings.
 """
 
 from .. import util

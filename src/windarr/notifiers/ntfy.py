@@ -7,12 +7,13 @@ from .. import settings
 
 class Ntfy:
     name = "ntfy"
+    config_keys = ("url",)             # [notifiers.ntfy] (read into settings.NTFY_URL)
 
     def __init__(self, url):
         self.url = url
 
     @classmethod
-    def create(cls, options):          # (its settings: [ntfy] url, settings.NTFY_URL)
+    def create(cls, options):          # (its settings: [notifiers.ntfy] url, settings.NTFY_URL)
         return cls(settings.NTFY_URL) if settings.NTFY_URL else None
 
     def send(self, title, body, urgent=False):

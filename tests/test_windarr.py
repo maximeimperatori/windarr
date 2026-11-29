@@ -66,6 +66,11 @@ if args.base:
                 f.write(r.stdout)
 
 
+def ntfy_section(aw):
+    """The built-in ntfy notifier's config section in the version under test."""
+    return "[notifiers.ntfy]\n" if getattr(aw, "CONFIG_FORMAT", 1) >= 2 else "[ntfy]\n"
+
+
 def forbid(*a, **k):
     raise AssertionError("a test reached a real API, the state file or ntfy")
 
@@ -1016,7 +1021,7 @@ def t_config(aw, ver):
         path = os.path.join(WORK, ver + "-config.toml")
         with open(path, "w") as f:
             f.write('[users.x]\nvolume = "/Volumes/X"\ndownloads = "/Volumes/X/Downloads"\njellyfin_user = "x"\nseerr_id = 4\nmargin_gb = 60\n'
-                    '[seerr]\nsettings = "~/s.json"\n[ntfy]\nurl = "https://ntfy.sh/t"\n'
+                    '[seerr]\nsettings = "~/s.json"\n' + ntfy_section(aw) + 'url = "https://ntfy.sh/t"\n'
                     '[window]\nahead = 5\n[prune]\nafter_days = 0\n[size_estimates]\nprofiles = { 7 = 250 }\n')
         _, err, _ = run_quiet(load_config, path)
         check(ver, "config: values and units (GB, days, MB/min, a trailing / on volumes, ~ expanded)",
@@ -1067,7 +1072,7 @@ def t_review5(aw, ver):
         os.environ["NOTIFY_ON_FAIL_CONFIG"] = nof
         try:
             err = try_config(user.format("a", "/Volumes/X", 1) + seerr)
-            check(ver, "review 5: without [ntfy], the topic comes from notify-on-fail's config",
+            check(ver, "review 5: without ntfy's url in the config, the topic comes from notify-on-fail's config",
                   err is None and aw.NTFY_URL == "https://ntfy.sh/topic", f"err={err!r} url={aw.NTFY_URL}")
         finally:
             os.environ["NOTIFY_ON_FAIL_CONFIG"] = os.path.join(WORK, "no-notify-on-fail-config")
@@ -1169,8 +1174,8 @@ def t_review6(aw, ver):
             f.write("NTFY_URL=https://ntfy.sh/topic\n")
         os.environ["NOTIFY_ON_FAIL_CONFIG"] = nof
         try:
-            err = try_config(user.format("a", "/Volumes/A", "a", 1) + seerr + '[ntfy]\nurl = ""\n')
-            check(ver, "review 6: [ntfy] url = \"\" turns pushes off (no fallback)", err is None and aw.NTFY_URL is None,
+            err = try_config(user.format("a", "/Volumes/A", "a", 1) + seerr + ntfy_section(aw) + 'url = ""\n')
+            check(ver, "review 6: ntfy's url = \"\" turns pushes off (no fallback)", err is None and aw.NTFY_URL is None,
                   f"err={err!r} url={aw.NTFY_URL}")
         finally:
             os.environ["NOTIFY_ON_FAIL_CONFIG"] = os.path.join(WORK, "no-notify-on-fail-config")
@@ -1776,9 +1781,25 @@ def t_plugins(aw, ver):
         check(ver, "plugins: [clients.<name>] for an adapter that isn't there or can't be loaded doesn't stop "
                    "windarr (build() reports it)", err is None and sorted(aw.CLIENT_OPTIONS) == ["Broken", "Transmision"],
               f"err={err!r}")
-        err = load('[clients.QBittorrent]\nurl = "x"\n')
-        check(ver, "plugins: a built-in adapter's settings stay in its own section",
-              isinstance(err, aw.ConfigError) and "[qbittorrent]" in str(err), f"err={err!r}")
+        if getattr(aw, "CONFIG_FORMAT", 1) >= 2:   # (the built-in plugins' sections under their group)
+            err = load('[clients.QBittorrent]\nurl = "http://localhost:8383/"\n[clients.Sabnzbd]\nconfig = "~/s.ini"\n'
+                       '[notifiers.ntfy]\nurl = "https://ntfy.example/t"\n')
+            check(ver, "plugins: the built-in plugins are set up in [clients.QBittorrent], [clients.Sabnzbd] and "
+                       "[notifiers.ntfy]",
+                  err is None and aw.QBIT_URL == "http://localhost:8383" and aw.SAB_INI == os.path.expanduser("~/s.ini")
+                  and aw.NTFY_URL == "https://ntfy.example/t" and aw.CLIENT_OPTIONS == {} and aw.NOTIFIER_OPTIONS == {},
+                  f"err={err!r} {aw.QBIT_URL} {aw.SAB_INI} {aw.CLIENT_OPTIONS} {aw.NOTIFIER_OPTIONS}")
+            errs = [load('[qbittorrent]\nurl = "x"\n[ntfy]\nurl = "y"\n'), load('[clients.QBittorrent]\nurl = "x"\nport = 1\n'),
+                    load('[clients.qbittorrent]\nurl = "x"\n')]
+            check(ver, "plugins: an old section is refused with where it went; a built-in's typo and wrong letter case "
+                       "are refused",
+                  all(isinstance(e, aw.ConfigError) for e in errs) and "[qbittorrent] is called [clients.QBittorrent] now"
+                  in str(errs[0]) and "[ntfy] is called [notifiers.ntfy] now" in str(errs[0]) and "port" in str(errs[1])
+                  and "[clients.QBittorrent]" in str(errs[2]), f"{errs}")
+        else:
+            err = load('[clients.QBittorrent]\nurl = "x"\n')
+            check(ver, "plugins: a built-in adapter's settings stay in its own section",
+                  isinstance(err, aw.ConfigError) and "[qbittorrent]" in str(err), f"err={err!r}")
         err = load('[clients]\nurl = "x"\n')
         check(ver, "plugins: [clients] without an adapter's name is refused", isinstance(err, aw.ConfigError), f"err={err!r}")
         err = load('')

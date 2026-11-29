@@ -30,27 +30,28 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
 # [jellyfin]                    # (Emby too)
 # url = "http://localhost:8096"
 
-# [qbittorrent]
+# Download client adapters' settings (see the README): one section per adapter, named after the
+# client's implementation name in Sonarr/Radarr (letter case counts). The built-in ones:
+# [clients.QBittorrent]
 # url = "http://localhost:8080"   # needs Options > Web UI > "Bypass authentication for clients on localhost"
 
-# [sabnzbd]
+# [clients.Sabnzbd]
 # config = "~/Library/Application Support/SABnzbd/sabnzbd.ini"   # to check its category folders
 #                                                                  # (on Linux usually ~/.sabnzbd/sabnzbd.ini)
 
-# The settings of a download client adapter another package adds (see the README), named after the
-# client's implementation name in Sonarr/Radarr; what goes in it is up to that adapter.
+# One another package adds; what goes in it is up to that adapter.
 # [clients.Transmission]
 # url = "http://localhost:9091"
 
-# Pushes for things that need a look, through ntfy (built in) and any other notifier set up below.
-# Without [ntfy] url: $NTFY_URL, or the NTFY_URL= line in notify-on-fail's config
-# (~/.config/notify-on-fail/config). url = "" turns ntfy off. With no notifier at all, only the
-# log (and notify-on-fail, if it wraps the job, pushes the problems as failed runs).
-# [ntfy]
+# Notifiers: where pushes for things that need a look go, one section each; every one that's set up
+# gets every push. ntfy is built in: without its url, $NTFY_URL or the NTFY_URL= line in
+# notify-on-fail's config (~/.config/notify-on-fail/config); url = "" turns it off. With no
+# notifier at all, only the log (and notify-on-fail, if it wraps the job, pushes the problems as
+# failed runs).
+# [notifiers.ntfy]
 # url = "https://ntfy.sh/your-secret-topic"
 
-# Another notifier an installed package adds (see the README), named after it; what goes in it is
-# up to that notifier.
+# One another package adds (see the README); what goes in it is up to that notifier.
 # [notifiers.gotify]
 # url = "https://gotify.example.com"
 

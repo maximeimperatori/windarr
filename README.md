@@ -172,7 +172,7 @@ when its own push didn't go out: it has no config, can't read it, has no working
 crashed. To use it, copy it into `~/.local/bin` (`install -m 755 examples/notify-on-fail
 ~/.local/bin/`) and put `NTFY_URL=https://ntfy.sh/<your-topic>` in
 `~/.config/notify-on-fail/config`. windarr then uses the same topic for its own pushes, unless
-its config's `[ntfy]` section says otherwise.
+its config's `[notifiers.ntfy]` section says otherwise.
 
 **macOS (launchd):** edit and load [`examples/windarr.plist`](examples/windarr.plist); its
 comment says how. A launchd job may only read external volumes if the program itself was given
@@ -223,7 +223,7 @@ that's wrong, an app it can't reach for a while, a download that won't be import
 for a title in someone else's library, or an error. Every notifier that's set up gets every
 push.
 
-- **ntfy** is built in: set `[ntfy] url` in the config to your topic's URL, on
+- **ntfy** is built in: set `[notifiers.ntfy] url` in the config to your topic's URL, on
   [ntfy.sh](https://ntfy.sh) or a server of your own (or set `$NTFY_URL`).
 - **Other notifiers** can come from packages (see [Writing a plugin](#writing-a-plugin)), set
   up in a `[notifiers.<name>]` section.
@@ -233,7 +233,7 @@ push.
 windarr works with any download client Sonarr and Radarr can use. It learns what it needs about
 downloads from their queues. An adapter adds what only the client itself can do:
 
-- **qBittorrent** (the instance at `[qbittorrent] url`, with the Web UI's "Bypass authentication
+- **qBittorrent** (the instance at `[clients.QBittorrent] url`, with the Web UI's "Bypass authentication
   for clients on localhost" on; another instance counts as a client without an adapter):
   - removes seeding copies once the library copy is deleted, and downloads that were never
     imported
@@ -242,7 +242,7 @@ downloads from their queues. An adapter adds what only the client itself can do:
   - measures in-flight downloads exactly
   - checks its category folders ahead of time
 - **SABnzbd:** removes failed jobs' `_FAILED_` folders, and checks its category folders ahead of
-  time, read from `sabnzbd.ini` (see `[sabnzbd]` in the config).
+  time, read from `sabnzbd.ini` (see `[clients.Sabnzbd]` in the config).
 
 **Re-grabs with another torrent client.** Sonarr/Radarr remember every download they've imported
 until they restart, and a torrent of the same release has the same id. So when one is grabbed
@@ -255,7 +255,9 @@ an adapter, the second one is handled like a client without an adapter.
 ## Writing a plugin
 
 Download client adapters and notifiers are plugins: classes a separate package can add through
-an entry point group. The built-in ones show what's needed:
+an entry point group. The built-in ones (qBittorrent, SABnzbd and ntfy) ship with windarr and
+are set up in the same kind of section, such as `[clients.QBittorrent]` or `[notifiers.ntfy]`.
+They show what's needed:
 
 | plugin | entry point group | built in | the methods one needs | its config section |
 | --- | --- | --- | --- | --- |

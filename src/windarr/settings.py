@@ -13,17 +13,22 @@ USERS = {}                     # tag label -> {"volume" (their volume or folder)
 SEERR_URL = "http://localhost:5055"
 SEERR_SETTINGS = None          # Seerr's settings.json (Sonarr/Radarr addresses, API keys)
 JELLYFIN_URL = "http://localhost:8096"
-QBIT_URL = "http://localhost:8080"   # needs "Bypass authentication for clients on localhost"
-SAB_INI = None                 # SABnzbd's sabnzbd.ini: its category folders are checked when it's set
+QBIT_URL = "http://localhost:8080"   # [clients.QBittorrent] url; needs "Bypass authentication for clients on localhost"
+SAB_INI = None                 # [clients.Sabnzbd] config: sabnzbd.ini, its category folders are checked when it's set
 
 CLIENT_OPTIONS = {}            # [clients.<name>] sections: the settings of adapters other packages add
 
 NOTIFIER_OPTIONS = {}          # [notifiers.<name>] sections: the settings of notifiers other packages add
 
+CONFIG_FORMAT = 2              # 2 (2026-11-29): the built-in plugins' settings are under their group, like any
+                               # plugin's ([clients.QBittorrent], [notifiers.ntfy]); 1: [qbittorrent], [ntfy]
+MOVED_SECTIONS = {"ntfy": "notifiers.ntfy", "qbittorrent": "clients.QBittorrent", "sabnzbd": "clients.Sabnzbd"}
+                               # (format 1's sections: refused, with where they went)
+
 FOLDER_MARKER = ".windarr"     # made in a user's folder ([users.<tag>] folder) the first time: once it was
                                # there, a folder without it is missing (util.space_problem)
 
-NTFY_URL = None                # the built-in ntfy notifier's topic URL ([ntfy] url, $NTFY_URL or
+NTFY_URL = None                # the built-in ntfy notifier's topic URL ([notifiers.ntfy] url, $NTFY_URL or
                                # notify-on-fail's); None: ntfy is off
 SHARED_VOLUME = None           # push when this volume's free space drops below LOW_SPACE_ALERT...
 LOW_SPACE_ALERT = 50e9
@@ -140,8 +145,10 @@ def load_config(path):
             raise ConfigError(f"{path}: {where} must be an absolute path")
         return v.rstrip("/") + "/"
 
-    unknown = set(c) - {"users", "seerr", "jellyfin", "qbittorrent", "sabnzbd", "clients", "ntfy", "notifiers",
-                        "shared_volume",
+    old = [k for k in MOVED_SECTIONS if k in c]
+    if old:
+        raise ConfigError(f"{path}: " + "; ".join(f"[{k}] is called [{MOVED_SECTIONS[k]}] now" for k in old))
+    unknown = set(c) - {"users", "seerr", "jellyfin", "clients", "notifiers", "shared_volume",
                         "window", "prune", "size_estimates"}
     if unknown:
         raise ConfigError(f"{path}: unknown section(s) {', '.join(sorted(unknown))}")
@@ -183,29 +190,35 @@ def load_config(path):
         if len(set(values)) != len(values):
             raise ConfigError(f"{path}: two users have the same {key}")
     seerr = section("seerr", ("url", "settings"), ("settings",))
-    jf, qb = section("jellyfin", ("url",)), section("qbittorrent", ("url",))
-    sab, ntfy = section("sabnzbd", ("config",)), section("ntfy", ("url",))
+    jf = section("jellyfin", ("url",))
+    # plugins' settings: [clients.<name>] and [notifiers.<name>]. The built-in ones' (each class's
+    # config_keys) are checked and read here; the others go to their plugin, which checks them
+    from . import clients, notifiers   # (not at the top: they import this module)
+    client_opts, notifier_opts, built = {}, {}, {}
+    for group, opts, builtin in (("clients", client_opts, clients.CLIENTS), ("notifiers", notifier_opts, notifiers.BUILTIN)):
+        given = c.get(group, {})
+        if not isinstance(given, dict) or any(not isinstance(v, dict) for v in given.values()):
+            raise ConfigError(f"{path}: [{group}] holds one table per plugin: [{group}.<name>]")
+        for name, sec in given.items():
+            near = [b for b in builtin if b.casefold() == name.casefold() and b != name]
+            if near:
+                raise ConfigError(f"{path}: [{group}.{name}]: the built-in one is [{group}.{near[0]}] (letter case "
+                                  f"counts)")
+            if name in builtin:
+                built[name] = check(sec, f"{group}.{name}", builtin[name].config_keys)
+            else:
+                opts[name] = dict(sec)
+    qb, sab, ntfy = (built.get(n, {}) for n in ("QBittorrent", "Sabnzbd", "ntfy"))
     shared = section("shared_volume", ("path", "alert_below_gb", "clear_above_gb"), ("path",) if "shared_volume" in c else ())
     win = section("window", ("ahead", "next_season_at", "margin_gb", "future_days"))
     prune = section("prune", ("after_days",))
     sizes = section("size_estimates", ("default_mb_per_min", "profiles"))
-    client_opts = c.get("clients", {})
-    if not isinstance(client_opts, dict) or any(not isinstance(v, dict) for v in client_opts.values()):
-        raise ConfigError(f"{path}: [clients] holds one table per adapter: [clients.<name>]")
-    notifier_opts = c.get("notifiers", {})
-    if not isinstance(notifier_opts, dict) or any(not isinstance(v, dict) for v in notifier_opts.values()):
-        raise ConfigError(f"{path}: [notifiers] holds one table per notifier: [notifiers.<name>]")
-    if "ntfy" in notifier_opts:
-        raise ConfigError(f"{path}: [notifiers.ntfy]: the built-in notifier, set up in [ntfy]")
-    for name in client_opts:               # (one no installed adapter is called: reported by run())
-        if name in ("QBittorrent", "Sabnzbd"):
-            raise ConfigError(f"{path}: [clients.{name}]: a built-in adapter, set up in [{name.lower()}]")
     if ntfy.get("url") == "":
         ntfy_url = None                    # url = "": ntfy off (with no other notifier, none of windarr's
                                            # own pushes; notify-on-fail, if it wraps the job, still pushes
                                            # failed runs to its topic)
     else:
-        ntfy_url = text(ntfy, "ntfy", "url") or os.environ.get("NTFY_URL") or notify_on_fail_url()
+        ntfy_url = text(ntfy, "notifiers.ntfy", "url") or os.environ.get("NTFY_URL") or notify_on_fail_url()
     alert = num(shared, "shared_volume", "alert_below_gb", D["LOW_SPACE_ALERT"], 1e9)
     clear = num(shared, "shared_volume", "clear_above_gb", D["LOW_SPACE_CLEAR"], 1e9)
     if shared and clear < alert:
@@ -220,10 +233,10 @@ def load_config(path):
            "SEERR_URL": text(seerr, "seerr", "url", D["SEERR_URL"]).rstrip("/"),
            "SEERR_SETTINGS": text(seerr, "seerr", "settings", as_path=True),
            "JELLYFIN_URL": text(jf, "jellyfin", "url", D["JELLYFIN_URL"]).rstrip("/"),
-           "QBIT_URL": text(qb, "qbittorrent", "url", D["QBIT_URL"]).rstrip("/"),
-           "SAB_INI": text(sab, "sabnzbd", "config", as_path=True),
-           "CLIENT_OPTIONS": {name: dict(v) for name, v in client_opts.items()},
-           "NOTIFIER_OPTIONS": {name: dict(v) for name, v in notifier_opts.items()},
+           "QBIT_URL": text(qb, "clients.QBittorrent", "url", D["QBIT_URL"]).rstrip("/"),
+           "SAB_INI": text(sab, "clients.Sabnzbd", "config", as_path=True),
+           "CLIENT_OPTIONS": client_opts,
+           "NOTIFIER_OPTIONS": notifier_opts,
            "NTFY_URL": ntfy_url,
            "SHARED_VOLUME": volume(shared["path"], "[shared_volume] path") if shared else None,
            "LOW_SPACE_ALERT": alert, "LOW_SPACE_CLEAR": clear,

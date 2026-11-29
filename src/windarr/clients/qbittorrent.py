@@ -18,13 +18,14 @@ class QBittorrent:
     and UNSETTLED for ones that can't be judged now), and files as /torrents/files (name relative
     to save_path, size, priority: 0 = not downloaded)."""
     kind, name = "torrent", "qBittorrent"
+    config_keys = ("url",)             # [clients.QBittorrent] (read into settings.QBIT_URL)
     partial_suffix = ".!qB"            # what it appends to unfinished files (when set to)
 
     def __init__(self, api, url=None):
         self.api, self.url, self.read = api, url or settings.QBIT_URL, None
 
     @classmethod
-    def create(cls, options):         # (its settings: [qbittorrent] url, settings.QBIT_URL)
+    def create(cls, options):         # (its settings: [clients.QBittorrent] url, settings.QBIT_URL)
         return cls(util.Api("qBittorrent", f"{settings.QBIT_URL}/api/v2", {}), settings.QBIT_URL)   # (localhost auth bypass)
 
     def begin_check(self):

@@ -1,9 +1,10 @@
 """Notifiers: where windarr's pushes go (util.notify).
 
-ntfy is built in (ntfy.py: [ntfy] url in the config, or $NTFY_URL, or notify-on-fail's topic).
-Other installed packages can add one through the "windarr.notifiers" entry point group (name: its
-config section's name, value: the class), set up in the config as [notifiers.<name>] (passed to
-create() unchecked: the notifier checks it). Every notifier that's set up gets every push.
+ntfy is built in (ntfy.py: [notifiers.ntfy] url in the config, or $NTFY_URL, or notify-on-fail's
+topic). Other installed packages can add one through the "windarr.notifiers" entry point group
+(name: its config section's name, value: the class), set up in the config as [notifiers.<name>]
+(passed to create() unchecked: the notifier checks it). Every notifier that's set up gets every
+push.
 
 A notifier is a class with:
   name               a name for messages
@@ -19,7 +20,7 @@ import inspect
 from .. import util
 from . import ntfy
 
-BUILTIN = {"ntfy": ntfy.Ntfy}
+BUILTIN = {"ntfy": ntfy.Ntfy}   # (their settings: their class's config_keys, read by settings.load_config)
 
 
 def _problem(cls):

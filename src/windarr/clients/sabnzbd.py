@@ -8,15 +8,16 @@ from .. import settings, util
 class SABnzbd:
     """The usenet extras: removing failed jobs' leftovers (its _FAILED_ folders) from the users'
     download folders (cleanup_downloads); plus a setup check of its category folders, read from
-    sabnzbd.ini ([sabnzbd] config: Sonarr/Radarr hide its API key)."""
+    sabnzbd.ini ([clients.Sabnzbd] config: Sonarr/Radarr hide its API key)."""
     kind, name = "usenet", "SABnzbd"
+    config_keys = ("config",)          # [clients.Sabnzbd] (read into settings.SAB_INI)
 
     def __init__(self):
         self.dirs, self.read = None, False
 
     @classmethod
     def create(cls, options):
-        return cls()                   # (its settings: [sabnzbd] config, settings.SAB_INI)
+        return cls()                   # (its settings: [clients.Sabnzbd] config, settings.SAB_INI)
 
     def begin_check(self):
         self.dirs, self.read = None, False
