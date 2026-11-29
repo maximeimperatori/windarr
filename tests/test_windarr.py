@@ -875,7 +875,12 @@ def t_one_app(aw, ver):
              seerr={("GET", "/request"): {"results": [], "pageInfo": {"results": 0}}},
              qbit={("GET", "/torrents/info"): []})
     A["sonarr"] = None
-    d, err, out = run_quiet(aw.gather, A, {})
+    saved_users, saved_shared = aw.USERS, aw.SHARED_VOLUME
+    aw.USERS, aw.SHARED_VOLUME = {"alice": {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}}, None
+    try:
+        d, err, out = run_quiet(aw.gather, A, {})
+    finally:
+        aw.USERS, aw.SHARED_VOLUME = saved_users, saved_shared
     check(ver, "one app: Radarr only: gathering works (free space from Radarr's root folders)",
           err is None and d["series"] == [] and d["movies"] == [movie] and d["roots"][0]["freeSpace"] == 50e9,
           f"err={err!r}")
@@ -1036,8 +1041,8 @@ def t_review5(aw, ver):
         _, err, _ = run_quiet(aw.real_make_apis)
     finally:
         aw.SEERR_SETTINGS = real_settings
-    check(ver, "review 5: make_apis refuses a Sonarr list without a default server", isinstance(err, RuntimeError),
-          f"err={err!r}")
+    check(ver, "review 5: make_apis refuses a Sonarr list without a default server (a setup problem)",
+          isinstance(err, getattr(aw, "SetupProblem", ())) and "default" in str(err), f"err={err!r}")
 
     # free space from Radarr's root folders too (a user with only a Radarr root on their volume)
     A = apis(aw, sonarr={("GET", "/series"): [], ("GET", "/tag"): [], ("GET", "/queue"): {"records": []},
@@ -1057,6 +1062,85 @@ def t_review5(aw, ver):
     _, e2, o2 = run_quiet(aw.undrop_cli, A, {"dropped": {"5": {"title": "X", "user": "alice", "eps": [1]}}}, "X", False)
     check(ver, "review 5: --release and --undrop without Sonarr explain instead of crashing",
           e1 is None and e2 is None and "no Sonarr" in o1 and "no Sonarr" in o2, f"e1={e1!r} e2={e2!r}")
+
+
+# ------------------------------------------------------------------ review of review 5's fixes (2026-11-29)
+def t_review6(aw, ver):
+    if not hasattr(aw, "real_load_config") or not hasattr(aw, "root_folders"):
+        return check(ver, "review 6: config and root folders", False, "not in this version")
+    load_config = aw.real_load_config
+    names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "SAB_INI", "NTFY_URL", "SHARED_VOLUME",
+             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
+             "EST_PER_MIN", "EST_PER_MIN_DEFAULT", "STATE_PATH", "load_state", "save_state", "run", "load_config")
+    saved = {k: getattr(aw, k) for k in names}
+    path = os.path.join(WORK, ver + "-review6.toml")
+    user = '[users.{0}]\nvolume = "{1}"\njellyfin_user = "{2}"\nseerr_id = {3}\n'
+    seerr = '[seerr]\nsettings = "s.json"\n'
+
+    def try_config(text):
+        with open(path, "w") as f:
+            f.write(text)
+        return run_quiet(load_config, path)[1]
+    try:
+        err = try_config(user.format("a", "/Volumes/Media", "a", 1) + user.format("b", "/Volumes/media", "b", 2) + seerr)
+        check(ver, "review 6: volumes differing only in case are the same volume", isinstance(err, aw.ConfigError),
+              f"err={err!r}")
+        err = try_config(user.format("a", "/Volumes/A", "x", 1) + user.format("b", "/Volumes/B", "x", 2) + seerr)
+        check(ver, "review 6: two users with the same Jellyfin account are refused", isinstance(err, aw.ConfigError),
+              f"err={err!r}")
+        before = dict(aw.USERS)
+        err = try_config(user.format("z", "/Volumes/Z", "z", 9) + seerr + '[shared_volume]\npath = "/Volumes/Z"\nalert_below_gb = 80\n')
+        check(ver, "review 6: a refused config changes no setting", isinstance(err, aw.ConfigError) and aw.USERS == before,
+              f"err={err!r} users={aw.USERS}")
+        nof = os.path.join(WORK, ver + "-nof6")
+        with open(nof, "w") as f:
+            f.write("NTFY_URL=https://ntfy.sh/topic\n")
+        os.environ["NOTIFY_ON_FAIL_CONFIG"] = nof
+        try:
+            err = try_config(user.format("a", "/Volumes/A", "a", 1) + seerr + '[ntfy]\nurl = ""\n')
+            check(ver, "review 6: [ntfy] url = \"\" turns pushes off (no fallback)", err is None and aw.NTFY_URL is None,
+                  f"err={err!r} url={aw.NTFY_URL}")
+        finally:
+            os.environ["NOTIFY_ON_FAIL_CONFIG"] = os.path.join(WORK, "no-notify-on-fail-config")
+
+        # by hand, a config problem is always said and doesn't use up the scheduled job's alert, and
+        # it leaves an ongoing outage's state alone
+        store = {"outage_since": time.time() - 3600, "outage_alerted": True}
+        aw.STATE_PATH = os.path.join(WORK, ver + "-r6state", "state.json")
+        aw.load_state, aw.save_state = (lambda: json.loads(json.dumps(store))), (lambda st: store.update(st) or None)
+
+        def broken(p):
+            raise aw.ConfigError("config.toml: [users.a]: unknown key(s) magin_gb")
+        aw.load_config, aw.run = broken, (lambda args, st: None)
+        real_argv, rcs, outs = sys.argv, [], []
+        try:
+            for argv in (["windarr", "--release"], ["windarr"], ["windarr"]):
+                sys.argv = argv
+                rc, err, out = run_quiet(aw.main)
+                rcs.append(rc)
+                outs.append(out)
+        finally:
+            sys.argv = real_argv
+        check(ver, "review 6: by hand a config problem is said (rc 1); the job still alerts it once",
+              rcs == [1, 1, 0] and "magin_gb" in outs[0] and "magin_gb" in outs[1] and not outs[2], f"rcs={rcs} out={outs}")
+        check(ver, "review 6: a config problem leaves an ongoing outage's state alone",
+              store.get("outage_alerted") is True, f"store={store}")
+    finally:
+        for k, v in saved.items():
+            setattr(aw, k, v)
+
+    # Radarr's root folders only for volumes Sonarr's don't cover
+    S = apis(aw, sonarr={("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Series"}, {"path": "/Volumes/Bob/Series"},
+                                                  {"path": "/Volumes/Media/Series"}]})["sonarr"]
+    R = apis(aw)["radarr"]      # no routes: any call is an error
+    roots, err, _ = run_quiet(aw.root_folders, S, R)
+    check(ver, "review 6: Radarr isn't asked when Sonarr's root folders cover every volume",
+          err is None and len(roots) == 3 and not R.calls, f"err={err!r} calls={R.calls}")
+    S = apis(aw, sonarr={("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Series"}]})["sonarr"]
+    R = apis(aw, radarr={("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Movies"}, {"path": "/Volumes/Bob/Movies"}]})["radarr"]
+    roots, err, _ = run_quiet(aw.root_folders, S, R)
+    check(ver, "review 6: a volume only Radarr has a root folder on gets Radarr's (and only that one)",
+          err is None and [r["path"] for r in roots] == ["/Volumes/Alice/Series", "/Volumes/Bob/Movies"], f"err={err!r} roots={roots}")
 
 
 # ------------------------------------------------------------------ window (fixes 3, 5, 9)
@@ -1230,7 +1314,7 @@ def t_jf(aw, ver):
 
 
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_window, t_jf)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_window, t_jf)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")
