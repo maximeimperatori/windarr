@@ -28,8 +28,10 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
 # [sabnzbd]
 # config = "~/Library/Application Support/SABnzbd/sabnzbd.ini"   # to check its category folders
 
+# Pushes for things that need a look. Without [ntfy] url: $NTFY_URL, or the NTFY_URL= line in
+# notify-on-fail's config (~/.config/notify-on-fail/config); without any of those, only the log.
 # [ntfy]
-# url = "https://ntfy.sh/your-secret-topic"   # pushes for things that need a look; without it, only the log
+# url = "https://ntfy.sh/your-secret-topic"
 
 # A volume whose free space other volumes share (e.g. a drive with several APFS volumes): a push
 # when it runs low.

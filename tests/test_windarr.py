@@ -37,6 +37,8 @@ ap.add_argument("-v", action="store_true", help="details for passing tests too")
 args = ap.parse_args()
 NEW = os.path.join(REPO, "windarr")
 WORK = tempfile.mkdtemp(prefix="windarr-tests-")
+os.environ["NOTIFY_ON_FAIL_CONFIG"] = os.path.join(WORK, "no-notify-on-fail-config")   # (doesn't exist)
+os.environ.pop("NTFY_URL", None)
 BASE = None
 if args.base:
     if os.path.isfile(args.base):
@@ -957,6 +959,106 @@ def t_config(aw, ver):
             setattr(aw, k, v)
 
 
+# ------------------------------------------------------------------ review of the config change (2026-11-29)
+def t_review5(aw, ver):
+    if not hasattr(aw, "real_load_config"):
+        return check(ver, "review 5: config file", False, "no load_config")
+    load_config = aw.real_load_config
+    names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "SAB_INI", "NTFY_URL", "SHARED_VOLUME",
+             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
+             "EST_PER_MIN", "EST_PER_MIN_DEFAULT", "STATE_PATH", "load_state", "save_state", "run", "load_config")
+    saved = {k: getattr(aw, k) for k in names}
+    path = os.path.join(WORK, ver + "-review5.toml")
+    user = '[users.{0}]\nvolume = "{1}"\njellyfin_user = "{0}"\nseerr_id = {2}\n'
+    seerr = '[seerr]\nsettings = "s.json"\n'
+
+    def try_config(text):
+        with open(path, "w") as f:
+            f.write(text)
+        return run_quiet(load_config, path)[1]
+    try:
+        err = try_config(user.format("a", "/Volumes/X", 1) + user.format("b", "/Volumes/X/", 2) + seerr)
+        check(ver, "review 5: two users on the same volume are refused", isinstance(err, aw.ConfigError), f"err={err!r}")
+        err = try_config(user.format("a", "/Volumes/X", 1) + user.format("b", "/Volumes/Y", 1) + seerr)
+        check(ver, "review 5: two users with the same seerr_id are refused", isinstance(err, aw.ConfigError), f"err={err!r}")
+        err = try_config(user.format("a", "/Volumes/X", 1) + seerr + '[shared_volume]\npath = "/Volumes/X"\nalert_below_gb = 80\n')
+        check(ver, "review 5: a low-space push that would flap (clear below alert) is refused",
+              isinstance(err, aw.ConfigError) and "clear_above_gb" in str(err), f"err={err!r}")
+        nof = os.path.join(WORK, ver + "-nof-config")
+        with open(nof, "w") as f:
+            f.write("# notify-on-fail\nNTFY_URL=https://ntfy.sh/first\nNTFY_URL=https://ntfy.sh/topic\n")
+        os.environ["NOTIFY_ON_FAIL_CONFIG"] = nof
+        try:
+            err = try_config(user.format("a", "/Volumes/X", 1) + seerr)
+            check(ver, "review 5: without [ntfy], the topic comes from notify-on-fail's config",
+                  err is None and aw.NTFY_URL == "https://ntfy.sh/topic", f"err={err!r} url={aw.NTFY_URL}")
+        finally:
+            os.environ["NOTIFY_ON_FAIL_CONFIG"] = os.path.join(WORK, "no-notify-on-fail-config")
+
+        # a config problem alerts once (not every run), and "recovered" once it's fixed
+        store, lines, rcs = {}, [], []
+        aw.STATE_PATH = os.path.join(WORK, ver + "-r5state", "state.json")
+        aw.load_state, aw.save_state = (lambda: json.loads(json.dumps(store))), (lambda st: store.update(st) or None)
+        real_argv = sys.argv
+        sys.argv = ["windarr"]
+        try:
+            for broken in (True, True, False):
+                def cfg(p, broken=broken):
+                    if broken:
+                        raise aw.ConfigError("config.toml: [users.a]: unknown key(s) magin_gb")
+                aw.load_config, aw.run = cfg, (lambda args, st: None)
+                rc, err, out = run_quiet(aw.main)
+                rcs.append(rc)
+                lines.append(out)
+        finally:
+            sys.argv = real_argv
+        check(ver, "review 5: a config problem alerts once, then 'recovered'",
+              rcs == [1, 0, 0] and "magin_gb" in lines[0] and not lines[1] and "recovered" in lines[2],
+              f"rcs={rcs} out={lines}")
+    finally:
+        for k, v in saved.items():
+            setattr(aw, k, v)
+
+    # Seerr with servers for an app but none the default: an error, not that app dropped quietly
+    ok = aw.default_server([]) is None and aw.default_server([{"isDefault": True, "id": 1}])["id"] == 1
+    try:
+        aw.default_server([{"isDefault": False}, {"isDefault": True, "is4k": True}], "Sonarr")
+        refused = False
+    except RuntimeError as e:
+        refused = "Sonarr" in str(e)
+    check(ver, "review 5: Seerr servers but no default one is an error; no servers at all is fine", ok and refused, "")
+    settings = os.path.join(WORK, ver + "-seerr.json")
+    with open(settings, "w") as f:
+        json.dump({"sonarr": [{"isDefault": False, "hostname": "h", "port": 1, "apiKey": "k"}], "radarr": [],
+                   "main": {"apiKey": "k"}, "jellyfin": {"apiKey": "k"}}, f)
+    real_settings, aw.SEERR_SETTINGS = aw.SEERR_SETTINGS, settings
+    try:
+        _, err, _ = run_quiet(aw.real_make_apis)
+    finally:
+        aw.SEERR_SETTINGS = real_settings
+    check(ver, "review 5: make_apis refuses a Sonarr list without a default server", isinstance(err, RuntimeError),
+          f"err={err!r}")
+
+    # free space from Radarr's root folders too (a user with only a Radarr root on their volume)
+    A = apis(aw, sonarr={("GET", "/series"): [], ("GET", "/tag"): [], ("GET", "/queue"): {"records": []},
+                         ("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Series", "freeSpace": 1}]},
+             radarr={("GET", "/queue"): {"records": []}, ("GET", "/movie"): [], ("GET", "/tag"): [],
+                     ("GET", "/rootfolder"): [{"path": "/Volumes/Bob/Movies", "freeSpace": 2}]},
+             seerr={("GET", "/request"): {"results": [], "pageInfo": {"results": 0}}},
+             qbit={("GET", "/torrents/info"): []})
+    d, err, _ = run_quiet(aw.gather, A, {})
+    check(ver, "review 5: free space comes from Sonarr's and Radarr's root folders",
+          err is None and [r["path"] for r in d["roots"]] == ["/Volumes/Alice/Series", "/Volumes/Bob/Movies"], f"err={err!r}")
+
+    # the manual commands without Sonarr say so instead of crashing
+    A = apis(aw)
+    A["sonarr"] = None
+    _, e1, o1 = run_quiet(aw.release, A, {"deferred": [1, 2]}, False)
+    _, e2, o2 = run_quiet(aw.undrop_cli, A, {"dropped": {"5": {"title": "X", "user": "alice", "eps": [1]}}}, "X", False)
+    check(ver, "review 5: --release and --undrop without Sonarr explain instead of crashing",
+          e1 is None and e2 is None and "no Sonarr" in o1 and "no Sonarr" in o2, f"e1={e1!r} e2={e2!r}")
+
+
 # ------------------------------------------------------------------ window (fixes 3, 5, 9)
 def window_setup(aw, ver, name, free, queue, searched, eps_spec):
     vol = os.path.join(WORK, ver, name) + "/"
@@ -1115,7 +1217,8 @@ def t_jf(aw, ver):
         return h
     A = apis(aw, sonarr={("GET", "/series"): [], ("GET", "/tag"): [{"label": "alice", "id": 1}],
                          ("GET", "/queue"): {"records": []}, ("GET", "/rootfolder"): []},
-             radarr={("GET", "/queue"): {"records": []}, ("GET", "/movie"): [], ("GET", "/tag"): []},
+             radarr={("GET", "/queue"): {"records": []}, ("GET", "/movie"): [], ("GET", "/tag"): [],
+                     ("GET", "/rootfolder"): []},
              seerr={("GET", "/request"): {"results": [], "pageInfo": {"results": 0}}},
              qbit={("GET", "/torrents/info"): []},
              jf={("GET", "/Users"): [{"Name": "alice", "Id": "new"}], ("GET", "/Users/old/Items"): items("old"),
@@ -1127,10 +1230,11 @@ def t_jf(aw, ver):
 
 
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_window, t_jf)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_window, t_jf)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")
+        aw.real_make_apis = aw.make_apis
         aw.make_apis = aw.save_state = aw.load_state = forbid
         if hasattr(aw, "load_config"):   # main() must never read the real config file
             aw.real_load_config, aw.load_config = aw.load_config, lambda path: None

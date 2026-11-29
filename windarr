@@ -284,9 +284,12 @@ def load_config(path):
         if "margin_gb" in sec:
             new_users[label]["margin"] = num(sec, f"users.{label}", "margin_gb", None, 1e9)
     vols = [u["volume"] for u in new_users.values()]
-    for a in vols:
-        if any(b != a and b.startswith(a) for b in vols):
-            raise ConfigError(f"{path}: user volumes can't contain one another ({a})")
+    for i, a in enumerate(vols):
+        if any(j != i and b.startswith(a) for j, b in enumerate(vols)):
+            raise ConfigError(f"{path}: user volumes can't be the same or contain one another ({a})")
+    ids = [u["seerr_id"] for u in new_users.values()]
+    if len(set(ids)) != len(ids):
+        raise ConfigError(f"{path}: two users have the same seerr_id")
     seerr = section("seerr", ("url", "settings"), ("settings",))
     jf, qb = section("jellyfin", ("url",)), section("qbittorrent", ("url",))
     sab, ntfy = section("sabnzbd", ("config",)), section("ntfy", ("url",))
@@ -305,10 +308,12 @@ def load_config(path):
     JELLYFIN_URL = text(jf, "jellyfin", "url", JELLYFIN_URL).rstrip("/")
     QBIT_URL = text(qb, "qbittorrent", "url", QBIT_URL).rstrip("/")
     SAB_INI = text(sab, "sabnzbd", "config", as_path=True)
-    NTFY_URL = text(ntfy, "ntfy", "url")
+    NTFY_URL = text(ntfy, "ntfy", "url") or os.environ.get("NTFY_URL") or notify_on_fail_url()
     SHARED_VOLUME = volume(shared["path"], "[shared_volume] path") if shared else None
     LOW_SPACE_ALERT = num(shared, "shared_volume", "alert_below_gb", LOW_SPACE_ALERT, 1e9)
     LOW_SPACE_CLEAR = num(shared, "shared_volume", "clear_above_gb", LOW_SPACE_CLEAR, 1e9)
+    if SHARED_VOLUME and LOW_SPACE_CLEAR < LOW_SPACE_ALERT:
+        raise ConfigError(f"{path}: [shared_volume] clear_above_gb must be at least alert_below_gb")
     MARGIN = num(win, "window", "margin_gb", MARGIN, 1e9)
     AHEAD = int(num(win, "window", "ahead", AHEAD, minimum=1))
     NEXT_SEASON_AT = int(num(win, "window", "next_season_at", NEXT_SEASON_AT))
@@ -358,9 +363,27 @@ class Api:
         return self.call("GET", path, params or None, timeout=timeout)
 
 
-def default_server(servers):
-    """Seerr's default non-4K Sonarr/Radarr server entry."""
-    return next(s for s in servers if s.get("isDefault") and not s.get("is4k"))
+def notify_on_fail_url():
+    """The ntfy topic URL in notify-on-fail's config (NTFY_URL=...), so it can live in one place."""
+    path = os.environ.get("NOTIFY_ON_FAIL_CONFIG") or os.path.join(HOME, ".config/notify-on-fail/config")
+    try:
+        with open(path) as f:
+            urls = [line.strip()[len("NTFY_URL="):] for line in f if line.startswith("NTFY_URL=")]
+    except OSError:
+        return None
+    return urls[-1] if urls and urls[-1] else None
+
+
+def default_server(servers, name="Sonarr/Radarr"):
+    """Seerr's default non-4K server entry for an app; None when Seerr has no server for it at all.
+    Servers but none of them the default non-4K one is an error: otherwise everything for that app
+    (and what the windows held back in it) would be dropped without a word."""
+    if not servers:
+        return None
+    c = next((s for s in servers if s.get("isDefault") and not s.get("is4k")), None)
+    if c is None:
+        raise RuntimeError(f"Seerr has {name} servers but none is the default non-4K one (Settings > Services)")
+    return c
 
 
 def make_apis():
@@ -370,7 +393,7 @@ def make_apis():
         seerr = json.load(f)
 
     def arr(name, servers):
-        c = next((s for s in servers or [] if s.get("isDefault") and not s.get("is4k")), None)
+        c = default_server(servers, name)
         if c is None:
             return None        # not set up in Seerr: the other one does on its own
         base = f"{'https' if c.get('useSsl') else 'http'}://{c['hostname']}:{c['port']}{c.get('baseUrl') or ''}/api/v3"
@@ -507,8 +530,8 @@ def gather(A, st):
         "series": S.get("/series") if S else [],
         "tags": {t["label"]: t["id"] for t in S.get("/tag")} if S else {},
         "queue": S.get("/queue", pageSize=5000, includeUnknownSeriesItems="true")["records"] if S else [],
-        # the volumes' free space: Sonarr's root folders, or Radarr's without Sonarr
-        "roots": S.get("/rootfolder") if S else R.get("/rootfolder"),
+        # the volumes' free space: Sonarr's and Radarr's root folders (a user may have only one)
+        "roots": (S.get("/rootfolder") if S else []) + (R.get("/rootfolder") if R else []),
         "rqueue": R.get("/queue", pageSize=5000, includeMovie="true",
                         includeUnknownMovieItems="true")["records"] if R else [],
         "movies": R.get("/movie") if R else [],
@@ -2723,6 +2746,9 @@ def print_report(report):
 
 def release(A, st, dry):
     ids = st.get("deferred", []) + st.get("paused_upgrades", [])
+    if ids and A.get("sonarr") is None:
+        print(f"{len(ids)} episodes were held back, but Seerr has no Sonarr server now: nothing to monitor them in")
+        return
     log(f"re-monitor {len(ids)} episodes (deferred, or upgrades paused)", dry)
     if ids and not dry:
         A["sonarr"].call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": True})
@@ -2742,7 +2768,10 @@ def undrop_cli(A, st, title, dry):
         print(f"no single dropped show matches {title!r} (dropped: {names})")
         return
     key, v = keys[0], dropped[keys[0]]
-    S = A["sonarr"]
+    S = A.get("sonarr")
+    if S is None:
+        print("Seerr has no Sonarr server now: nothing to undrop it in")
+        return
     ids = set(v["eps"])
     all_eps = S.get("/episode", seriesId=int(key))
     if any(e.get("hasFile") for e in all_eps if e["id"] in ids):
@@ -2908,11 +2937,6 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true", help="print the windows after a run")
     ap.add_argument("--config", default=CONFIG_PATH, help=f"config file (default {CONFIG_PATH})")
     args = ap.parse_args()
-    try:
-        load_config(args.config)
-    except ConfigError as e:
-        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} config problem, nothing done: {e}", flush=True)
-        return 1
     # one run at a time (launchd never overlaps itself, but a manual run can)
     os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
     lock = open(STATE_PATH + ".lock", "w")
@@ -2926,6 +2950,7 @@ def main():
     before = json.dumps(st, sort_keys=True)
     rc = 0
     try:
+        load_config(args.config)      # a problem in it alerts once, like any other error (below)
         run(args, st)
         if st.get("last_error") or st.get("outage_alerted"):
             log("recovered")
@@ -2942,10 +2967,15 @@ def main():
             rc = 1
     except Exception as e:
         if args.dry_run:
+            if isinstance(e, ConfigError):
+                print(f"config problem: {e}")
+                return 1
             raise
         st.pop("outage_since", None)             # the apps answered: not an outage
         st.pop("outage_alerted", None)
-        if isinstance(e, SetupProblem):
+        if isinstance(e, ConfigError):
+            sig, msg = f"config: {e}", f"config problem, windarr does nothing until it's fixed: {e}"
+        elif isinstance(e, SetupProblem):
             # one line per problem (notify-on-fail pushes the last 15 lines, 200 characters each);
             # a new or different set of problems alerts again, the same one doesn't
             sig, msg = e.sig, f"setup problem, windarr changes nothing until it's fixed:\n{e}"

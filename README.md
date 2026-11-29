@@ -59,14 +59,16 @@ Sonarr may download for each user right now:
    to Seerr's `settings.json` and whatever differs from the defaults. Every option is documented
    in that file. Keep it readable only by you (`chmod 600`) if it holds your ntfy topic.
 3. Run `windarr --dry-run` and read what it would do.
-4. Run it every minute. On macOS with launchd, see `examples/windarr.plist`; with cron:
+4. Run it every minute. On macOS with launchd, see `examples/windarr.plist`; with cron (whose
+   PATH is short: point it at a Python 3.11+, which on macOS isn't `/usr/bin/python3`):
 
    ```
-   * * * * * $HOME/.local/bin/notify-on-fail windarr $HOME/.local/bin/windarr >> $HOME/windarr.log 2>&1
+   PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
+   * * * * * $HOME/.local/bin/notify-on-fail windarr python3 -I $HOME/.local/bin/windarr >> $HOME/windarr.log 2>&1
    ```
 
-   For `notify-on-fail`, put `NTFY_URL=https://ntfy.sh/<your-topic>` in
-   `~/.config/notify-on-fail/config`.
+   For pushes, put `NTFY_URL=https://ntfy.sh/<your-topic>` in `~/.config/notify-on-fail/config`.
+   windarr uses the same topic for its own pushes unless `[ntfy]` in its config says otherwise.
 
 On macOS, a launchd job may only read external volumes if the program itself (here: the Python
 binary it starts) was given access to removable volumes; approve the prompt on the screen, or
