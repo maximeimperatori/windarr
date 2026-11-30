@@ -18,9 +18,10 @@ tmp=$(mktemp "${TMPDIR:-/tmp}/notify-on-fail.XXXXXX") || exit 1
 "$@" 2>&1 | tee "$tmp"
 rc=${PIPESTATUS[0]}
 if (( rc )) && [[ -n ${NTFY_URL:-} ]]; then
-  curl -s --max-time 20 -o /dev/null \
+  # (piped in: as an argument, text starting with @ would make curl send that file instead)
+  tail -n 15 "$tmp" | cut -c1-200 | curl -s --max-time 20 -o /dev/null \
     -H "Title: $name failed (exit $rc)" -H "Priority: 4" -H "Tags: warning,$name" \
-    --data-binary "$(tail -n 15 "$tmp" | cut -c1-200)" "$NTFY_URL"
+    --data-binary @- "$NTFY_URL"
 fi
 rm -f "$tmp"
 exit "$rc"
