@@ -19,14 +19,15 @@ def check_setup(A, st, dry):
     st["clients_in_use"]: the implementations Sonarr/Radarr use (run() picks the adapters from it),
     st["torrents_in_use"]: whether one of them is a torrent client; st["arr_categories"]: the
     categories their torrent clients with an adapter download into (and move imported torrents
-    to), the only torrents cleanup_downloads and resume_errored touch."""
+    to), and st["arr_directories"]: those clients' Directories (an entry with one finds its torrents
+    there): the only torrents cleanup_downloads and resume_errored touch (downloads.arr_owned)."""
     now = time.time()
     last = st.get("setup_problems") or {}
     if not dry and not last and now - st.get("setup_checked", 0) < settings.SETUP_CHECK_EVERY \
-            and all(k in st for k in ("arr_categories", "clients_in_use", "torrent_clients_without_adapter",
+            and all(k in st for k in ("arr_categories", "arr_directories", "clients_in_use", "torrent_clients_without_adapter",
                                       "adapters_in_use")):
         return {}
-    problems, arr_cats, used, torrents_used, unchecked = {}, set(), set(), False, set()
+    problems, arr_cats, arr_dirs, used, torrents_used, unchecked = {}, set(), set(), set(), False, set()
     tagged = set()                     # the users with a tag in Sonarr or Radarr
     no_adapter = set()                 # "app:client name" of torrent clients without an adapter
     covered = []                       # (app, client, its category field) of torrent clients an adapter covers
@@ -123,6 +124,9 @@ def check_setup(A, st, dry):
         fields = util.client_fields(c)
         imported = catfield.replace("Category", "ImportedCategory")   # post-import category
         arr_cats |= {v for v in (fields.get(catfield), fields.get(imported)) if v}
+        directory = fields.get(catfield.replace("Category", "Directory"))   # (Transmission, Deluge, ...)
+        if directory:
+            arr_dirs.add(directory.rstrip("/") + "/")
     sab = A["clients"].get("Sabnzbd")
     sab_unreadable = bool(settings.SAB_INI and sab and sab.read and sab.dirs is None)
     if sab_unreadable and not st.get("setup_sab_unreadable"):
@@ -132,6 +136,7 @@ def check_setup(A, st, dry):
             f"each user's downloads land in their own space)", dry)
     st["setup_unchecked"] = sorted(unchecked)
     st["arr_categories"] = sorted(arr_cats)   # (in a dry run too: its cleanup preview needs them)
+    st["arr_directories"] = sorted(arr_dirs)
     st["clients_in_use"], st["torrents_in_use"] = sorted(x for x in used if x), torrents_used
     st["torrent_clients_without_adapter"] = sorted(no_adapter)
     st["adapters_in_use"] = in_use            # (clients.client_adapters)

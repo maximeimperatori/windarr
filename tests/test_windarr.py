@@ -3618,7 +3618,37 @@ def t_transmission(aw, ver):
     check(ver, "transmission: check_setup covers its entry, checks it with its Directory, uses its categories",
           err is None and probs == {} and st.get("adapters_in_use", {}).get("torrent") == "Transmission"
           and st.get("arr_categories") == ["tv-done", "tv-sonarr-alice"] and not st.get("torrent_clients_without_adapter")
+          and st.get("arr_directories") == ["/Volumes/Alice/Downloads/complete/"]
           and any(c["method"] == "session-get" for c in tcalls), f"{err!r} probs={probs} st={st}\n{out}")
+
+    # Sonarr 4 can't give a Transmission entry both a Category and a Directory: with a Directory only,
+    # the torrents in it are Sonarr's (as Sonarr itself decides), for cleanup and resuming alike; a
+    # torrent elsewhere (Prowlarr's folder, a manual one) is left alone
+    vol = os.path.join(WORK, ver, "tr-own") + "/"
+    imported = {"records": [{"eventType": "downloadFolderImported", "date": iso(time.time() - 3600)}]}
+    mine, mfiles, _ = make_torrent(vol, "Mine", ["e1.mkv"], [])
+    other, ofiles, _ = make_torrent(vol, "Other", ["e2.mkv"], [])
+    owned_dir = os.path.join(vol, "Downloads/complete/sonarr")
+    os.makedirs(owned_dir, exist_ok=True)
+    os.rename(os.path.join(vol, "Downloads/complete/Mine"), os.path.join(owned_dir, "Mine"))
+    mine.update(save_path=owned_dir, content_path=os.path.join(owned_dir, "Mine"), category="")
+    other.update(category="")
+    owners = aw.arr_owners({"arr_categories": [], "arr_directories": [owned_dir + "/"]})
+    files_of = {mine["hash"]: mfiles, other["hash"]: ofiles}
+    A = apis(aw, sonarr={("GET", "/history"): imported}, radarr={("GET", "/history"): imported},
+             qbit={("GET", "/torrents/files"): lambda p, b, f: files_of[p["hash"]], ("POST", "/torrents/delete"): None})
+    d = {"queue": [], "rqueue": [], "_torrents": [dict(mine), dict(other)], "series": [], "movies": []}
+    _, err_c, out_c = run_quiet(aw.cleanup_downloads, A, d, {}, vol, False, "alice", owners)
+    deleted = [f["hashes"] for _, path, _, _, f in A["qbit"].calls if path == "/torrents/delete"]
+    err1, err2 = dict(mine, state="error", progress=0.5, amount_left=10), dict(other, state="error", progress=0.5, amount_left=10)
+    A2 = apis(aw, qbit={("POST", "/torrents/start"): None})
+    d2 = {"_torrents": [err1, err2]}
+    _, err_r, _ = run_quiet(aw.resume_errored, A2, d2, {}, vol, 50e9, False, "alice", owners)
+    started = [f["hashes"] for _, path, _, _, f in A2["qbit"].calls if path == "/torrents/start"]
+    check(ver, "transmission: with a Directory-only entry, its torrents are Sonarr's: cleaned up and resumed; "
+          "others are left alone; the setup check records its Directory",
+          err_c is None and deleted == [mine["hash"]] and err_r is None and started == [mine["hash"]]
+          and aw.arr_owners({}) is None, f"{err_c!r} deleted={deleted} {err_r!r} started={started}\n{out_c}")
 
     # config: [clients.Transmission] url, username and password (together)
     path = os.path.join(WORK, ver + "-tr.toml")

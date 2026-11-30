@@ -368,10 +368,13 @@ downloads from their queues. An adapter adds what only the client itself can do:
   isn't tried again until the username or password changes: failed logins get the address
   banned, and Sonarr's and Radarr's with it if they run on the same machine.
 - **Transmission** 4.0 or newer (the instance at `[clients.Transmission] url`, by default
-  `http://localhost:9091/transmission`): the same extras as qBittorrent. Sonarr/Radarr tell
-  their torrents apart by label from 4.0 on: a torrent's first label is its category. Give each
-  user's client entry a Directory in their download folders, and turn off "Keep incomplete
-  files in": it's one folder for every user's unfinished downloads. Turn on remote access, and
+  `http://localhost:9091/transmission`): the same extras as qBittorrent. Give each user's client
+  entry in Sonarr/Radarr a Directory in their download folders, a different one per app (say
+  `<volume>/Downloads/complete/sonarr` and `…/radarr`), and leave its Category empty: Sonarr 4
+  can't combine the two for Transmission, and finds its torrents by their Directory then.
+  windarr does the same: the torrents in Sonarr's/Radarr's Directories, or with their category
+  as a label, are theirs. Turn off "Keep incomplete files in": it's one folder for every user's
+  unfinished downloads. Turn on remote access, and
   if it requires authentication, set `username` and `password` under `[clients.Transmission]`.
   A refused login isn't tried again until they change, as with qBittorrent.
 - **SABnzbd:** removes failed jobs' `_FAILED_` folders, and checks its category folders ahead of

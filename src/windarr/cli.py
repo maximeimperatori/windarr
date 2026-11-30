@@ -65,7 +65,7 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     videos that was in the library leaves it: the others keep their bytes through their
     library hardlinks, and each frees its space when it goes (it stops seeding then; turn it
     off to seed until every one is gone). Only torrents in
-    the categories Sonarr/Radarr use (Transmission: labels; never Prowlarr's or manual ones);
+    Sonarr's/Radarr's categories or their clients' Directories (never Prowlarr's or manual ones);
     old _FAILED_ SABnzbd folders in the user's download folders are removed too. (On every volume: a
     re-grab Sonarr/Radarr won't import, grabbed less than 3 days ago for an episode
     or movie with no file on disk and nothing else queued, is kept; a push if it's

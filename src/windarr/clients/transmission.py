@@ -73,8 +73,10 @@ class Rpc:
 
 class Transmission:
     """The torrent extras for Transmission 4.0+, as QBittorrent's: its torrents and files in
-    qBittorrent's shape (see QBittorrent). Its category: the torrent's first label (what
-    Sonarr/Radarr set, and swap for the post-import one). Its state, from Transmission's status:
+    qBittorrent's shape (see QBittorrent). Its category: the torrent's first label (Sonarr/Radarr's
+    category, or their post-import one); Sonarr 4 can't give a Transmission entry both a Category
+    and a Directory, so with per-user Directories there's none, and the setup check's Directories
+    tell their torrents apart (downloads.arr_owned). Its state, from Transmission's status:
     a local error (a full disk) "error", missing data "missingFiles", a magnet without its file
     list "metaDL", stopped "stoppedDL"/"stoppedUP", verifying "checkingDL"/"checkingUP", queued
     "queuedDL"/"queuedUP", downloading "downloading" ("stalledDL" at 0 B/s), seeding "uploading"

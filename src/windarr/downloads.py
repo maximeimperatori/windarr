@@ -175,11 +175,28 @@ def lost_from_library(A, d, t, linked):
     return sorted(seen - now_linked)
 
 
+def arr_owners(st):
+    """What marks a torrent as Sonarr's/Radarr's, from the setup check: (their categories, their
+    download clients' Directories). None until the setup check has run: no torrent is touched then."""
+    if st.get("arr_categories") is None:
+        return None
+    return set(st["arr_categories"]), tuple(st.get("arr_directories") or ())
+
+
+def arr_owned(t, owners):
+    """Is torrent `t` Sonarr's/Radarr's: in one of their categories, or saved in one of their
+    download clients' Directories (an entry with a Directory finds its torrents there, as Sonarr/Radarr
+    do; Sonarr 4 can't combine one with a category for Transmission)? `owners`: arr_owners(), or a
+    set of categories alone."""
+    cats, dirs = owners if isinstance(owners, tuple) else (owners, ())
+    return t.get("category") in cats or util.in_folders(t.get("save_path"), dirs)
+
+
 def cleanup_candidate(t, vol, categories, tracked):
-    """A finished torrent cleanup may remove (if its files say so): on `vol`, in a Sonarr/Radarr
-    category, settled, not in a queue, finished ORPHAN_AGE ago."""
+    """A finished torrent cleanup may remove (if its files say so): on `vol`, Sonarr's/Radarr's
+    (arr_owned), settled, not in a queue, finished ORPHAN_AGE ago."""
     return ((t.get("content_path") or "").startswith(vol) and t.get("progress", 0) >= 1
-            and categories is not None and t.get("category") in categories
+            and categories is not None and arr_owned(t, categories)
             and t.get("state") not in settings.UNSETTLED and t["hash"].upper() not in tracked
             and time.time() - (t.get("completion_on") or 0) >= settings.ORPHAN_AGE)
 
@@ -306,8 +323,8 @@ def waiting_grab(A, d, h, managed=frozenset(), kept=frozenset()):
 def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset(), folders=(), mount=True):
     """Free space from download leftovers on a volume: finished torrents whose files are no longer
     hardlinked into the library (watched and deleted by Media Cleaner, or never imported) and old
-    _FAILED_ SABnzbd folders (in `folders`, the user's download folders, or one level down). Only torrents in `categories`: the qBittorrent categories Sonarr and
-    Radarr download into (arr_categories), never manual or Prowlarr ones; None (not known yet): no
+    _FAILED_ SABnzbd folders (in `folders`, the user's download folders, or one level down). Only Sonarr's/Radarr's torrents (`categories`: arr_owners(), their
+    categories and their clients' Directories), never manual or Prowlarr ones; None (not known yet): no
     torrent is touched. A torrent that's a re-grab still waiting for its import (waiting_grab) is
     kept: a push once it has been finished for REGRAB_PING_AFTER, removed once its grab is
     GRAB_PROTECT old. One that can't be told is kept too. With free_packs_early, a torrent goes
@@ -933,7 +950,7 @@ def pack_gone(A, d, st, h, recs, why):
 
 def resume_errored(A, d, st, vol, free, dry, label, categories):
     """Torrents that hit a full volume sit in qBittorrent's error state; resume them once
-    what's left of them fits. Only Sonarr's/Radarr's (`categories`, as in cleanup_downloads)."""
+    what's left of them fits. Only Sonarr's/Radarr's (`categories`: arr_owners(), as in cleanup_downloads)."""
     ts = torrents(A, d)
     if ts is None:
         return
@@ -941,7 +958,7 @@ def resume_errored(A, d, st, vol, free, dry, label, categories):
     for t in ts:
         if t.get("state") != "error" or not (t.get("content_path") or "").startswith(vol):
             continue
-        if categories is None or t.get("category") not in categories:
+        if categories is None or not arr_owned(t, categories):
             continue
         if free < (t.get("amount_left") or 0) + 1e9 or time.time() - tried.get(t["hash"], 0) < 900:
             continue
