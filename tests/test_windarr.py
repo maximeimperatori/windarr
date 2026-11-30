@@ -630,7 +630,10 @@ def t_shared(aw, ver):
         d = {"series": [show], "movies": [], "tags": {"alice": 1, "bob": 2}, "rtags": {"alice": 1, "bob": 2},
              "queue": [], "rqueue": [], "requests": requests, "_eps": {50: []}}
         A = apis(aw, sonarr={("GET", "/series/50"): lambda p, b, f: dict(show),
-                             ("PUT", "/series/50"): None, ("PUT", "/series/editor"): None})
+                             ("PUT", "/series/50"): None, ("PUT", "/series/editor"): None,
+                             ("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Series/"}, {"path": "/Volumes/Bob/Series"},
+                                                      {"path": "/Volumes/Media/Series"}],
+                             ("GET", "/history/series"): [], ("PUT", "/episode/monitor"): None})
         sent = []
         aw.notify = lambda title, body, urgent=False: sent.append(body)
         return show, d, A, sent
@@ -654,6 +657,16 @@ def t_shared(aw, ver):
     moves = [c for c in A2["sonarr"].calls if c[0] == "PUT" and c[1] == "/series/50"]
     check(ver, "shared: owner's old request doesn't move it back (next run)", err is None and not moves and not sent2,
           f"err={err} moves={len(moves)} pushes={len(sent2)} path={show2['path']}")
+    # a title moves only to one of Sonarr's root folders: a request whose folder is another one
+    # (or reaches one through ..) is left alone, with a push; a trailing / doesn't matter
+    for root, want_move in (("/Volumes/Bob/Elsewhere", False), ("/Volumes/Bob/../Alice/Series", False),
+                            ("/Volumes/Bob/Series/", True)):
+        show, d, A, sent = setup("/Volumes/Alice/Series/X", [dict(req(2, 2, 2), rootFolder=root)])
+        _, err, out = run_quiet(aw.check_shared, A, d, {"shared_seen": []}, False)
+        moves = [c for c in A["sonarr"].calls if c[0] == "PUT" and c[1] == "/series/50"]
+        check(ver, f"shared: moved only to one of Sonarr's root folders ({root}: {'moved' if want_move else 'left'})",
+              err is None and bool(moves) == want_move and bool(sent) != want_move
+              and (want_move or "root folders" in sent[0]), f"err={err!r} moves={len(moves)} pushes={sent}")
     # 10: alice and bob both request carol's empty show in one run
     show, d, A, sent = setup("/Volumes/Media/Series/X", [req(3, 3, 2), req(4, 2, 2)])
     st = {"shared_seen": []}
@@ -2557,8 +2570,101 @@ def t_review11(aw, ver):
           and looked[0] == [] and looked[1] == ["/release"], f"bad={bad!r} looked={looked}")
 
 
+
+# ------------------------------------------------------------------ qBittorrent login (2026-11-30)
+def t_qbit_login(aw, ver):
+    if not hasattr(aw, "LoginFailed"):
+        return check(ver, "qbit login: username and password", False, "not in this version")
+    import http.server
+    import threading
+    import urllib.parse
+
+    class Qbit(http.server.BaseHTTPRequestHandler):    # a qBittorrent Web UI that wants a login
+        password, sessions, logins = "right", set(), []
+
+        def log_message(self, *a):
+            pass
+
+        def reply(self, code, text, cookie=None):
+            self.send_response(code)
+            if cookie:
+                self.send_header("Set-Cookie", f"SID={cookie}; HttpOnly; path=/")
+            self.send_header("Content-Length", str(len(text)))
+            self.end_headers()
+            self.wfile.write(text.encode())
+
+        def do_POST(self):
+            form = urllib.parse.parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            if self.path != "/api/v2/auth/login":
+                return self.reply(404, "")
+            Qbit.logins.append(form)
+            if form.get("username") == ["u"] and form.get("password") == [Qbit.password]:
+                sid = f"s{len(Qbit.logins)}"
+                Qbit.sessions.add(sid)
+                return self.reply(200, "Ok.", cookie=sid)
+            self.reply(200, "Fails.")
+
+        def do_GET(self):
+            sid = (self.headers.get("Cookie") or "").removeprefix("SID=")
+            if sid not in Qbit.sessions:
+                return self.reply(403, "Forbidden")
+            self.reply(200, "[]" if self.path.startswith("/api/v2/torrents/info") else "{}")
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Qbit)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    names = ("QBIT_URL", "QBIT_USERNAME", "QBIT_PASSWORD", "STATE_PATH")
+    saved = {k: getattr(aw, k) for k in names}
+    aw.QBIT_URL = f"http://127.0.0.1:{server.server_address[1]}"
+    aw.STATE_PATH = os.path.join(WORK, ver + "-qbit", "state.json")
+    marker = os.path.join(os.path.dirname(aw.STATE_PATH), "qbittorrent-login-failed")
+
+    def run(password, steps):             # one windarr run: a new adapter
+        aw.QBIT_USERNAME, aw.QBIT_PASSWORD = "u", password
+        qb = aw.QBittorrent.create({})
+        out = []
+        for step in steps:
+            try:
+                out.append(step(qb))
+            except Exception as e:
+                out.append(e)
+        return out
+
+    def expire(qb):
+        Qbit.sessions.clear()
+        return "expired"
+    try:
+        good = run("right", [lambda qb: qb.torrents(), expire, lambda qb: qb.torrents()])
+        logins_good = len(Qbit.logins)
+        bad1 = run("wrong", [lambda qb: qb.torrents()])
+        mode = oct(os.stat(marker).st_mode & 0o777) if os.path.exists(marker) else None
+        probs = {}
+        bad2 = run("wrong", [lambda qb: qb.torrents(), lambda qb: qb.check("a", {"downloads": ("/x/",)}, "tv", probs)])
+        logins_bad = len(Qbit.logins)
+        fixed = run("right", [lambda qb: qb.torrents()])
+    finally:
+        server.shutdown()
+        for k, v in saved.items():
+            setattr(aw, k, v)
+    check(ver, "qbit login: logs in once, and again when the session expired",
+          good == [[], "expired", []] and logins_good == 2, f"good={good} logins={logins_good}")
+    check(ver, "qbit login: a refused login is tried once, remembered privately, and is a setup problem",
+          isinstance(bad1[0], aw.LoginFailed) and isinstance(bad2[0], aw.LoginFailed) and logins_bad == 3
+          and mode == "0o600" and list(probs) == ["qbit:login"] and "wrong" not in str(bad1[0]),
+          f"bad1={bad1} bad2={bad2} logins={logins_bad} marker mode={mode} problems={probs}")
+    check(ver, "qbit login: a changed password is tried again (and the failure forgotten)",
+          fixed == [[]] and len(Qbit.logins) == 4 and not os.path.exists(marker),
+          f"fixed={fixed} logins={len(Qbit.logins)} marker={os.path.exists(marker)}")
+    path = os.path.join(WORK, ver + "-qbitlogin.toml")
+    with open(path, "w") as f:
+        f.write('[users.a]\nvolume = "/Volumes/A"\ndownloads = "/Volumes/A/Downloads"\njellyfin_user = "a"\n'
+                'seerr_id = 1\n[seerr]\nsettings = "s.json"\n[clients.QBittorrent]\nusername = "u"\n')
+    err = run_quiet(aw.real_load_config, path)[1]
+    check(ver, "qbit login: a username without a password is refused", isinstance(err, aw.ConfigError)
+          and "go together" in str(err), f"err={err!r}")
+
+
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")

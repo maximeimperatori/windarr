@@ -33,7 +33,9 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
 # Download client adapters' settings (see the README): one section per adapter, named after the
 # client's implementation name in Sonarr/Radarr (letter case counts). The built-in ones:
 # [clients.QBittorrent]
-# url = "http://localhost:8080"   # needs Options > Web UI > "Bypass authentication for clients on localhost"
+# url = "http://localhost:8080"
+# username = "admin"              # its Web UI login; leave both out if Options > Web UI > "Bypass
+# password = "..."                # authentication for clients on localhost" is on
 
 # [clients.Sabnzbd]
 # config = "~/Library/Application Support/SABnzbd/sabnzbd.ini"   # to check its category folders

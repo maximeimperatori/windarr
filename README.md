@@ -173,7 +173,8 @@ settings = "~/.config/seerr/settings.json"
   folder, windarr makes an empty `.windarr` file the first time, once the Sonarr/Radarr root
   folders in it exist, and remembers it. If that file is gone later, windarr stops for that
   user. If the folder moved on purpose, put the file back (`touch <folder>/.windarr`).
-- If the file holds your ntfy topic, make it readable only by you (`chmod 600`).
+- If the file holds your ntfy topic or qBittorrent password, make it readable only by you
+  (`chmod 600`).
 
 Then run `windarr --dry-run` and read what it would do.
 
@@ -256,14 +257,19 @@ push.
 windarr works with any download client Sonarr and Radarr can use. It learns what it needs about
 downloads from their queues. An adapter adds what only the client itself can do:
 
-- **qBittorrent** (the instance at `[clients.QBittorrent] url`, with the Web UI's "Bypass authentication
-  for clients on localhost" on; another instance counts as a client without an adapter):
+- **qBittorrent** (the instance at `[clients.QBittorrent] url`; another instance counts as a client
+  without an adapter):
   - removes seeding copies once the library copy is deleted, and downloads that were never
     imported
   - imports re-grabs Sonarr/Radarr won't import by themselves
   - resumes torrents stuck after a full disk
   - measures in-flight downloads exactly
   - checks its category folders ahead of time
+
+  windarr logs in with `username` and `password` under `[clients.QBittorrent]`. Without them, turn
+  on the Web UI's "Bypass authentication for clients on localhost". A login qBittorrent refuses
+  isn't tried again until the username or password changes: failed logins get the address
+  banned, and Sonarr's and Radarr's with it if they run on the same machine.
 - **SABnzbd:** removes failed jobs' `_FAILED_` folders, and checks its category folders ahead of
   time, read from `sabnzbd.ini` (see `[clients.Sabnzbd]` in the config).
 

@@ -290,9 +290,19 @@ def check_shared(A, d, st, dry):
         srv = apps.default_server(A["cfg"][app])
         anime = is_tv and it.get("seriesType") == "anime"
         root = r.get("rootFolder") or (anime and srv.get("activeAnimeDirectory")) or srv["activeDirectory"]
-        if who in settings.USERS and not root.startswith(settings.USERS[who]["volume"]):
+        # only to one of the app's own root folders (the setup check wants one in every user's space)
+        roots = d.setdefault("_app_roots", {})
+        if app not in roots:
+            roots[app] = {(x.get("path") or "").rstrip("/") for x in A[app].get("/rootfolder")} - {""}
+        if root.rstrip("/") not in roots[app]:
             leave(f"{name} requested {it['title']} ({it.get('year')}), which is in {o}'s library with "
-                  f"nothing on disk, but Seerr stored no folder on {name}'s volume with the request, so "
+                  f"nothing on disk, but the folder Seerr stored with the request ({root}) isn't one of "
+                  f"{app.capitalize()}'s root folders, so it wasn't moved. Move it by hand, or check "
+                  f"{name}'s override rules in Seerr.")
+            continue
+        if who in settings.USERS and not util.in_folders(root, [settings.USERS[who]["volume"]]):
+            leave(f"{name} requested {it['title']} ({it.get('year')}), which is in {o}'s library with "
+                  f"nothing on disk, but Seerr stored no folder in {name}'s space with the request, so "
                   f"it wasn't moved. Move it by hand, or check {name}'s override rules in Seerr.")
             continue
         profile = r.get("profileId") or (anime and srv.get("activeAnimeProfileId")) or srv["activeProfileId"]

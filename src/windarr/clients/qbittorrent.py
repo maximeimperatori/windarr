@@ -1,10 +1,75 @@
 """The qBittorrent adapter (the torrent extras). See clients/__init__.py."""
 
+import hashlib
 import os
 import urllib.error
 import urllib.parse
 import urllib.request
-from .. import settings, util
+from .. import settings, state, util
+
+
+class LoginFailed(RuntimeError):
+    """qBittorrent refused the username and password (now, or in an earlier run)."""
+
+
+class Session(util.Api):
+    """util.Api with qBittorrent's login, for a Web UI that asks for one ([clients.QBittorrent]
+    username and password): it logs in on first use, and again when the session has expired (403).
+    A refused login is remembered (next to the state file, as a hash of the url, username and
+    password) and not tried again until one of them changes: every failure counts toward
+    qBittorrent's ban of this address, and that would shut out Sonarr and Radarr on it too."""
+
+    def __init__(self, base, username, password):
+        super().__init__("qBittorrent", base, {})
+        self.username, self.password, self.logged_in = username, password, False
+
+    def call(self, method, path, params=None, body=None, form=None, timeout=30):
+        if not self.logged_in:
+            self.login()
+        try:
+            return super().call(method, path, params, body, form, timeout)
+        except RuntimeError as e:
+            if "HTTP 403" not in str(e):
+                raise
+        self.login()                   # the session expired (or qBittorrent restarted)
+        return super().call(method, path, params, body, form, timeout)
+
+    def login(self):
+        key = hashlib.sha256("\0".join((self.base, self.username, self.password)).encode()).hexdigest()
+        marker = os.path.join(os.path.dirname(state.STATE_PATH), "qbittorrent-login-failed")
+        refused = (f"qBittorrent refused the login as '{self.username}' ([clients.QBittorrent] username and "
+                   f"password); not tried again until they change (failed logins get this address banned)")
+        try:
+            with open(marker) as f:
+                if f.read().strip() == key:
+                    raise LoginFailed(refused)
+        except FileNotFoundError:
+            pass
+        origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(self.base))
+        form = urllib.parse.urlencode({"username": self.username, "password": self.password}).encode()
+        req = urllib.request.Request(self.base + "/auth/login", data=form, method="POST", headers={
+            "Content-Type": "application/x-www-form-urlencoded", "Referer": origin})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                answer = r.read().decode(errors="replace").strip()
+                cookies = [c.split(";", 1)[0].strip() for c in r.headers.get_all("Set-Cookie") or []]
+        except urllib.error.HTTPError as e:   # 403: this address is banned for now (wrong logins)
+            raise RuntimeError(f"qBittorrent POST /auth/login: HTTP {e.code} {e.read()[:300]!r}")
+        except OSError as e:
+            raise util.Outage(f"qBittorrent unreachable: {e}")
+        if answer != "Ok.":
+            os.makedirs(os.path.dirname(marker), exist_ok=True)
+            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(key + "\n")
+            raise LoginFailed(refused)
+        try:
+            os.remove(marker)
+        except FileNotFoundError:
+            pass
+        if cookies:
+            self.headers["Cookie"] = "; ".join(cookies)
+        self.logged_in = True
 
 
 class QBittorrent:
@@ -18,15 +83,18 @@ class QBittorrent:
     and UNSETTLED for ones that can't be judged now), and files as /torrents/files (name relative
     to save_path, size, priority: 0 = not downloaded)."""
     kind, name = "torrent", "qBittorrent"
-    config_keys = ("url",)             # [clients.QBittorrent] (read into settings.QBIT_URL)
+    config_keys = ("url", "username", "password")   # [clients.QBittorrent] (settings.QBIT_URL, _USERNAME, _PASSWORD)
     partial_suffix = ".!qB"            # what it appends to unfinished files (when set to)
 
     def __init__(self, api, url=None):
         self.api, self.url, self.read = api, url or settings.QBIT_URL, None
 
     @classmethod
-    def create(cls, options):         # (its settings: [clients.QBittorrent] url, settings.QBIT_URL)
-        return cls(util.Api("qBittorrent", f"{settings.QBIT_URL}/api/v2", {}), settings.QBIT_URL)   # (localhost auth bypass)
+    def create(cls, options):         # (its settings: [clients.QBittorrent], read into settings.QBIT_*)
+        base = f"{settings.QBIT_URL}/api/v2"
+        if settings.QBIT_USERNAME:
+            return cls(Session(base, settings.QBIT_USERNAME, settings.QBIT_PASSWORD), settings.QBIT_URL)
+        return cls(util.Api("qBittorrent", base, {}), settings.QBIT_URL)   # (the Web UI's localhost bypass)
 
     def begin_check(self):
         self.read = None               # (read again by every setup check)
@@ -67,7 +135,11 @@ class QBittorrent:
         """Setup check: category `cat` (what Sonarr/Radarr's client for `label` uses) saves into
         their download folders, finished and unfinished; and category folders are used at all."""
         if self.read is None:
-            prefs, cats = self.api.get("/app/preferences"), self.api.get("/torrents/categories")
+            try:
+                prefs, cats = self.api.get("/app/preferences"), self.api.get("/torrents/categories")
+            except LoginFailed as e:
+                problems["qbit:login"] = str(e)
+                return
             if not (prefs.get("auto_tmm_enabled") or prefs.get("use_category_paths_in_manual_mode")):
                 problems["qbit:category-paths"] = ("qBittorrent: 'Use Category paths in Manual Mode' is off (Options > "
                                                    "Downloads): every torrent lands in its default folder")

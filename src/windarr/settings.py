@@ -13,7 +13,9 @@ USERS = {}                     # tag label -> {"volume" (their volume or folder)
 SEERR_URL = "http://localhost:5055"
 SEERR_SETTINGS = None          # Seerr's settings.json (Sonarr/Radarr addresses, API keys)
 JELLYFIN_URL = "http://localhost:8096"
-QBIT_URL = "http://localhost:8080"   # [clients.QBittorrent] url; needs "Bypass authentication for clients on localhost"
+QBIT_URL = "http://localhost:8080"   # [clients.QBittorrent] url
+QBIT_USERNAME = QBIT_PASSWORD = None  # [clients.QBittorrent] username, password: its Web UI login (None: it
+                                      # bypasses authentication for clients on localhost)
 SAB_INI = None                 # [clients.Sabnzbd] config: sabnzbd.ini, its category folders are checked when it's set
 
 CLIENT_OPTIONS = {}            # [clients.<name>] sections: the settings of adapters other packages add
@@ -214,6 +216,8 @@ def load_config(path):
                 opts[name] = dict(sec)
     qb, sab, ntfy = (built.get(n, {}) for n in ("QBittorrent", "Sabnzbd", "ntfy"))
     shared = section("shared_volume", ("path", "alert_below_gb", "clear_above_gb"), ("path",) if "shared_volume" in c else ())
+    if ("username" in qb) != ("password" in qb):
+        raise ConfigError(f"{path}: [clients.QBittorrent] username and password go together")
     win = section("window", ("ahead", "next_season_at", "margin_gb", "future_days", "season_pack_after_days"))
     prune = section("prune", ("after_days",))
     sizes = section("size_estimates", ("default_mb_per_min", "profiles"))
@@ -238,6 +242,8 @@ def load_config(path):
            "SEERR_SETTINGS": text(seerr, "seerr", "settings", as_path=True),
            "JELLYFIN_URL": text(jf, "jellyfin", "url", D["JELLYFIN_URL"]).rstrip("/"),
            "QBIT_URL": text(qb, "clients.QBittorrent", "url", D["QBIT_URL"]).rstrip("/"),
+           "QBIT_USERNAME": text(qb, "clients.QBittorrent", "username"),
+           "QBIT_PASSWORD": text(qb, "clients.QBittorrent", "password"),
            "SAB_INI": text(sab, "clients.Sabnzbd", "config", as_path=True),
            "CLIENT_OPTIONS": client_opts,
            "NOTIFIER_OPTIONS": notifier_opts,
