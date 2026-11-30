@@ -62,11 +62,14 @@ requested, as long as they fit. As you watch, the next episodes come in.
   no progress for 24 hours (`stall_hours`), or a magnet that couldn't fetch its file list in 6
   hours, is removed with its files and blocklisted, and another release gets picked and
   searched for. A pack gets 3 days. Paused and queued torrents, and torrents waiting for room
-  after a full disk, aren't stalled.
+  after a full disk, aren't stalled. After windarr or the client was down, the clock starts
+  again. If every download in the client stalls at once and nothing transfers at all (a lost
+  connection, not bad releases), windarr removes none of them and sends a push instead.
 - **Fakes (off by default).** With `block_fakes = true`, a queued torrent is removed and
   blocklisted the same way as soon as its file list shows it's a fake: it holds an executable
-  (`.exe`, `.lnk`, `.scr`, ...) or no video at all (only archives, a password `.txt`). That's
-  before most of it has downloaded. You get a push when one episode or movie gets 3 fakes in a
+  (`.exe`, `.lnk`, `.scr`, ...) or no video at all (say, a password `.txt`). Archives
+  (`.rar`, `.zip`, ...) don't count as fakes, since an unpacker may extract them. That's before
+  most of it has downloaded. You get a push when one episode or movie gets 3 fakes in a
   week, with the indexers they came from: that's when an indexer should go.
 
   Both settings go under `[downloads]`, and only touch the titles in a user's space. If another
@@ -322,6 +325,7 @@ windarr pushes only when something needs a look, and each problem once:
 - episodes that can't be found, with no usable season pack, or none that fits in the user's
   space
 - a whole season that has waited 14 days for its season pack
+- the torrent client downloading nothing at all for 24 hours (`stall_hours`)
 - an episode or movie that got 3 fake releases in a week (with `block_fakes` on; with the
   indexers they came from)
 - the drive in `[shared_volume]` running low on space

@@ -673,18 +673,14 @@ def give_up_ghost(A, d, st, q, recs, dry, label):
     res = remove_download(A, d, q, label, blocklist=True)
     if res == RETRY:
         return                       # still a ghost: tried again after unblock_imports' 30-min wait
-    st.setdefault("ghosts_done", {})[q["downloadId"]] = int(time.time())
-    st.setdefault("ghosts", {}).pop(q["downloadId"], None)
-    eids = [r.get("episodeId") for r in recs if r.get("episodeId")]
-    mon = {e["id"] for e in apps.episodes(A, d, q["seriesId"]) if e.get("monitored")}
-    research_marks(st, eids, res, mon)
+    after_removal(A, d, st, q, recs, res)
 
 
 def fake_reason(A, d, t):
     """Why torrent `t` is a fake, from its file list: a file with an executable extension (FAKE_EXT:
-    a fake dressed up as an episode, "Show.S01E01.1080p.mkv.exe"), or nothing Sonarr/Radarr would
-    import (only archives, a password .txt, a sample). None when it looks fine, or while its file
-    list isn't known yet (a magnet fetching it)."""
+    a fake dressed up as an episode, "Show.S01E01.1080p.mkv.exe"), or no video at all (a password
+    .txt, a sample). Archives aren't judged (an unpacker may extract them; ARCHIVE_RE). None when
+    it looks fine, or while its file list isn't known yet (a magnet fetching it)."""
     files = torrent_files(A, d, t["hash"])
     if not files:
         return None
@@ -693,33 +689,61 @@ def fake_reason(A, d, t):
         return f"holds {os.path.basename(bad[0])[:60]}"
     largest = max((f.get("size") or 0 for f in files if f["name"].lower().endswith(settings.MEDIA_EXT)), default=0)
     if not any(is_media(f["name"], f.get("size"), largest) or f["name"].lower().endswith(settings.OTHER_VIDEO_EXT)
-               for f in files):
+               or settings.ARCHIVE_RE.search(f["name"]) for f in files):
         return "has no video file"
     return None
 
 
-def stall_reason(st, t, limit, now):
-    """Why torrent `t` counts as stalled: downloading (stalled or not: qBittorrent's states) with
-    less than 1 MB of progress for `limit` seconds, or a magnet still fetching its file list after
-    METADATA_STALL (or `limit` if shorter). The clock (st["torrent_progress"]) starts again whenever
-    it makes progress or changes stage; paused or queued (WAITING_STATES), checking, moving and
-    error (a full disk: resume_errored) keep it at zero. None when it isn't stalled."""
+def stall_scan(A, d, st, now):
+    """The progress clock of every unfinished torrent in the client (st["torrent_progress"]: {hash:
+    left, moved, seen, stage}), kept once per run. Stages: "metadata" (METADATA_STATES), None
+    (paused or queued: WAITING_STATES; checking, moving, error: UNSETTLED, e.g. a full disk that
+    resume_errored waits out), "downloading" (any other state, stalled or not). The clock starts
+    again when it makes progress (over 1 MB), changes stage, has more to download than before (files
+    added), or wasn't seen for STALL_GAP (windarr or the client was down: nobody watched); a None
+    stage keeps it at zero. Returns whether the whole client looks stuck: two or more downloading
+    torrents, not one of them moving for STALL, and nothing in the client transferring a byte (a
+    lost connection, not dead releases). d["_stall_stuck"] caches it for the run."""
+    if "_stall_stuck" in d:
+        return d["_stall_stuck"]
     prog = st.setdefault("torrent_progress", {})
-    h, s = t["hash"].upper(), t.get("state") or ""
-    stage = "metadata" if s in settings.METADATA_STATES else \
-        None if s in settings.WAITING_STATES or s in settings.UNSETTLED or s == "error" else "downloading"
-    left = t.get("amount_left") or 0
-    p = prog.get(h)
-    # (more left than before: files were added to it, a new start)
-    if stage is None or p is None or p.get("stage") != stage or not p["left"] - 1e6 <= left <= p["left"]:
-        prog[h] = {"left": left, "moved": now, "stage": stage}
+    ts = torrents(A, d) or []
+    present = {t["hash"].upper() for t in ts}
+    for h in [h for h in prog if h not in present]:
+        prog.pop(h)
+    downloading, stalled = 0, 0
+    for t in ts:
+        h, s = t["hash"].upper(), t.get("state") or ""
+        if t.get("progress", 0) >= 1:
+            prog.pop(h, None)
+            continue
+        stage = "metadata" if s in settings.METADATA_STATES else \
+            None if s in settings.WAITING_STATES or s in settings.UNSETTLED else "downloading"
+        left, p = t.get("amount_left") or 0, prog.get(h)
+        if stage is None or p is None or p.get("stage") != stage or not p["left"] - 1e6 <= left <= p["left"] \
+                or now - p.get("seen", 0) > settings.STALL_GAP:
+            prog[h] = p = {"left": left, "moved": now, "stage": stage}
+        p["seen"] = now
+        if stage == "downloading":
+            downloading += 1
+            stalled += now - p["moved"] >= settings.STALL
+    quiet = not any((t.get("dlspeed") or 0) + (t.get("upspeed") or 0) for t in ts)
+    d["_stall_stuck"] = bool(settings.STALL) and downloading >= 2 and stalled == downloading and quiet
+    return d["_stall_stuck"]
+
+
+def stall_reason(p, limit, now):
+    """Why a torrent with progress clock `p` (stall_scan) counts as stalled: downloading with no
+    progress for `limit` seconds, or a magnet still fetching its file list after METADATA_STALL (or
+    `limit` if shorter). None when it isn't."""
+    if not p or p.get("stage") is None:
         return None
-    if stage == "metadata":
+    if p["stage"] == "metadata":
         limit = min(limit, settings.METADATA_STALL)
     if now - p["moved"] < limit:
         return None
     hours = round((now - p["moved"]) / 3600)
-    return f"still fetching its file list after {hours} h" if stage == "metadata" else f"no progress for {hours} h"
+    return f"still fetching its file list after {hours} h" if p["stage"] == "metadata" else f"no progress for {hours} h"
 
 
 def bad_torrents(A, d, st, dry, label, sids, mids):
@@ -727,11 +751,13 @@ def bad_torrents(A, d, st, dry, label, sids, mids):
     series `sids`, ghosts included; Radarr's for movies `mids`): removed with their files and
     blocklisted, so the same release isn't grabbed again, and their episodes or movie get another
     search (research_marks for episodes; a movie gets a new release lookup, then its search).
-    Fakes (BLOCK_FAKES, fake_reason) as soon as the file list is known; stalls (STALL, stall_reason)
-    after STALL, a download of several episodes (a pack) after PACK_STALL at least. A season pack
-    season_packs follows (st["packs"]) keeps its own stall check; a fake one is removed here and its
-    season waits for another pack (pack_gone). A young ghost is left for the next run. Each fake
-    counts for its episodes or movie (st["fakes"]): one push when one of them got FAKE_ALERT within
+    Fakes (BLOCK_FAKES, fake_reason) as soon as the file list is known; stalls (STALL, stall_scan)
+    after STALL, a download of several episodes (a pack) after PACK_STALL at least, but none while
+    the whole client looks stuck (a push once instead). A season pack season_packs follows
+    (st["packs"]) keeps its own stall check; a fake one is removed here, and a whole season whose
+    pack goes waits for another (pack_gone; its episodes keep their search marks). A young ghost is
+    left for the next run, and so is a download whose removal fails. Each fake counts for its
+    episodes or movie (st["fakes"]): one push when one of them got FAKE_ALERT within
     FAKE_ALERT_WINDOW, naming the indexers. Returns True when something was removed (its files go in
     the background: the window waits for the next run)."""
     if A.get("torrent") is None or not (settings.BLOCK_FAKES or settings.STALL):
@@ -741,11 +767,19 @@ def bad_torrents(A, d, st, dry, label, sids, mids):
         return False                    # unreachable: tried next run
     now = time.time()
     present = {t["hash"].upper(): t for t in ts}
-    for key in ("torrent_progress", "fakes_checked"):   # forget torrents the client no longer has
-        mem = st.setdefault(key, {})
-        for h in [h for h in mem if h not in present]:
-            mem.pop(h)
-    checked, fakes = st["fakes_checked"], st.setdefault("fakes", {})
+    checked = st.setdefault("fakes_checked", {})
+    for h in [h for h in checked if h not in present]:   # forget torrents the client no longer has
+        checked.pop(h)
+    stuck = stall_scan(A, d, st, now) if settings.STALL else False
+    if stuck and not st.get("stall_stuck_alerted"):
+        msg = (f"None of {A['torrent'].name}'s downloads has made progress for {settings.STALL // 3600} h, and "
+               f"nothing in it is transferring: is it connected? windarr doesn't remove them as stalled meanwhile.")
+        util.log(msg, dry)
+        if not dry:
+            util.notify(f"windarr: {A['torrent'].name} isn't downloading anything", msg)
+            st["stall_stuck_alerted"] = True
+    elif not stuck and settings.STALL:
+        st.pop("stall_stuck_alerted", None)
     followed = {(pk.get("dl") or "").upper() for pk in st.get("packs", {}).values() if pk.get("result") == "grabbed"}
     dls = {}                            # hash -> (app, its queue records)
     for app, recs in (("sonarr", d["queue"]), ("radarr", d["rqueue"])):
@@ -755,70 +789,82 @@ def bad_torrents(A, d, st, dry, label, sids, mids):
             if h in present and mine:
                 dls.setdefault(h, (app, []))[1].append(q)
     removed, alerts = [], []
-    for h, (app, recs) in dls.items():
-        t, q = present[h], recs[0]
-        if q.get("ghost") and q.get("young"):
-            continue                    # may be a grab Sonarr's queue doesn't show yet
-        kind = why = None
-        if settings.BLOCK_FAKES and h not in checked:
-            try:
-                why = fake_reason(A, d, t)
-                if why:
-                    kind = "fake"
-                elif torrent_files(A, d, t["hash"]):
-                    checked[h] = int(now)   # its files are known and fine: not looked at again
-            except (RuntimeError, util.Outage) as e:
-                util.log(f"{label}: can't read the files of {t.get('name', h)[:60]}, looking again next run: "
-                         f"{str(e)[:120]}", dry)
+    try:
+        for h, (app, recs) in dls.items():
+            t, q = present[h], recs[0]
+            if q.get("ghost") and q.get("young"):
+                continue                # may be a grab Sonarr's queue doesn't show yet
+            kind = why = None
+            if settings.BLOCK_FAKES and h not in checked:
+                try:
+                    why = fake_reason(A, d, t)
+                    if why:
+                        kind = "fake"
+                    elif torrent_files(A, d, t["hash"]):
+                        checked[h] = int(now)   # its files are known and fine: not looked at again
+                except (RuntimeError, util.Outage) as e:
+                    util.log(f"{label}: can't read the files of {t.get('name', h)[:60]}, looking again next run: "
+                             f"{str(e)[:120]}", dry)
+                    continue
+            if why is None and settings.STALL and not stuck and h not in followed:
+                eps = {r.get("episodeId") for r in recs if r.get("episodeId")}
+                limit = max(settings.STALL, settings.PACK_STALL) if len(eps) > 1 else settings.STALL
+                why = stall_reason(st["torrent_progress"].get(h), limit, now)
+                kind = "stalled" if why else None
+            if not why:
                 continue
-        if why is None and settings.STALL and t.get("progress", 0) < 1 and h not in followed:
-            eps = {r.get("episodeId") for r in recs if r.get("episodeId")}
-            why = stall_reason(st, t, max(settings.STALL, settings.PACK_STALL) if len(eps) > 1 else settings.STALL, now)
-            kind = "stalled" if why else None
-        if t.get("progress", 0) >= 1:
+            util.log(f"{label}: remove {kind} torrent {(q.get('title') or t.get('name') or h)[:70]} ({why}), "
+                     f"blocklisted so another release gets picked", dry)
+            if dry:
+                continue
+            try:
+                if app == "radarr":
+                    dequeue(A["radarr"], q["id"], blocklist=True)
+                    st.setdefault("movie_lookup", {}).pop(str(q.get("movieId")), None)   # looked up again, then searched
+                else:
+                    res = remove_download(A, d, q, label, blocklist=True)
+                    if res == RETRY:
+                        continue        # its blocklisting is tried again next run
+                    waiting = pack_gone(A, d, st, h, recs, kind)
+                    after_removal(A, d, st, q, recs, res, keep=waiting)
+            except RuntimeError as e:   # (e.g. imported or removed by hand meanwhile: the next run looks again)
+                util.log(f"{label}: removing it didn't work, looking again next run: {str(e)[:150]}", dry)
+                continue
+            removed.append(h)
             st["torrent_progress"].pop(h, None)
-        if not why:
-            continue
-        util.log(f"{label}: remove {kind} torrent {(q.get('title') or t.get('name') or h)[:70]} ({why}), "
-                 f"blocklisted so another release gets picked", dry)
-        if dry:
-            continue
-        if app == "radarr":
-            dequeue(A["radarr"], q["id"], blocklist=True)
-            st.setdefault("movie_lookup", {}).pop(str(q.get("movieId")), None)   # looked up again, then searched
-        else:
-            res = remove_download(A, d, q, label, blocklist=True)
-            if res == RETRY:
-                continue                # its blocklisting is tried again next run
-            if q.get("ghost"):
-                st.setdefault("ghosts_done", {})[h] = int(now)
-                st.setdefault("ghosts", {}).pop(h, None)
-            eids = [r["episodeId"] for r in recs if r.get("episodeId")]
-            mon = {e for e in eids if (apps.ep_map(A, d, q["seriesId"]).get(e) or {}).get("monitored")}
-            research_marks(st, eids, res, mon)
-            pack_gone(A, d, st, h, recs, kind)
-        removed.append(h)
-        st["torrent_progress"].pop(h, None)
-        if kind == "fake":
-            alerts += count_fake(A, d, st, app, recs, q.get("indexer") or "an unknown indexer", now)
-    if removed:
-        gone = set(removed)
-        d["queue"][:] = [q for q in d["queue"] if (q.get("downloadId") or "").upper() not in gone]
-        d["rqueue"][:] = [q for q in d["rqueue"] if (q.get("downloadId") or "").upper() not in gone]
-        d["_torrents"] = [t for t in d["_torrents"] if t["hash"].upper() not in gone]
-    for k in list(fakes):
-        fakes[k] = [x for x in fakes[k] if now - x[0] < settings.FAKE_ALERT_WINDOW]
-        if not fakes[k]:
-            fakes.pop(k)
-    alerted = st.setdefault("fakes_alerted", {})
-    for k in [k for k, ts_ in alerted.items() if now - ts_ > settings.FAKE_ALERT_WINDOW]:
-        alerted.pop(k)
-    if alerts:
-        msg = "\n".join(alerts) + ("\nwindarr removed and blocklisted each one. If they keep coming from one "
-                                   "indexer, turn it off in Prowlarr.")
-        util.log(f"{label}: {msg}")
-        util.notify("windarr: fake releases keep coming", msg)
+            if kind == "fake":
+                alerts += count_fake(A, d, st, app, recs, q.get("indexer") or "an unknown indexer", now)
+    finally:
+        if removed:
+            gone = set(removed)
+            d["queue"][:] = [q for q in d["queue"] if (q.get("downloadId") or "").upper() not in gone]
+            d["rqueue"][:] = [q for q in d["rqueue"] if (q.get("downloadId") or "").upper() not in gone]
+            d["_torrents"] = [t for t in d["_torrents"] if t["hash"].upper() not in gone]
+        fakes, alerted = st.setdefault("fakes", {}), st.setdefault("fakes_alerted", {})
+        for k in list(fakes):
+            fakes[k] = [x for x in fakes[k] if now - x[0] < settings.FAKE_ALERT_WINDOW]
+            if not fakes[k]:
+                fakes.pop(k)
+        for k in [k for k, ts_ in alerted.items() if now - ts_ > settings.FAKE_ALERT_WINDOW]:
+            alerted.pop(k)
+        if alerts:
+            msg = "\n".join(alerts) + ("\nwindarr removed and blocklisted each one. If they keep coming from one "
+                                       "indexer, turn it off in Prowlarr.")
+            util.log(f"{label}: {msg}")
+            util.notify("windarr: fake releases keep coming", msg)
     return bool(removed)
+
+
+def after_removal(A, d, st, q, recs, res, keep=frozenset()):
+    """After a Sonarr download was removed and blocklisted (remove_download's result `res`): a
+    ghost is remembered as done, and its episodes get searched again (research_marks), except the
+    ones in `keep` (a whole season's, which wait for their pack: never searched one by one)."""
+    if q.get("ghost"):
+        st.setdefault("ghosts_done", {})[q["downloadId"]] = int(time.time())
+        st.setdefault("ghosts", {}).pop(q["downloadId"], None)
+    eids = [r["episodeId"] for r in recs if r.get("episodeId") and r["episodeId"] not in keep]
+    mon = {e["id"] for e in apps.episodes(A, d, q["seriesId"]) if e.get("monitored")}
+    research_marks(st, eids, res, mon)
 
 
 def count_fake(A, d, st, app, recs, indexer, now):
@@ -852,11 +898,18 @@ def count_fake(A, d, st, app, recs, indexer, now):
             + ", ".join(f"{ix} ({c})" for ix, c in by.most_common())]
 
 
+def whole_waits(whole, key, now):
+    """A whole season (st["whole_seasons"]) whose pack went (stalled, lost, fake): it waits for
+    another one, from now."""
+    if key in whole:
+        whole[key].update(grabbed=None, since=now, alerted=False)
+
+
 def pack_gone(A, d, st, h, recs, why):
-    """A download of several episodes was removed (bad_torrents): a season pack season_packs grabbed
-    (st["packs"], by its download, or not linked to it yet) gets `why` as its result and may be
-    looked up again; a whole season it was the pack of waits for another one (as after a stall in
-    season_packs)."""
+    """A Sonarr download was removed (bad_torrents): a season pack season_packs grabbed (st["packs"],
+    by its download, or not linked to it yet) gets `why` as its result and may be looked up again;
+    a whole season it was the pack of waits for another one (as after a stall in season_packs).
+    Returns the episode ids of those whole seasons (they keep their search marks)."""
     eps = apps.ep_map(A, d, recs[0].get("seriesId"))
     per_season = {}
     for r in recs:
@@ -864,7 +917,7 @@ def pack_gone(A, d, st, h, recs, why):
         if e:
             per_season.setdefault(f"{r['seriesId']}:{e['seasonNumber']}", set()).add(e["id"])
     packs, whole = st.get("packs", {}), st.get("whole_seasons", {})
-    now = time.time()
+    now, waiting = time.time(), set()
     for key, ids in per_season.items():
         pk = packs.get(key) or {}
         dl = (pk.get("dl") or "").upper()
@@ -872,7 +925,10 @@ def pack_gone(A, d, st, h, recs, why):
         if ours:
             packs[key] = {"ts": 0, "result": why, "pinged": pk.get("pinged")}
         if key in whole and whole[key].get("grabbed") and (ours or len(ids) > 1):
-            whole[key].update(grabbed=None, since=now, alerted=False)
+            whole_waits(whole, key, now)
+            sid, n = (int(x) for x in key.split(":"))
+            waiting |= {e["id"] for e in eps.values() if e["seasonNumber"] == n}
+    return waiting
 
 
 def resume_errored(A, d, st, vol, free, dry, label, categories):

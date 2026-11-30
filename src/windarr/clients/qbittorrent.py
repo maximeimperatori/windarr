@@ -80,7 +80,7 @@ class QBittorrent:
     setup check of its category folders.
     Another torrent client's adapter has the same methods and gives torrents in the same shape:
     qBittorrent's /torrents/info fields (hash, name, category, state, progress, content_path,
-    save_path, download_path, completion_on, added_on, size, amount_left), its states ("error",
+    save_path, download_path, completion_on, added_on, size, amount_left, dlspeed, upspeed), its states ("error",
     UNSETTLED for ones that can't be judged now, WAITING_STATES for paused or queued ones,
     METADATA_STATES for a magnet fetching its file list; any other unfinished state counts as
     downloading), and files as /torrents/files (name relative to save_path, size, priority: 0 = not

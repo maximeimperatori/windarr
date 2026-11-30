@@ -3178,12 +3178,18 @@ def t_bad(aw, ver):
               and len(st["fakes"]["ep:101"]) == 1 and not pushes and "fake" in out,
               f"{err!r} res={res} dels={dels} st={st} pushes={pushes}\n{out}")
 
-        # only archives and a text file: no video at all
-        A, d, st = env([tor(2)], {H(2): [{"name": "x/Show.S01E02.rar", "size": 1e9},
-                                          {"name": "x/password.txt", "size": 10}]}, [sq(2, 2, 102)])
+        # a password .txt, an .nfo and a cover: no video at all
+        A, d, st = env([tor(2)], {H(2): [{"name": "x/password.txt", "size": 10}, {"name": "x/Show.S01E02.nfo",
+                                          "size": 1e3}, {"name": "x/cover.jpg", "size": 1e5}]}, [sq(2, 2, 102)])
         res, err, out, dels = run(A, d, st)
-        check(ver, "bad torrents: a torrent with no video file (archives, a password .txt) is a fake",
+        check(ver, "bad torrents: a torrent with no video file (a password .txt) is a fake",
               err is None and res and "/queue/2" in dels and "no video file" in out, f"{err!r} {dels}\n{out}")
+        # a scene release packed as .rar/.r00: an unpacker may extract it, so it's kept
+        A, d, st = env([tor(2)], {H(2): [{"name": "x/show.s01e02.rar", "size": 5e8}, {"name": "x/show.s01e02.r00",
+                                          "size": 5e8}, {"name": "x/show.s01e02.nfo", "size": 1e3}]}, [sq(2, 2, 102)])
+        res, err, out, dels = run(A, d, st)
+        check(ver, "bad torrents: a release packed as .rar/.r00 isn't a fake (an unpacker may extract it)",
+              err is None and not res and not dels, f"{err!r} {dels}\n{out}")
 
         # a real release (a video, an .nfo, a sample) and an ISO: kept; once judged fine, its files
         # aren't fetched again
@@ -3241,15 +3247,64 @@ def t_bad(aw, ver):
               f"pack 25 h: {r_pack25[3]}, 73 h: {r_pack73[3]}, followed: {r_followed[3]}\n{r_pack73[2]}")
 
         # a fake season pack season_packs grabbed for a whole season: removed here; the pack's result is
-        # "fake" (looked up again) and the whole season waits for another pack
+        # "fake" (looked up again) and the whole season waits for another pack, its episodes keeping
+        # their search marks (never searched one by one)
         st = {"packs": {"10:1": {"result": "grabbed", "dl": H(7), "sid": 10, "title": "Pack", "ts": now}},
-              "whole_seasons": {"10:1": {"grabbed": now - 100, "size": 2e9, "since": now - 1000}}}
+              "whole_seasons": {"10:1": {"grabbed": now - 100, "size": 2e9, "since": now - 1000}},
+              "searched": {"101": now, "102": now}}
         A, d, st = env([tor(7)], {H(7): exe}, [sq(7, 7, 101), sq(8, 7, 102)], st=st)
         res, err, out, dels = run(A, d, st)
-        check(ver, "bad torrents: a fake whole-season pack is removed; the season waits for another pack",
+        check(ver, "bad torrents: a fake whole-season pack is removed; the season waits for another pack, its "
+              "episodes keep their search marks",
               err is None and res and "/queue/7" in dels and st["packs"]["10:1"]["result"] == "fake"
-              and st["packs"]["10:1"]["ts"] == 0 and not st["whole_seasons"]["10:1"]["grabbed"],
-              f"{err!r} {dels} {st}\n{out}")
+              and st["packs"]["10:1"]["ts"] == 0 and not st["whole_seasons"]["10:1"]["grabbed"]
+              and set(st["searched"]) == {"101", "102"}, f"{err!r} {dels} {st}\n{out}")
+
+        # nobody watched (windarr or the client down): the clock starts again rather than everything
+        # looking stalled at once
+        A, d, st = env([tor(6, state="stalledDL")], {H(6): good}, [sq(6, 6, 101)])
+        run(A, d, st)
+        st["torrent_progress"][H(6)].update(moved=now - 30 * 3600, seen=now - 2 * 3600)
+        A, d, _ = env([tor(6, state="stalledDL")], {H(6): good}, [sq(6, 6, 101)])
+        res_gap, err_gap, out_gap, dels_gap = run(A, d, st)
+
+        # the whole client stuck (two downloads stalled and nothing transferring: a lost connection):
+        # nothing removed, one push; with a seeding torrent uploading, the stalled ones go
+        def two_stalled(seeding):
+            pushes.clear()
+            ts = [tor(14, state="stalledDL"), tor(15, state="stalledDL")]
+            extra = [dict(tor(16, state="uploading", progress=1, left=0), upspeed=50000)] if seeding else []
+            files = {H(14): good, H(15): good, H(16): good}
+            A, d, st = env(ts + extra, files, [sq(14, 14, 101), sq(15, 15, 102)])
+            run(A, d, st)
+            for h in (H(14), H(15)):
+                st["torrent_progress"][h]["moved"] = now - 25 * 3600
+            outs = []
+            for _ in range(2):
+                A, d, _ = env(ts + extra, files, [sq(14, 14, 101), sq(15, 15, 102)])
+                res, err, out, dels = run(A, d, st)
+                outs.append((res, err, dels))
+            return outs, list(pushes)
+        stuck_runs, stuck_push = two_stalled(False)
+        live_runs, live_push = two_stalled(True)
+        check(ver, "bad torrents: a 24 h gap in watching restarts the clock; a stuck client (all stalled, nothing "
+              "transferring) removes nothing and pushes once",
+              err_gap is None and not dels_gap and all(not r[0] and r[1] is None and not r[2] for r in stuck_runs)
+              and len(stuck_push) == 1 and "connected" in stuck_push[0][1]
+              and live_runs[0][0] and {"/queue/14", "/queue/15"} <= set(live_runs[0][2]) and not live_push,
+              f"gap: {dels_gap} {out_gap}\nstuck: {stuck_runs} {stuck_push}\nlive: {live_runs} {live_push}")
+
+        # a removal that fails (imported or removed by hand meanwhile): logged, looked at again next run,
+        # the other downloads still handled
+        A, d, st = env([tor(1), tor(2)], {H(1): exe, H(2): exe}, [sq(1, 1, 101), sq(2, 2, 102)])
+
+        def gone(p, b, f):
+            raise RuntimeError("Sonarr DELETE /queue/1: HTTP 404")
+        A["sonarr"].routes[("DELETE", "/queue/1")] = gone
+        res, err, out, dels = run(A, d, st)
+        check(ver, "bad torrents: a removal that fails is logged and retried next run; the others still go",
+              err is None and res and "/queue/2" in dels and [q["id"] for q in d["queue"]] == [1]
+              and "didn't work" in out and "ep:101" not in st["fakes"], f"{err!r} {dels} {d['queue']}\n{out}")
 
         # a ghost: its grab marked failed in Sonarr (blocklist), removed through qBittorrent; Sonarr
         # searches its monitored episode itself (Redownload Failed on): marked searched. A young one waits
@@ -3347,7 +3402,7 @@ def t_bad(aw, ver):
             try:
                 for body in ('[downloads]\nfake_extensions = ["EXE", ".lnk"]\nstall_hours = 12\nblock_fakes = true\n',
                              '', '[downloads]\nfake_extensions = ["exe", "mkv"]\n', '[downloads]\nstall_hours = -1\n',
-                             '[downloads]\nstall_hour = 12\n'):
+                             '[downloads]\nstall_hour = 12\n', '[downloads]\nfake_extensions = [" "]\n'):
                     with open(path, "w") as f:
                         f.write(head + body)
                     err = run_quiet(aw.real_load_config, path)[1]
@@ -3361,7 +3416,8 @@ def t_bad(aw, ver):
                   and got[1][0] is None and got[1][2] == 24 * 3600 and got[1][3] is False and ".exe" in got[1][1]
                   and isinstance(got[2][0], aw.ConfigError) and ".mkv" in str(got[2][0])
                   and isinstance(got[3][0], aw.ConfigError) and "stall_hours" in str(got[3][0])
-                  and isinstance(got[4][0], aw.ConfigError) and "stall_hour" in str(got[4][0]), f"{got}")
+                  and isinstance(got[4][0], aw.ConfigError) and "stall_hour" in str(got[4][0])
+                  and isinstance(got[5][0], aw.ConfigError) and "fake_extensions" in str(got[5][0]), f"{got}")
     finally:
         aw.BLOCK_FAKES, aw.STALL, aw.FAKE_EXT = saved
         aw.notify = lambda title, body, urgent=False: None

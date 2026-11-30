@@ -73,6 +73,8 @@ PACK_RETRY = 7 * 86400         # look for a season pack again this often while e
 PACK_STALL = 3 * 86400         # a grabbed pack with no progress this long is removed and blocklisted
 METADATA_STALL = 6 * 3600      # a queued magnet still fetching its file list this long counts as stalled
                                # (STALL if that's shorter)
+STALL_GAP = 3600               # a torrent not seen this long (windarr or the client down): its stall clock
+                               # starts again
 FAKE_ALERT = 3                 # a push once one episode or movie got this many fake releases...
 FAKE_ALERT_WINDOW = 7 * 86400  # ...within this long (and at most once in this long)
 WAITING_STATES = ("pausedDL", "stoppedDL", "queuedDL")   # torrents nobody expects progress from (qBittorrent's)
@@ -97,6 +99,8 @@ MEDIA_EXT = (".mkv", ".mp4", ".m4v", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".w
 # other video formats: never counted as library files, but a torrent holding one isn't a fake ("no video")
 OTHER_VIDEO_EXT = (".iso", ".img", ".vob", ".ifo", ".rmvb", ".rm", ".3gp", ".ogv", ".m2v", ".asf", ".dv",
                    ".wtv", ".dvr-ms", ".nrg")
+ARCHIVE_RE = re.compile(r"\.(rar|r\d\d|zip|7z|\d{3})$", re.I)   # archives: an unpacker may extract them, so
+                                                                # a torrent of them isn't a fake ("no video")
 # a Sample folder, or "sample" right before the extension: sample.mkv, x-sample.mkv, sample1.mkv. Kept
 # narrow on purpose: a missed sample only costs the quick "every video file linked" check (the
 # episode check decides then), but an episode taken for a sample ("Sample Size.mkv", "The.Sample.
@@ -251,7 +255,8 @@ def load_config(path):
                              "whole_season_packs", "whole_season_alert_days", "free_packs_early"))
     dsec = section("downloads", ("block_fakes", "fake_extensions", "stall_hours"))
     fake_ext = dsec.get("fake_extensions", D["FAKE_EXT"])
-    if not isinstance(fake_ext, (list, tuple)) or any(not isinstance(x, str) or not x.strip(".") for x in fake_ext):
+    if not isinstance(fake_ext, (list, tuple)) or any(not isinstance(x, str) or not x.strip().lstrip(".")
+                                                       for x in fake_ext):
         raise ConfigError(f'{path}: [downloads] fake_extensions must be a list of extensions, e.g. ["exe", "lnk"]')
     fake_ext = tuple(sorted({"." + x.strip().lower().lstrip(".") for x in fake_ext}))
     video = [x for x in fake_ext if x in MEDIA_EXT]

@@ -355,8 +355,7 @@ def season_packs(A, st, dry, label, ctx):
             if not pk.get("dl"):
                 if now - pk["ts"] > 3600:     # never showed up
                     pk["result"] = "lost"
-                    if key in whole:                # waits for a pack again
-                        whole[key].update(grabbed=None, since=now, alerted=False)
+                    downloads.whole_waits(whole, key, now)   # waits for a pack again
                 continue
             pk["moved"] = now
         recs = by_dl.get(pk["dl"])
@@ -378,8 +377,7 @@ def season_packs(A, st, dry, label, ctx):
             if not dry:
                 downloads.dequeue(S, q["id"], blocklist=True)
                 packs[key] = {"ts": 0, "result": "stalled", "pinged": pk.get("pinged")}
-                if key in whole:                    # waits for another pack
-                    whole[key].update(grabbed=None, since=now, alerted=False)
+                downloads.whole_waits(whole, key, now)   # waits for another pack
             return
     if not settings.PACK_AFTER:
         return
@@ -558,7 +556,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
         return True
     # fakes and stalled torrents: removed and blocklisted. Their files go in the background, so this
     # user's window waits for the next run, with real numbers (their episodes get searched then)
-    if downloads.bad_torrents(A, d, st, dry, label, {s["id"] for s in mine}, {m["id"] for m in movies}) and not dry:
+    if downloads.bad_torrents(A, d, st, dry, label, {s["id"] for s in mine}, {m["id"] for m in movies}):
         return True
     cats = st.get("arr_categories")
     cats = None if cats is None else set(cats)

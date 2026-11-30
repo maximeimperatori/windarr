@@ -106,8 +106,10 @@ def gather(A, st):
     # doesn't show it) must trigger a full run too
     vols = tuple(c["volume"] for c in settings.USERS.values())
     ts = downloads.torrents(A, d)
+    # (and a magnet getting its file list: a fake shows then, bad_torrents)
     d["torrents_fp"] = None if ts is None else sorted(
-        [t["hash"], t.get("progress", 0) >= 1] for t in ts if (t.get("content_path") or "").startswith(vols))
+        [t["hash"], t.get("progress", 0) >= 1, t.get("state") in settings.METADATA_STATES]
+        for t in ts if (t.get("content_path") or "").startswith(vols))
     # remember played files: once Media Cleaner deletes one, Jellyfin no longer lists it, and a
     # vanished file only counts as watched if its user played it (re-stamped at most daily, so the
     # state file doesn't change every run)
