@@ -1,8 +1,9 @@
-"""Downloads: queues and history, cleanup, re-grabs Sonarr/Radarr won't import, imports they refuse for free space, in-flight space, downloads in the wrong place."""
+"""Downloads: queues and history, cleanup, re-grabs Sonarr/Radarr won't import, imports they refuse for free space, fakes and stalled torrents, in-flight space, downloads in the wrong place."""
 
 import os
 import shutil
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from . import settings, util, apps
 
@@ -525,6 +526,7 @@ def add_ghost_downloads(A, d, st, vol, mine):
                 "episodeId": r["episodeId"], "size": t.get("size") or 0, "sizeleft": t.get("amount_left") or 0,
                 "title": t["name"], "protocol": "torrent", "status": "ghost", "grabId": grabs[0]["id"],
                 "releaseSource": (grabs[0].get("data") or {}).get("releaseSource"),
+                "indexer": (grabs[0].get("data") or {}).get("indexer"),
                 "grabbedAt": (util.parse_ts(grabs[-1].get("date")) or datetime.now(timezone.utc)).timestamp(),
                 "young": now - (t.get("added_on") or 0) < settings.GHOST_MIN_AGE,
                 "trackedDownloadState": "ghost", "outputPath": t.get("content_path")})
@@ -676,6 +678,201 @@ def give_up_ghost(A, d, st, q, recs, dry, label):
     eids = [r.get("episodeId") for r in recs if r.get("episodeId")]
     mon = {e["id"] for e in apps.episodes(A, d, q["seriesId"]) if e.get("monitored")}
     research_marks(st, eids, res, mon)
+
+
+def fake_reason(A, d, t):
+    """Why torrent `t` is a fake, from its file list: a file with an executable extension (FAKE_EXT:
+    a fake dressed up as an episode, "Show.S01E01.1080p.mkv.exe"), or nothing Sonarr/Radarr would
+    import (only archives, a password .txt, a sample). None when it looks fine, or while its file
+    list isn't known yet (a magnet fetching it)."""
+    files = torrent_files(A, d, t["hash"])
+    if not files:
+        return None
+    bad = [f["name"] for f in files if f["name"].lower().endswith(settings.FAKE_EXT)]
+    if bad:
+        return f"holds {os.path.basename(bad[0])[:60]}"
+    largest = max((f.get("size") or 0 for f in files if f["name"].lower().endswith(settings.MEDIA_EXT)), default=0)
+    if not any(is_media(f["name"], f.get("size"), largest) or f["name"].lower().endswith(settings.OTHER_VIDEO_EXT)
+               for f in files):
+        return "has no video file"
+    return None
+
+
+def stall_reason(st, t, limit, now):
+    """Why torrent `t` counts as stalled: downloading (stalled or not: qBittorrent's states) with
+    less than 1 MB of progress for `limit` seconds, or a magnet still fetching its file list after
+    METADATA_STALL (or `limit` if shorter). The clock (st["torrent_progress"]) starts again whenever
+    it makes progress or changes stage; paused or queued (WAITING_STATES), checking, moving and
+    error (a full disk: resume_errored) keep it at zero. None when it isn't stalled."""
+    prog = st.setdefault("torrent_progress", {})
+    h, s = t["hash"].upper(), t.get("state") or ""
+    stage = "metadata" if s in settings.METADATA_STATES else \
+        None if s in settings.WAITING_STATES or s in settings.UNSETTLED or s == "error" else "downloading"
+    left = t.get("amount_left") or 0
+    p = prog.get(h)
+    # (more left than before: files were added to it, a new start)
+    if stage is None or p is None or p.get("stage") != stage or not p["left"] - 1e6 <= left <= p["left"]:
+        prog[h] = {"left": left, "moved": now, "stage": stage}
+        return None
+    if stage == "metadata":
+        limit = min(limit, settings.METADATA_STALL)
+    if now - p["moved"] < limit:
+        return None
+    hours = round((now - p["moved"]) / 3600)
+    return f"still fetching its file list after {hours} h" if stage == "metadata" else f"no progress for {hours} h"
+
+
+def bad_torrents(A, d, st, dry, label, sids, mids):
+    """Fakes and stalled downloads among the torrents queued for this user's titles (Sonarr's for
+    series `sids`, ghosts included; Radarr's for movies `mids`): removed with their files and
+    blocklisted, so the same release isn't grabbed again, and their episodes or movie get another
+    search (research_marks for episodes; a movie gets a new release lookup, then its search).
+    Fakes (BLOCK_FAKES, fake_reason) as soon as the file list is known; stalls (STALL, stall_reason)
+    after STALL, a download of several episodes (a pack) after PACK_STALL at least. A season pack
+    season_packs follows (st["packs"]) keeps its own stall check; a fake one is removed here and its
+    season waits for another pack (pack_gone). A young ghost is left for the next run. Each fake
+    counts for its episodes or movie (st["fakes"]): one push when one of them got FAKE_ALERT within
+    FAKE_ALERT_WINDOW, naming the indexers. Returns True when something was removed (its files go in
+    the background: the window waits for the next run)."""
+    if A.get("torrent") is None or not (settings.BLOCK_FAKES or settings.STALL):
+        return False
+    ts = torrents(A, d)
+    if ts is None:
+        return False                    # unreachable: tried next run
+    now = time.time()
+    present = {t["hash"].upper(): t for t in ts}
+    for key in ("torrent_progress", "fakes_checked"):   # forget torrents the client no longer has
+        mem = st.setdefault(key, {})
+        for h in [h for h in mem if h not in present]:
+            mem.pop(h)
+    checked, fakes = st["fakes_checked"], st.setdefault("fakes", {})
+    followed = {(pk.get("dl") or "").upper() for pk in st.get("packs", {}).values() if pk.get("result") == "grabbed"}
+    dls = {}                            # hash -> (app, its queue records)
+    for app, recs in (("sonarr", d["queue"]), ("radarr", d["rqueue"])):
+        for q in recs:
+            h = (q.get("downloadId") or "").upper()
+            mine = q.get("seriesId") in sids if app == "sonarr" else q.get("movieId") in mids
+            if h in present and mine:
+                dls.setdefault(h, (app, []))[1].append(q)
+    removed, alerts = [], []
+    for h, (app, recs) in dls.items():
+        t, q = present[h], recs[0]
+        if q.get("ghost") and q.get("young"):
+            continue                    # may be a grab Sonarr's queue doesn't show yet
+        kind = why = None
+        if settings.BLOCK_FAKES and h not in checked:
+            try:
+                why = fake_reason(A, d, t)
+                if why:
+                    kind = "fake"
+                elif torrent_files(A, d, t["hash"]):
+                    checked[h] = int(now)   # its files are known and fine: not looked at again
+            except (RuntimeError, util.Outage) as e:
+                util.log(f"{label}: can't read the files of {t.get('name', h)[:60]}, looking again next run: "
+                         f"{str(e)[:120]}", dry)
+                continue
+        if why is None and settings.STALL and t.get("progress", 0) < 1 and h not in followed:
+            eps = {r.get("episodeId") for r in recs if r.get("episodeId")}
+            why = stall_reason(st, t, max(settings.STALL, settings.PACK_STALL) if len(eps) > 1 else settings.STALL, now)
+            kind = "stalled" if why else None
+        if t.get("progress", 0) >= 1:
+            st["torrent_progress"].pop(h, None)
+        if not why:
+            continue
+        util.log(f"{label}: remove {kind} torrent {(q.get('title') or t.get('name') or h)[:70]} ({why}), "
+                 f"blocklisted so another release gets picked", dry)
+        if dry:
+            continue
+        if app == "radarr":
+            dequeue(A["radarr"], q["id"], blocklist=True)
+            st.setdefault("movie_lookup", {}).pop(str(q.get("movieId")), None)   # looked up again, then searched
+        else:
+            res = remove_download(A, d, q, label, blocklist=True)
+            if res == RETRY:
+                continue                # its blocklisting is tried again next run
+            if q.get("ghost"):
+                st.setdefault("ghosts_done", {})[h] = int(now)
+                st.setdefault("ghosts", {}).pop(h, None)
+            eids = [r["episodeId"] for r in recs if r.get("episodeId")]
+            mon = {e for e in eids if (apps.ep_map(A, d, q["seriesId"]).get(e) or {}).get("monitored")}
+            research_marks(st, eids, res, mon)
+            pack_gone(A, d, st, h, recs, kind)
+        removed.append(h)
+        st["torrent_progress"].pop(h, None)
+        if kind == "fake":
+            alerts += count_fake(A, d, st, app, recs, q.get("indexer") or "an unknown indexer", now)
+    if removed:
+        gone = set(removed)
+        d["queue"][:] = [q for q in d["queue"] if (q.get("downloadId") or "").upper() not in gone]
+        d["rqueue"][:] = [q for q in d["rqueue"] if (q.get("downloadId") or "").upper() not in gone]
+        d["_torrents"] = [t for t in d["_torrents"] if t["hash"].upper() not in gone]
+    for k in list(fakes):
+        fakes[k] = [x for x in fakes[k] if now - x[0] < settings.FAKE_ALERT_WINDOW]
+        if not fakes[k]:
+            fakes.pop(k)
+    alerted = st.setdefault("fakes_alerted", {})
+    for k in [k for k, ts_ in alerted.items() if now - ts_ > settings.FAKE_ALERT_WINDOW]:
+        alerted.pop(k)
+    if alerts:
+        msg = "\n".join(alerts) + ("\nwindarr removed and blocklisted each one. If they keep coming from one "
+                                   "indexer, turn it off in Prowlarr.")
+        util.log(f"{label}: {msg}")
+        util.notify("windarr: fake releases keep coming", msg)
+    return bool(removed)
+
+
+def count_fake(A, d, st, app, recs, indexer, now):
+    """Count a fake for the episodes or movie of its download (st["fakes"]: {"ep:<id>"|"movie:<id>":
+    [[when, indexer], ...]}). Returns a line for the push for the ones that got FAKE_ALERT within
+    FAKE_ALERT_WINDOW and weren't pushed in that time (st["fakes_alerted"])."""
+    fakes, alerted = st.setdefault("fakes", {}), st.setdefault("fakes_alerted", {})
+    keys = [f"movie:{recs[0].get('movieId')}"] if app == "radarr" else \
+        sorted({f"ep:{r['episodeId']}" for r in recs if r.get("episodeId")})
+    due = []
+    for k in keys:
+        hits = [x for x in fakes.get(k, []) if now - x[0] < settings.FAKE_ALERT_WINDOW] + [[int(now), indexer]]
+        fakes[k] = hits
+        if len(hits) >= settings.FAKE_ALERT and k not in alerted:
+            alerted[k] = int(now)
+            due.append((k, hits))
+    if not due:
+        return []
+    if app == "radarr":
+        m = next((m for m in d["movies"] if m["id"] == recs[0].get("movieId")), {})
+        what = f"{m.get('title') or recs[0].get('title')} ({m.get('year')})"
+    else:
+        sid = recs[0]["seriesId"]
+        title = next((s["title"] for s in d["series"] if s["id"] == sid), str(sid))
+        eps = apps.ep_map(A, d, sid)
+        nums = [(eps[i]["seasonNumber"], eps[i]["episodeNumber"]) for i in (int(k[3:]) for k, _ in due) if i in eps]
+        what = f"{title} {util.ep_label(nums)}"
+    n = max(len(hits) for _, hits in due)
+    by = Counter(ix for _, ix in due[0][1])         # (a pack's episodes share their fakes)
+    return [f"{what}: {n} fake releases in {settings.FAKE_ALERT_WINDOW // 86400} days, from "
+            + ", ".join(f"{ix} ({c})" for ix, c in by.most_common())]
+
+
+def pack_gone(A, d, st, h, recs, why):
+    """A download of several episodes was removed (bad_torrents): a season pack season_packs grabbed
+    (st["packs"], by its download, or not linked to it yet) gets `why` as its result and may be
+    looked up again; a whole season it was the pack of waits for another one (as after a stall in
+    season_packs)."""
+    eps = apps.ep_map(A, d, recs[0].get("seriesId"))
+    per_season = {}
+    for r in recs:
+        e = eps.get(r.get("episodeId"))
+        if e:
+            per_season.setdefault(f"{r['seriesId']}:{e['seasonNumber']}", set()).add(e["id"])
+    packs, whole = st.get("packs", {}), st.get("whole_seasons", {})
+    now = time.time()
+    for key, ids in per_season.items():
+        pk = packs.get(key) or {}
+        dl = (pk.get("dl") or "").upper()
+        ours = pk.get("result") == "grabbed" and (dl == h or (not dl and len(ids) > 1))   # (not linked yet)
+        if ours:
+            packs[key] = {"ts": 0, "result": why, "pinged": pk.get("pinged")}
+        if key in whole and whole[key].get("grabbed") and (ours or len(ids) > 1):
+            whole[key].update(grabbed=None, since=now, alerted=False)
 
 
 def resume_errored(A, d, st, vol, free, dry, label, categories):

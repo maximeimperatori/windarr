@@ -57,6 +57,18 @@ requested, as long as they fit. As you watch, the next episodes come in.
   Sonarr. It never deletes one whose space wouldn't come back, because a seeding torrent still
   holds the same file. It removes queued downloads that fall outside the window, with their
   files. With qBittorrent, it removes finished torrents once their library copy is gone.
+- **Fakes and stalled torrents.** With qBittorrent, a queued torrent is removed with its files
+  and blocklisted, so another release gets picked and searched for, when:
+  - it's a fake: as soon as its file list is known, it holds an executable (`.exe`, `.lnk`,
+    `.scr`, ...) or no video at all (only archives, a password `.txt`). That's before most of it
+    has downloaded.
+  - it has stalled: it made no progress for 24 hours, or a magnet couldn't fetch its file list
+    in 6 hours. A pack gets 3 days. Paused and queued torrents, and torrents waiting for room
+    after a full disk, aren't stalled.
+
+  Only the titles in a user's space. You get a push when one episode or movie gets 3 fakes in
+  a week, with the indexers they came from: that's when an indexer should go. Set it up under
+  `[downloads]` (`block_fakes`, `fake_extensions`, `stall_hours`).
 - **Dropped shows.** If someone deletes everything a show has on disk while some of it is still
   unwatched, windarr treats the show as dropped and fetches nothing more of it. A new Seerr
   request for it by that user undoes that, and so does `windarr --undrop TITLE`.
@@ -307,6 +319,7 @@ windarr pushes only when something needs a look, and each problem once:
 - episodes that can't be found, with no usable season pack, or none that fits in the user's
   space
 - a whole season that has waited 14 days for its season pack
+- an episode or movie that got 3 fake releases in a week (with the indexers they came from)
 - the drive in `[shared_volume]` running low on space
 - a plugin that can't be used
 - lookups for leftover downloads failing for a while
@@ -333,6 +346,7 @@ downloads from their queues. An adapter adds what only the client itself can do:
     push 3 hours after it finished, and removes it 3 days after the grab unless you imported it
     with Radarr's Manual Import.
   - resumes torrents stuck after a full disk
+  - removes and blocklists fakes and stalled torrents (see `[downloads]` in the config)
   - measures in-flight downloads exactly
   - checks its category folders ahead of time
 
@@ -405,7 +419,7 @@ The code is in [`src/windarr/`](https://gitlab.com/mimperatori/windarr/-/blob/ma
 | `apps.py` | connecting to Sonarr, Radarr, Seerr and Jellyfin, and what a run reads from them |
 | `titles.py` | Seerr requests and seasons, shared titles, pruning empty titles |
 | `window.py` | the windows: each user's next episodes, dropped shows, season packs, the report |
-| `downloads.py` | queues and history, cleanup, re-grabs, imports refused for free space |
+| `downloads.py` | queues and history, cleanup, re-grabs, imports refused for free space, fakes and stalls |
 | `checks.py` | the hourly setup check |
 | `clients/` | the download client adapters |
 | `notifiers/` | where pushes go (ntfy built in) |

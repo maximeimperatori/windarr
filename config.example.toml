@@ -84,6 +84,17 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
                                   # others keep their library copy, and each frees its space as soon as it's
                                   # deleted. false: it seeds until every one is gone, and holds their space
 
+# Queued torrents that go bad (with the torrent client adapter, for the titles in a user's space):
+# removed with their files and blocklisted, so another release gets picked and searched for. A push
+# when one episode or movie gets 3 fakes in a week, naming the indexers.
+# [downloads]
+# block_fakes = true              # a fake: once its file list is known, it holds an executable, or no video
+# fake_extensions = ["exe", "lnk", "scr", "bat", "cmd", "com", "msi", "pif", "vbs", "js", "jar", "ps1", "hta",
+#                    "wsf", "apk"]   # what counts as an executable
+# stall_hours = 24                # no progress this long (a pack: 3 days at least; a magnet fetching its file
+                                  # list: 6 h at most): stalled (0: never). Paused, queued and full-disk
+                                  # torrents don't count
+
 # [prune]
 # after_days = 7                  # remove titles that stayed empty this long from Sonarr/Radarr (0: never)
 

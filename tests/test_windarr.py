@@ -3113,8 +3113,262 @@ def t_whole(aw, ver):
         aw.notify = lambda title, body, urgent=False: None
 
 
+# ------------------------------------------------------------------ bad torrents: fakes, stalls (0.3.0)
+def t_bad(aw, ver):
+    if not hasattr(aw, "bad_torrents"):
+        return check(ver, "bad torrents: fakes and stalled torrents are removed and blocklisted", False,
+                     "not in this version")
+    saved = (aw.BLOCK_FAKES, aw.STALL, aw.FAKE_EXT)
+    vol = os.path.join(WORK, ver, "bad") + "/"
+    now = time.time()
+    pushes = []
+    aw.notify = lambda title, body, urgent=False: pushes.append((title, body))
+
+    def H(n):
+        return (f"{n:02d}" * 20).upper()
+
+    def tor(n, state="downloading", progress=0.5, left=5e8):
+        return {"hash": H(n).lower(), "name": f"T{n}", "state": state, "progress": progress, "amount_left": left,
+                "content_path": vol + f"Downloads/T{n}", "save_path": vol + "Downloads"}
+
+    def sq(qid, n, ep, **kw):
+        return dict({"id": qid, "downloadId": H(n), "seriesId": 10, "episodeId": ep, "title": f"Show.S01E{ep - 100:02d}",
+                     "protocol": "torrent", "indexer": "LimeTorrents (Prowlarr)"}, **kw)
+
+    def env(torrents, files, queue=(), rqueue=(), st=None, files_fail=False):
+        eps = [{"id": 100 + n, "seasonNumber": 1, "episodeNumber": n, "monitored": True, "hasFile": False}
+               for n in range(1, 5)]
+        d = {"series": [{"id": 10, "title": "Show", "path": vol + "Series/Show"}],
+             "movies": [{"id": 5, "title": "Film", "year": 2026}], "queue": list(queue), "rqueue": list(rqueue),
+             "_torrents": list(torrents), "_eps": {10: eps}}
+
+        def tfiles(p, b, f):
+            if files_fail:
+                raise RuntimeError("qBittorrent GET /torrents/files: HTTP 500")
+            return files[p["hash"].upper()]
+        sonarr = {("DELETE", f"/queue/{q['id']}"): None for q in queue}
+        sonarr.update({("POST", "/history/failed/77"): None,
+                       ("GET", "/config/downloadclient"): {"autoRedownloadFailed": True}})
+        A = apis(aw, sonarr=sonarr, radarr={("DELETE", f"/queue/{q['id']}"): None for q in rqueue},
+                 qbit={("GET", "/torrents/files"): tfiles, ("POST", "/torrents/delete"): None})
+        return A, d, ({} if st is None else st)
+
+    def run(A, d, st, dry=False):
+        res, err, out = run_quiet(aw.bad_torrents, A, d, st, dry, "alice", {10}, {5})
+        dels = {c[1]: c[2] for c in A["sonarr"].calls if c[0] == "DELETE"}
+        return res, err, out, dels
+
+    def stalled(st, n, hours):
+        st["torrent_progress"][H(n)]["moved"] = now - hours * 3600
+
+    exe = [{"name": "Show.S01E01.1080p.mkv.exe", "size": 2e6}]
+    good = [{"name": "x/Show.S01E03.mkv", "size": 1e9}, {"name": "x/Show.S01E03.nfo", "size": 1e3},
+            {"name": "x/Sample/sample.mkv", "size": 1e7}]
+    try:
+        aw.BLOCK_FAKES, aw.STALL = True, 24 * 3600
+        # an executable: removed through Sonarr's queue, blocklisted, no search by Sonarr (ours runs:
+        # its "searched" mark is cleared); counted for the push rule, no push for one
+        A, d, st = env([tor(1)], {H(1): exe}, [sq(1, 1, 101)], st={"searched": {"101": now}})
+        res, err, out, dels = run(A, d, st)
+        p = dels.get("/queue/1") or {}
+        check(ver, "bad torrents: an .exe fake is removed through Sonarr's queue and blocklisted; its episode gets "
+              "searched again; no push for one",
+              err is None and res is True and p.get("blocklist") == "true" and p.get("removeFromClient") == "true"
+              and p.get("skipRedownload") == "true" and "101" not in st["searched"] and not d["queue"]
+              and len(st["fakes"]["ep:101"]) == 1 and not pushes and "fake" in out,
+              f"{err!r} res={res} dels={dels} st={st} pushes={pushes}\n{out}")
+
+        # only archives and a text file: no video at all
+        A, d, st = env([tor(2)], {H(2): [{"name": "x/Show.S01E02.rar", "size": 1e9},
+                                          {"name": "x/password.txt", "size": 10}]}, [sq(2, 2, 102)])
+        res, err, out, dels = run(A, d, st)
+        check(ver, "bad torrents: a torrent with no video file (archives, a password .txt) is a fake",
+              err is None and res and "/queue/2" in dels and "no video file" in out, f"{err!r} {dels}\n{out}")
+
+        # a real release (a video, an .nfo, a sample) and an ISO: kept; once judged fine, its files
+        # aren't fetched again
+        A, d, st = env([tor(3), tor(4)], {H(3): good, H(4): [{"name": "Film.iso", "size": 4e10}]},
+                       [sq(3, 3, 103), sq(4, 4, 104)])
+        res, err, out, dels = run(A, d, st)
+        n1 = sum(c[1] == "/torrents/files" for c in A["qbit"].calls)
+        A2, d2, _ = env([tor(3), tor(4)], {H(3): good, H(4): []}, [sq(3, 3, 103), sq(4, 4, 104)])
+        run(A2, d2, st)
+        n2 = sum(c[1] == "/torrents/files" for c in A2["qbit"].calls)
+        check(ver, "bad torrents: a real release and an ISO are kept; files already judged fine aren't fetched again",
+              err is None and not res and not dels and n1 == 2 and n2 == 0 and set(st["fakes_checked"]) == {H(3), H(4)},
+              f"{err!r} res={res} dels={dels} calls {n1} then {n2}\n{out}")
+
+        # a magnet still fetching its file list: not judged as a fake (not remembered as fine either);
+        # removed once it has been at it for METADATA_STALL
+        A, d, st = env([tor(5, state="metaDL", progress=0, left=0)], {H(5): []}, [sq(5, 5, 101)])
+        res1, err1, _, dels1 = run(A, d, st)
+        stalled(st, 5, 7)
+        A, d, _ = env([tor(5, state="metaDL", progress=0, left=0)], {H(5): []}, [sq(5, 5, 101)])
+        res2, err2, out2, dels2 = run(A, d, st)
+        check(ver, "bad torrents: a magnet without its file list isn't a fake; after 6 h it's removed as stalled",
+              err1 is None and not res1 and not dels1 and H(5) not in st.get("fakes_checked", {})
+              and err2 is None and res2 and "/queue/5" in dels2 and "file list" in out2 and "ep:101" not in st["fakes"],
+              f"{err1!r} {err2!r} {dels1} {dels2}\n{out2}")
+
+        # stalls: no progress for STALL removes it; progress, a pause or a full-disk error restart the clock
+        def stall_case(state2, left2, hours=25, n_eps=1, followed=False):
+            queue = [sq(6, 6, 101 + i) for i in range(n_eps)]
+            st = {"packs": {"10:1": {"result": "grabbed", "dl": H(6)}}} if followed else {}
+            A, d, st = env([tor(6, state="stalledDL")], {H(6): good}, queue, st=st)
+            run(A, d, st)
+            stalled(st, 6, hours) if H(6) in st.get("torrent_progress", {}) else None
+            A, d, _ = env([tor(6, state=state2, left=left2)], {H(6): good}, queue, st=st)
+            res, err, out, dels = run(A, d, st)
+            return res, err, out, "/queue/6" in dels, st
+        r_stall = stall_case("stalledDL", 5e8)
+        r_moved = stall_case("downloading", 5e8 - 2e6)
+        r_trickle = stall_case("downloading", 5e8 - 5e5)
+        r_paused = stall_case("stoppedDL", 5e8)
+        r_error = stall_case("error", 5e8)
+        r_grew = stall_case("downloading", 9e8)
+        check(ver, "bad torrents: 24 h without progress: removed; progress (over 1 MB), a pause, a full-disk error "
+              "or more to download restart the clock",
+              r_stall[1] is None and r_stall[0] and r_stall[3] and "no progress for 25 h" in r_stall[2]
+              and r_trickle[3] and not any(r[3] for r in (r_moved, r_paused, r_error, r_grew)),
+              "\n".join(f"{n}: removed={r[3]} {r[1]!r} {r[2]}" for n, r in
+                        (("stall", r_stall), ("moved", r_moved), ("trickle", r_trickle), ("paused", r_paused),
+                         ("error", r_error), ("grew", r_grew))))
+        r_pack25 = stall_case("stalledDL", 5e8, hours=25, n_eps=2)
+        r_pack73 = stall_case("stalledDL", 5e8, hours=73, n_eps=2)
+        r_followed = stall_case("stalledDL", 5e8, hours=200, followed=True)
+        check(ver, "bad torrents: a pack gets PACK_STALL (3 days); one season_packs follows keeps its own stall check",
+              not r_pack25[3] and r_pack73[3] and not r_followed[3],
+              f"pack 25 h: {r_pack25[3]}, 73 h: {r_pack73[3]}, followed: {r_followed[3]}\n{r_pack73[2]}")
+
+        # a fake season pack season_packs grabbed for a whole season: removed here; the pack's result is
+        # "fake" (looked up again) and the whole season waits for another pack
+        st = {"packs": {"10:1": {"result": "grabbed", "dl": H(7), "sid": 10, "title": "Pack", "ts": now}},
+              "whole_seasons": {"10:1": {"grabbed": now - 100, "size": 2e9, "since": now - 1000}}}
+        A, d, st = env([tor(7)], {H(7): exe}, [sq(7, 7, 101), sq(8, 7, 102)], st=st)
+        res, err, out, dels = run(A, d, st)
+        check(ver, "bad torrents: a fake whole-season pack is removed; the season waits for another pack",
+              err is None and res and "/queue/7" in dels and st["packs"]["10:1"]["result"] == "fake"
+              and st["packs"]["10:1"]["ts"] == 0 and not st["whole_seasons"]["10:1"]["grabbed"],
+              f"{err!r} {dels} {st}\n{out}")
+
+        # a ghost: its grab marked failed in Sonarr (blocklist), removed through qBittorrent; Sonarr
+        # searches its monitored episode itself (Redownload Failed on): marked searched. A young one waits
+        g = sq("ghost:" + H(9), 9, 101, ghost=True, young=False, grabId=77, grabbedAt=now)
+        A, d, st = env([tor(9)], {H(9): exe}, [g])
+        res, err, out, _ = run(A, d, st)
+        failed = [c for c in A["sonarr"].calls if c[1] == "/history/failed/77"]
+        qdel = [c for c in A["qbit"].calls if c[1] == "/torrents/delete"]
+        A2, d2, st2 = env([tor(9)], {H(9): exe}, [dict(g, young=True)])
+        res2, err2, _, _ = run(A2, d2, st2)
+        check(ver, "bad torrents: a fake ghost is marked failed in Sonarr and removed; a young one waits",
+              err is None and res and failed and qdel and "101" in st.get("searched", {}) and H(9) in st["ghosts_done"]
+              and err2 is None and not res2 and not A2["qbit"].calls and not A2["sonarr"].calls,
+              f"{err!r} failed={failed} qdel={qdel} st={st} young: {res2} {A2['qbit'].calls}\n{out}")
+
+        # Radarr: removed through its queue (blocklisted); the movie gets a new release lookup
+        rq = {"id": 9, "downloadId": H(11), "movieId": 5, "title": "Film.2026.1080p", "protocol": "torrent",
+              "indexer": "TorrentDownload (Prowlarr)"}
+        A, d, st = env([tor(11)], {H(11): exe}, rqueue=[rq], st={"movie_lookup": {"5": {"ts": now, "size": 5e9}}})
+        res, err, out, _ = run(A, d, st)
+        rdels = {c[1]: c[2] for c in A["radarr"].calls if c[0] == "DELETE"}
+        check(ver, "bad torrents: a Radarr fake is removed and blocklisted; the movie is looked up again",
+              err is None and res and (rdels.get("/queue/9") or {}).get("blocklist") == "true"
+              and "5" not in st["movie_lookup"] and len(st["fakes"]["movie:5"]) == 1, f"{err!r} {rdels} {st}\n{out}")
+
+        # the push rule: the third fake for one episode within a week pushes once, naming the indexers;
+        # a fourth doesn't push again; fakes older than a week don't count
+        pushes.clear()
+        st = {"fakes": {"ep:101": [[now - 3600, "LimeTorrents (Prowlarr)"], [now - 1800, "TorrentDownload (Prowlarr)"]],
+                        "ep:102": [[now - 8 * 86400, "LimeTorrents (Prowlarr)"], [now - 3600, "LimeTorrents (Prowlarr)"]]}}
+        A, d, st = env([tor(1)], {H(1): exe}, [sq(1, 1, 101)], st=st)
+        run(A, d, st)
+        first = list(pushes)
+        A, d, _ = env([tor(12)], {H(12): exe}, [sq(12, 12, 101)], st=st)
+        run(A, d, st)
+        A, d, _ = env([tor(13)], {H(13): exe}, [sq(13, 13, 102)], st=st)
+        run(A, d, st)
+        body = first[0][1] if first else ""
+        check(ver, "bad torrents: the 3rd fake for an episode within a week pushes once, naming the indexers; "
+              "older ones don't count",
+              len(first) == 1 and len(pushes) == 1 and "Show S1E1:" in body and "3 fake releases" in body
+              and "LimeTorrents (Prowlarr) (2)" in body and "TorrentDownload (Prowlarr) (1)" in body
+              and len(st["fakes"]["ep:102"]) == 2, f"pushes={pushes} fakes={st['fakes']}")
+
+        # left alone: another user's series; everything off; a dry run; files that can't be read
+        A, d, st = env([tor(1)], {H(1): exe}, [sq(1, 1, 101, seriesId=11)])
+        res_other, err_other, _, dels_other = run(A, d, st)
+        aw.BLOCK_FAKES, aw.STALL = False, 0
+        A, d, st = env([tor(1)], {H(1): exe}, [sq(1, 1, 101)])
+        res_off, err_off, _, dels_off = run(A, d, st)
+        off_calls = list(A["qbit"].calls)
+        aw.BLOCK_FAKES, aw.STALL = True, 24 * 3600
+        A, d, st = env([tor(1)], {H(1): exe}, [sq(1, 1, 101)])
+        res_dry, err_dry, out_dry, dels_dry = run(A, d, st, dry=True)
+        A, d, st = env([tor(1)], {H(1): exe}, [sq(1, 1, 101)], files_fail=True)
+        res_fail, err_fail, out_fail, dels_fail = run(A, d, st)
+        check(ver, "bad torrents: another user's download, everything off, a dry run, unreadable files: nothing removed",
+              not any((res_other, res_off, res_dry, res_fail)) and not any((dels_other, dels_off, dels_dry, dels_fail))
+              and not any((err_other, err_off, err_dry, err_fail)) and not off_calls and "[dry-run]" in out_dry
+              and "can't read the files" in out_fail and H(1) not in st.get("fakes_checked", {}),
+              f"{err_other!r} {err_off!r} {err_dry!r} {err_fail!r} off_calls={off_calls}\n{out_dry}\n{out_fail}")
+
+        # in a window: the fake goes, and the window waits for the next run (nothing searched this run)
+        real_ismount = os.path.ismount
+        os.path.ismount = lambda p: True
+        try:
+            wq = sq(1, 1, 101, size=1e9, sizeleft=5e8, trackedDownloadState="downloading")
+            wvol, d, st = window_setup(aw, ver, "bad-w", 50e9, [wq], [101], [(101, 1, True), (102, 2, True)])
+            t = dict(tor(1), content_path=wvol + "Downloads/T1", save_path=wvol + "Downloads")
+            d["_torrents"] = [t]
+            A = apis(aw, sonarr={("DELETE", "/queue/1"): None, ("PUT", "/episode/monitor"): None,
+                                 ("POST", "/command"): None},
+                     qbit={("GET", "/torrents/files"): exe})
+            cfg = {"volume": wvol, "downloads": (wvol + "Downloads/",), "jellyfin_user": "alice", "seerr_id": 3}
+            res, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), [], None)
+        finally:
+            os.path.ismount = real_ismount
+        posts = [c for c in A["sonarr"].calls if c[0] in ("POST", "PUT")]
+        check(ver, "bad torrents: in a window, a fake goes and the window waits for the next run",
+              err is None and res is True and any(c[1] == "/queue/1" for c in A["sonarr"].calls) and not posts
+              and "101" not in st["searched"], f"{err!r} res={res} calls={A['sonarr'].calls}\n{out}")
+
+        # config: [downloads]
+        if hasattr(aw, "real_load_config"):
+            names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "QBIT_USERNAME",
+                     "QBIT_PASSWORD", "SAB_INI", "CLIENT_OPTIONS", "NOTIFIER_OPTIONS", "NTFY_URL", "SHARED_VOLUME",
+                     "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS",
+                     "PACK_AFTER", "WHOLE_SEASON_PACKS", "WHOLE_SEASON_ALERT", "FREE_PACKS_EARLY", "BLOCK_FAKES",
+                     "FAKE_EXT", "STALL", "PRUNE_AFTER", "EST_PER_MIN", "EST_PER_MIN_DEFAULT")
+            keep = {k: getattr(aw, k) for k in names}
+            path = os.path.join(WORK, ver + "-bad.toml")
+            head = ('[users.a]\nvolume = "/Volumes/A"\ndownloads = "/Volumes/A/Downloads"\njellyfin_user = "a"\n'
+                    'seerr_id = 1\n[seerr]\nsettings = "s.json"\n')
+            got = []
+            try:
+                for body in ('[downloads]\nfake_extensions = ["EXE", ".lnk"]\nstall_hours = 12\nblock_fakes = false\n',
+                             '', '[downloads]\nfake_extensions = ["exe", "mkv"]\n', '[downloads]\nstall_hours = -1\n',
+                             '[downloads]\nstall_hour = 12\n'):
+                    with open(path, "w") as f:
+                        f.write(head + body)
+                    err = run_quiet(aw.real_load_config, path)[1]
+                    got.append((err, aw.FAKE_EXT, aw.STALL, aw.BLOCK_FAKES))
+            finally:
+                for k, v in keep.items():
+                    setattr(aw, k, v)
+            check(ver, "bad torrents: [downloads] fake_extensions (normalized; no video extension), stall_hours, "
+                  "block_fakes; defaults on, 24 h",
+                  got[0][0] is None and got[0][1:] == ((".exe", ".lnk"), 12 * 3600, False)
+                  and got[1][0] is None and got[1][2] == 24 * 3600 and got[1][3] is True and ".exe" in got[1][1]
+                  and isinstance(got[2][0], aw.ConfigError) and ".mkv" in str(got[2][0])
+                  and isinstance(got[3][0], aw.ConfigError) and "stall_hours" in str(got[3][0])
+                  and isinstance(got[4][0], aw.ConfigError) and "stall_hour" in str(got[4][0]), f"{got}")
+    finally:
+        aw.BLOCK_FAKES, aw.STALL, aw.FAKE_EXT = saved
+        aw.notify = lambda title, body, urgent=False: None
+
+
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")

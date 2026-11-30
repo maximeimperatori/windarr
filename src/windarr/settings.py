@@ -49,6 +49,12 @@ WHOLE_SEASON_ALERT = 14 * 86400  # push once when a whole season has waited this
 FREE_PACKS_EARLY = True        # a finished torrent goes (stops seeding) as soon as one of its videos leaves the
                                # library, not once all of them have: the rest keep their bytes through their
                                # library hardlinks, and each frees its space when it goes ([window] free_packs_early)
+BLOCK_FAKES = True             # a queued torrent holding an executable, or no video at all, is removed and
+                               # blocklisted as soon as its file list is known ([downloads] block_fakes)
+FAKE_EXT = (".exe", ".lnk", ".scr", ".bat", ".cmd", ".com", ".msi", ".pif", ".vbs", ".js", ".jar", ".ps1",
+            ".hta", ".wsf", ".apk")   # what makes a torrent a fake ([downloads] fake_extensions)
+STALL = 24 * 3600              # a queued torrent downloading with no progress this long is removed and
+                               # blocklisted ([downloads] stall_hours; 0: never). Packs: PACK_STALL at least
 # size estimate for missing episodes when a series has no files yet: bytes per minute of runtime by
 # Sonarr quality profile id; the default suits 1080p WEB
 EST_PER_MIN = {}
@@ -58,13 +64,19 @@ SKIP_TAG = "no-window"
 CONFIG_DEFAULTS = {k: globals()[k] for k in (
     "SEERR_URL", "JELLYFIN_URL", "QBIT_URL", "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD",
     "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER", "PACK_AFTER", "WHOLE_SEASON_PACKS", "WHOLE_SEASON_ALERT",
-    "FREE_PACKS_EARLY", "EST_PER_MIN_DEFAULT")}
+    "FREE_PACKS_EARLY", "BLOCK_FAKES", "FAKE_EXT", "STALL", "EST_PER_MIN_DEFAULT")}
 TOO_BIG = 1.5                  # a dropped release this much above a series' usual episode size is blocklisted
 KEEP_SLACK = 2e9               # of that margin, episodes already on disk, queued or searched may
                                # use this much before being dropped (stops flip-flopping when a
                                # real release turns out bigger than the estimate)
 PACK_RETRY = 7 * 86400         # look for a season pack again this often while episodes stay unfound
 PACK_STALL = 3 * 86400         # a grabbed pack with no progress this long is removed and blocklisted
+METADATA_STALL = 6 * 3600      # a queued magnet still fetching its file list this long counts as stalled
+                               # (STALL if that's shorter)
+FAKE_ALERT = 3                 # a push once one episode or movie got this many fake releases...
+FAKE_ALERT_WINDOW = 7 * 86400  # ...within this long (and at most once in this long)
+WAITING_STATES = ("pausedDL", "stoppedDL", "queuedDL")   # torrents nobody expects progress from (qBittorrent's)
+METADATA_STATES = ("metaDL", "forcedMetaDL")             # a magnet fetching its file list
 WHOLE_GRAB_RETRY = 6 * 3600    # a whole season with room but no pack that fits it: look again this often
 PACK_OK_REJECTIONS = ("monitored", "free space", "disk space", "existing file", "upgrade")
 MAX_PRUNE_PER_RUN = 10
@@ -82,6 +94,9 @@ GHOST_BLOCKLIST_GIVEUP = 86400  # a ghost whose grab still can't be marked faile
 SETUP_CHECK_EVERY = 3600       # how often the settings of other apps windarr relies on are checked
 MEDIA_EXT = (".mkv", ".mp4", ".m4v", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".webm", ".mpg", ".mpeg",
              ".divx", ".flv", ".ogm", ".mk3d")     # (no .vob: DVD folders aren't imported)
+# other video formats: never counted as library files, but a torrent holding one isn't a fake ("no video")
+OTHER_VIDEO_EXT = (".iso", ".img", ".vob", ".ifo", ".rmvb", ".rm", ".3gp", ".ogv", ".m2v", ".asf", ".dv",
+                   ".wtv", ".dvr-ms", ".nrg")
 # a Sample folder, or "sample" right before the extension: sample.mkv, x-sample.mkv, sample1.mkv. Kept
 # narrow on purpose: a missed sample only costs the quick "every video file linked" check (the
 # episode check decides then), but an episode taken for a sample ("Sample Size.mkv", "The.Sample.
@@ -166,7 +181,7 @@ def load_config(path):
     if old:
         raise ConfigError(f"{path}: " + "; ".join(f"[{k}] is called [{MOVED_SECTIONS[k]}] now" for k in old))
     unknown = set(c) - {"users", "seerr", "jellyfin", "clients", "notifiers", "shared_volume",
-                        "window", "prune", "size_estimates"}
+                        "window", "downloads", "prune", "size_estimates"}
     if unknown:
         raise ConfigError(f"{path}: unknown section(s) {', '.join(sorted(unknown))}")
     users = c.get("users")
@@ -234,6 +249,15 @@ def load_config(path):
         raise ConfigError(f"{path}: [clients.QBittorrent] username and password go together")
     win = section("window", ("ahead", "next_season_at", "margin_gb", "future_days", "season_pack_after_days",
                              "whole_season_packs", "whole_season_alert_days", "free_packs_early"))
+    dsec = section("downloads", ("block_fakes", "fake_extensions", "stall_hours"))
+    fake_ext = dsec.get("fake_extensions", D["FAKE_EXT"])
+    if not isinstance(fake_ext, (list, tuple)) or any(not isinstance(x, str) or not x.strip(".") for x in fake_ext):
+        raise ConfigError(f'{path}: [downloads] fake_extensions must be a list of extensions, e.g. ["exe", "lnk"]')
+    fake_ext = tuple(sorted({"." + x.strip().lower().lstrip(".") for x in fake_ext}))
+    video = [x for x in fake_ext if x in MEDIA_EXT]
+    if video:
+        raise ConfigError(f"{path}: [downloads] fake_extensions can't hold a video extension ({', '.join(video)}): "
+                          f"every release would be a fake")
     prune = section("prune", ("after_days",))
     sizes = section("size_estimates", ("default_mb_per_min", "profiles"))
     if ntfy.get("url") == "":
@@ -273,6 +297,9 @@ def load_config(path):
            "WHOLE_SEASON_PACKS": flag(win, "window", "whole_season_packs", D["WHOLE_SEASON_PACKS"]),
            "WHOLE_SEASON_ALERT": num(win, "window", "whole_season_alert_days", D["WHOLE_SEASON_ALERT"], 86400),
            "FREE_PACKS_EARLY": flag(win, "window", "free_packs_early", D["FREE_PACKS_EARLY"]),
+           "BLOCK_FAKES": flag(dsec, "downloads", "block_fakes", D["BLOCK_FAKES"]),
+           "FAKE_EXT": fake_ext,
+           "STALL": num(dsec, "downloads", "stall_hours", D["STALL"], 3600),
            "PRUNE_AFTER": num(prune, "prune", "after_days", D["PRUNE_AFTER"], 86400),
            "EST_PER_MIN": {int(k): v * 1e6 for k, v in profiles.items()},
            "EST_PER_MIN_DEFAULT": num(sizes, "size_estimates", "default_mb_per_min", D["EST_PER_MIN_DEFAULT"], 1e6)}

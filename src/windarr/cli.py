@@ -70,6 +70,14 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     re-grab Sonarr/Radarr won't import, grabbed less than 3 days ago for an episode
     or movie with no file on disk and nothing else queued, is kept; a push if it's
     still not imported 3 h after finishing);
+  - fakes and stalled torrents (with qBittorrent; [downloads]): a queued torrent for a title in
+    the user's space is removed with its files and blocklisted, so another release is picked
+    (its episodes are searched again, a movie gets a new release lookup), when its file list
+    holds an executable (downloads.block_fakes, fake_extensions) or no video at all, or when it
+    made no progress for 24 h (downloads.stall_hours; a pack: 3 days at least; a magnet still
+    fetching its file list: 6 h). Paused, queued and full-disk (error) torrents aren't stalled.
+    A pack the season-pack step grabbed keeps its own stall check above. A push when one episode
+    or movie got 3 fakes in a week, naming the indexers;
   - "ghost" downloads (with qBittorrent): Sonarr remembers (in memory, until it restarts) every
     download it imported, so when an episode whose file was deleted to make room
     comes back and Sonarr grabs the same release again, that download never shows

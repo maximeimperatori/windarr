@@ -556,6 +556,10 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
     # picture incomplete (a ghost's space and episodes unknown): this user waits for the next run
     if downloads.add_ghost_downloads(A, d, st, vol, mine):
         return True
+    # fakes and stalled torrents: removed and blocklisted. Their files go in the background, so this
+    # user's window waits for the next run, with real numbers (their episodes get searched then)
+    if downloads.bad_torrents(A, d, st, dry, label, {s["id"] for s in mine}, {m["id"] for m in movies}) and not dry:
+        return True
     cats = st.get("arr_categories")
     cats = None if cats is None else set(cats)
     if downloads.cleanup_downloads(A, d, st, vol, dry, label, cats, managed={s["id"] for s in mine},

@@ -75,13 +75,16 @@ class Session(util.Api):
 class QBittorrent:
     """The torrent extras: removing seeding copies once the library copy is gone and downloads
     that were never imported (cleanup_downloads), re-grabs Sonarr never imports ("ghosts":
-    add_ghost_downloads), resuming torrents stuck after a full disk (resume_errored), exact
-    in-flight bytes (inflight_bytes); plus a setup check of its category folders.
+    add_ghost_downloads), resuming torrents stuck after a full disk (resume_errored), removing
+    fakes and stalled downloads (bad_torrents), exact in-flight bytes (inflight_bytes); plus a
+    setup check of its category folders.
     Another torrent client's adapter has the same methods and gives torrents in the same shape:
     qBittorrent's /torrents/info fields (hash, name, category, state, progress, content_path,
     save_path, download_path, completion_on, added_on, size, amount_left), its states ("error",
-    and UNSETTLED for ones that can't be judged now), and files as /torrents/files (name relative
-    to save_path, size, priority: 0 = not downloaded)."""
+    UNSETTLED for ones that can't be judged now, WAITING_STATES for paused or queued ones,
+    METADATA_STATES for a magnet fetching its file list; any other unfinished state counts as
+    downloading), and files as /torrents/files (name relative to save_path, size, priority: 0 = not
+    downloaded; [] until a magnet has its file list)."""
     kind, name = "torrent", "qBittorrent"
     config_keys = ("url", "username", "password")   # [clients.QBittorrent] (settings.QBIT_URL, _USERNAME, _PASSWORD)
     partial_suffix = ".!qB"            # what it appends to unfinished files (when set to)
