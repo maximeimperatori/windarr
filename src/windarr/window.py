@@ -163,7 +163,9 @@ def season_packs(A, st, dry, label, ctx):
             continue
         q = recs[0]
         left = q.get("sizeleft") or 0
-        active = left > 0 and q.get("status") == "downloading" \
+        # "warning": a stalled torrent (no peers), or one in error; "queued" (waiting for a slot)
+        # and "paused" are waiting, not stalled
+        active = left > 0 and q.get("status") in ("downloading", "warning") \
             and q.get("trackedDownloadState") in (None, "downloading")
         if not active or left < pk.get("left", float("inf")) - 1e6:
             pk["left"], pk["moved"] = left, now   # progressing, finished, waiting, or client down
@@ -314,18 +316,17 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
     if cfg.get("cap") is not None:      # a size cap: what's left under it, if the disk has that much
         # (below 0 over the cap: the window shrinks). Counted afresh every run, not cached: `free` must
         # fall as fast as `inflight` grows, or capacity would rise while downloads run. Quick anyway: a
-        # window keeps few files (a few thousand take a fraction of a second)
+        # space holds what fits under its cap, mostly big video files (1,600 files: 0.03 s)
         free = min(free, cfg["cap"] - util.folder_bytes(vol))
     downloads.unblock_imports(A, d, st, vol, dry, label)
     downloads.resume_errored(A, d, st, vol, free, dry, label, cats)
     played = set(d["played"].get(label, []))
     deferred = set(st.get("deferred", []))
-    path_of = {s["id"]: s["path"] for s in d["series"]}
     now = datetime.now(timezone.utc)
 
     by_dl = {}   # downloadId -> queue records (one per episode)
     for q in d["queue"]:
-        if path_of.get(q.get("seriesId"), "").startswith(vol):
+        if apps.series_path(d, q.get("seriesId")).startswith(vol):
             by_dl.setdefault(downloads.dl_key(q), []).append(q)
     q_by_ep = {}
     for recs in by_dl.values():
@@ -487,8 +488,8 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
         util.log(f"{label}: {by_id[sid]['title']} {', '.join(parts)}: deleted from disk, asking Sonarr to rescan", dry)
         if not dry:
             # watched or skipped: not wanted again (checked on fresh data: not an upgrade's old path)
-            gone = {x["id"] for x in eps}
-            ids = [e["id"] for e in apps.episodes(A, d, sid, fresh=True) if e["monitored"] and e["id"] in gone
+            gone_ids = {x["id"] for x in eps}
+            ids = [e["id"] for e in apps.episodes(A, d, sid, fresh=True) if e["monitored"] and e["id"] in gone_ids
                    and not apps.ep_on_disk(e)]
             if ids:
                 S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})

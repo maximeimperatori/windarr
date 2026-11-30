@@ -56,7 +56,12 @@ class QBittorrent:
                                                         "deleteFiles": "true"})
 
     def resume(self, h):
-        self.api.call("POST", "/torrents/start", form={"hashes": h.lower()})
+        try:
+            self.api.call("POST", "/torrents/start", form={"hashes": h.lower()})
+        except RuntimeError as e:
+            if "HTTP 404" not in str(e):
+                raise
+            self.api.call("POST", "/torrents/resume", form={"hashes": h.lower()})   # (qBittorrent 4)
 
     def check(self, label, cfg, cat, problems):
         """Setup check: category `cat` (what Sonarr/Radarr's client for `label` uses) saves into
@@ -72,12 +77,13 @@ class QBittorrent:
         qtemp = (prefs.get("temp_path") or "") if prefs.get("temp_path_enabled") else ""
         qc = cats.get(cat) or {}
         # relative folders lie under qBittorrent's default ones (an unfinished one under its
-        # download-folder setting, on or off); unfinished torrents: the category's own folder, none
-        # (False: straight into the save folder), or unset ("" too): the global one if that's on
-        save = os.path.join(qsave, qc.get("savePath") or "")
+        # download-folder setting, on or off), and a category without a folder of its own uses one
+        # named after it there. Unfinished torrents: the category's own folder, none (False: straight
+        # into the save folder), or unset ("" too): the global one's, if that's on
+        save = os.path.join(qsave, qc.get("savePath") or cat)
         dp = qc.get("download_path")
         unfinished = os.path.join(prefs.get("temp_path") or qsave, dp) if isinstance(dp, str) and dp \
-            else "" if dp is False else qtemp
+            else "" if dp is False else os.path.join(qtemp, cat) if qtemp else ""
         if not util.in_folders(save, cfg["downloads"]) or (unfinished and not util.in_folders(unfinished, cfg["downloads"])):
             problems[f"qbit:{cat}"] = (f"qBittorrent category '{cat}' saves to {save or 'no folder'}"
                                        + (f", unfinished to {unfinished}" if unfinished else "")

@@ -2436,8 +2436,104 @@ def t_review10(aw, ver):
           f"errs={errs} jobs={jobs1, jobs2, jobs3} size={size} searches={searches} reserved={st.get('movie_reserved')}")
 
 
+
+# ------------------------------------------------------------------ review 11 (2026-11-30)
+def t_review11(aw, ver):
+    if not hasattr(aw, "series_path"):
+        return check(ver, "review 11: second whole-repo review's fixes", False, "not in this version")
+    now = time.time()
+
+    # a stalled season pack shows in Sonarr's queue as a warning (qBittorrent stalledDL): removed
+    # after PACK_STALL without progress; a queued one (waiting for a slot) waits
+    def packs_run(status):
+        st = {"packs": {"50:1": {"result": "grabbed", "dl": "DL1", "ts": now - 6 * 86400, "moved": now - 4 * 86400,
+                                 "left": 5e9, "sid": 50, "title": "Show S01"}}}
+        q = {"id": 77, "downloadId": "DL1", "sizeleft": 5e9, "status": status, "trackedDownloadState": "downloading"}
+        A = apis(aw, sonarr={("DELETE", "/queue/77"): None})
+        _, err, _ = run_quiet(aw.season_packs, A, st, False, "alice",
+                              {"plans": [], "downloads": {"DL1": [q]}, "my_sids": {50}})
+        return err, st["packs"]["50:1"].get("result"), [c[:2] for c in A["sonarr"].calls]
+    err_w, res_w, calls_w = packs_run("warning")
+    err_q, res_q, calls_q = packs_run("queued")
+    check(ver, "review 11: a stalled season pack (a warning in Sonarr's queue) is removed; a queued one waits",
+          err_w is None and res_w == "stalled" and calls_w == [("DELETE", "/queue/77")]
+          and err_q is None and res_q == "grabbed" and calls_q == [],
+          f"warning: {err_w!r} {res_w} {calls_w}; queued: {err_q!r} {res_q} {calls_q}")
+
+    # qBittorrent 5 resumes with /torrents/start, 4 with /torrents/resume; a failed resume is logged
+    # and tried again later, not the end of the user's window
+    def resume(start_404):
+        def start(p, b, f):
+            if start_404:
+                raise RuntimeError("qbit POST /torrents/start: HTTP 404 b''")
+        A = apis(aw, qbit={("POST", "/torrents/start"): start, ("POST", "/torrents/resume"): None})
+        _, err, _ = run_quiet(A["clients"]["QBittorrent"].resume, "ABC")
+        return err, [c[1] for c in A["qbit"].calls]
+    e5, c5 = resume(False)
+    e4, c4 = resume(True)
+
+    def forbidden(p, b, f):
+        raise RuntimeError("qbit POST /torrents/start: HTTP 403 b'Forbidden'")
+    A = apis(aw, qbit={("POST", "/torrents/start"): forbidden})
+    t = {"hash": "H1", "state": "error", "content_path": "/Volumes/Alice/Downloads/x", "category": "tv",
+         "amount_left": 1e9, "name": "x"}
+    st = {}
+    _, err, out = run_quiet(aw.resume_errored, A, {"_torrents": [t]}, st, "/Volumes/Alice/", 50e9, False, "alice", {"tv"})
+    check(ver, "review 11: resuming works on qBittorrent 5 and 4; a failed resume is logged, not fatal",
+          e5 is None and c5 == ["/torrents/start"] and e4 is None and c4 == ["/torrents/start", "/torrents/resume"]
+          and err is None and "H1" in st.get("resumed", {}) and "resuming it failed" in out,
+          f"5: {e5!r} {c5}; 4: {e4!r} {c4}; failed: {err!r} {st}\n{out}")
+
+    # --release: one episode that's gone doesn't keep the others held back
+    exist = {1, 2}
+
+    def put(p, b, f):
+        ids = b["episodeIds"]
+        if len(ids) == 1 and ids[0] not in exist:
+            raise RuntimeError("sonarr PUT /episode/monitor: HTTP 404 b''")
+        if any(i not in exist for i in ids):
+            raise RuntimeError("sonarr PUT /episode/monitor: HTTP 500 b'Expected query to return 3 rows'")
+    A = apis(aw, sonarr={("PUT", "/episode/monitor"): put})
+    st = {"deferred": [1, 9], "paused_upgrades": [2], "fp": "x"}
+    _, err, out = run_quiet(aw.release, A, st, False)
+    check(ver, "review 11: --release with an episode that's gone releases the rest",
+          err is None and st["deferred"] == [] and st["paused_upgrades"] == [] and "fp" not in st,
+          f"err={err!r} st={st}\n{out}")
+
+    # a qBittorrent category without a folder of its own saves to one named after it, under the
+    # default folder (and the download folder's, for unfinished torrents)
+    prefs = {"auto_tmm_enabled": True, "save_path": "/Volumes/A/Downloads", "temp_path": "/Volumes/A/Incomplete",
+             "temp_path_enabled": True}
+
+    def cat_check(folders):
+        A = apis(aw, qbit={("GET", "/app/preferences"): prefs,
+                           ("GET", "/torrents/categories"): {"tv": {"savePath": "", "download_path": None}}})
+        probs = {}
+        _, err, _ = run_quiet(A["clients"]["QBittorrent"].check, "a", {"downloads": folders}, "tv", probs)
+        return err, probs
+    e1, p1 = cat_check(("/Volumes/A/Downloads/tv/", "/Volumes/A/Incomplete/tv/"))
+    e2, p2 = cat_check(("/Volumes/A/Downloads/other/", "/Volumes/A/Incomplete/other/"))
+    check(ver, "review 11: a qBittorrent category with no folder of its own uses one named after it",
+          e1 is None and p1 == {} and e2 is None and list(p2) == ["qbit:tv"], f"{e1!r} {p1}; {e2!r} {p2}")
+
+    # a Seerr request without timestamps (Seerr always sets them) isn't a crash
+    d = {"series": [], "tags": {"alice": 1},
+         "requests": [{"id": 5, "type": "tv", "status": 2, "media": {"tvdbId": 99},
+                       "requestedBy": {"id": 1, "displayName": "x"}}]}
+    _, err, _ = run_quiet(aw.handle_requests, apis(aw), d, {}, False, False)
+    check(ver, "review 11: a Seerr request without timestamps doesn't stop the requests step", err is None, f"err={err!r}")
+
+    # shared_seen forgets requests Seerr no longer has (request ids aren't reused)
+    d = {"series": [], "movies": [], "tags": {}, "rtags": {}, "queue": [], "rqueue": [],
+         "requests": [{"id": 7, "type": "tv", "status": 2, "media": {"tvdbId": 1}}]}
+    st = {"shared_seen": ["movie:4", "tv:3", "tv:7"]}
+    _, err, _ = run_quiet(aw.check_shared, apis(aw), d, st, False)
+    check(ver, "review 11: requests Seerr no longer has are forgotten", err is None and st["shared_seen"] == ["tv:7"],
+          f"err={err!r} seen={st['shared_seen']}")
+
+
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")

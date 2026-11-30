@@ -81,7 +81,8 @@ def handle_requests(A, d, st, dry, baseline):
         s = by_tvdb.get((r.get("media") or {}).get("tvdbId"))
         who = (r.get("requestedBy") or {}).get("displayName", "?")
         if not s:
-            if time.time() - util.parse_ts(r.get("updatedAt")).timestamp() > settings.REQUEST_GIVEUP:
+            ts = util.parse_ts(r.get("updatedAt") or r.get("createdAt"))
+            if ts and time.time() - ts.timestamp() > settings.REQUEST_GIVEUP:
                 util.log(f"Seerr request #{rid} ({who}): series still not in Sonarr after an hour, giving up", dry)
                 done.add(rid)
             continue
@@ -318,7 +319,8 @@ def check_shared(A, d, st, dry):
                     downloads.dequeue(A[app], q["id"])
         it.update(path=new_path, tags=new_tags, qualityProfileId=profile)
         moved.add((is_tv, it["id"]))
-    st["shared_seen"] = sorted(seen_keys)
+    ids = {f"{r.get('type')}:{r['id']}" for r in d["requests"]}   # (all of them: gather reads every page)
+    st["shared_seen"] = sorted(seen_keys & ids)
 
     for app, items, tags, kind, editor, idfield in (
             ("sonarr", d["series"], d["tags"], "show", "/series/editor", "seriesIds"),

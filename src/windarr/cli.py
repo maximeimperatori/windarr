@@ -123,9 +123,12 @@ def release(A, st, dry):
         return
     util.log(f"re-monitor {len(ids)} episodes (deferred, or upgrades paused)", dry)
     if ids and not dry:
-        A["sonarr"].call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": True})
-        st["deferred"], st["paused_upgrades"] = [], []
+        retry = remonitor(A["sonarr"], ids)
+        for key in ("deferred", "paused_upgrades"):
+            st[key] = [i for i in st.get(key, []) if i in retry]
         st.pop("fp", None)
+        if retry:
+            print(f"{len(retry)} of them couldn't be monitored again; run --release again later")
 
 
 def undrop_cli(A, st, title, dry):

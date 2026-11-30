@@ -204,6 +204,14 @@ def eps_on_disk(A, d, sid):
     return cache[sid]
 
 
+def series_path(d, sid):
+    """A Sonarr series' folder ("" when unknown), from a map built once per run (titles move only in
+    check_shared, before anything asks)."""
+    if "_series_path" not in d:
+        d["_series_path"] = {s["id"]: s.get("path") or "" for s in d["series"]}
+    return d["_series_path"].get(sid, "")
+
+
 def ep_map(A, d, sid):
     """A series' episodes by id (the run's list, see episodes())."""
     cache = d.setdefault("_ep_map", {})

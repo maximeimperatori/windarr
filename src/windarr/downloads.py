@@ -23,11 +23,10 @@ def misplaced_downloads(d, st, dry):
     seen = st.get("misplaced_seen")
     seen = seen if isinstance(seen, dict) else {}
     now = time.time()
-    path_of = {s["id"]: s.get("path") for s in d["series"]}
     msgs = []
     for q in d["queue"] + d["rqueue"]:
         dl, out = (q.get("downloadId") or "").upper(), q.get("outputPath")
-        owner = util.owner_of(path_of.get(q.get("seriesId")) or (q.get("movie") or {}).get("path"))
+        owner = util.owner_of(apps.series_path(d, q.get("seriesId")) or (q.get("movie") or {}).get("path"))
         if not dl or q.get("ghost") or not owner or not out:
             continue
         if not util.in_folders(out, settings.USERS[owner]["downloads"]) and dl not in seen:
@@ -486,14 +485,13 @@ def unblock_imports(A, d, st, vol, dry, label):
     a hardlink or a move within the same volume, which needs no space. For the user's downloads
     that sit in their space and are blocked only by that check, run the import via Manual Import."""
     tried = st.setdefault("manual_import", {})
-    path_of = {s["id"]: s["path"] for s in d["series"]}
     live = set()
     for app, recs in (("sonarr", d["queue"]), ("radarr", d["rqueue"])):
         done = set()
         for q in recs:
             dl = q.get("downloadId")
             live.add(dl)
-            target = path_of.get(q.get("seriesId"), "") if app == "sonarr" else \
+            target = apps.series_path(d, q.get("seriesId")) if app == "sonarr" else \
                 ((q.get("movie") or {}).get("path") or "")
             if not dl or dl in done or not target.startswith(vol) or \
                     not (q.get("outputPath") or "").startswith(vol):
@@ -531,8 +529,12 @@ def unblock_imports(A, d, st, vol, dry, label):
                     f"{app.capitalize()} blocked it only for free space; it's a hardlink/move on the same volume"
                 util.log(f"{label}: import {q.get('title', dl)[:70]} ({why})", dry)
                 if not dry:
-                    A[app].call("POST", "/command", body={"name": "ManualImport", "files": files,
-                                                          "importMode": "copy" if q.get("ghost") else "auto"})
+                    try:
+                        A[app].call("POST", "/command", body={"name": "ManualImport", "files": files,
+                                                              "importMode": "copy" if q.get("ghost") else "auto"})
+                    except RuntimeError as e:
+                        util.log(f"{label}: import of {q.get('title', dl)[:60]} failed, retrying in 30 min: "
+                                 f"{str(e)[:150]}", dry)
     live |= set(st.get("ghosts", {}))   # a later user's ghosts join d["queue"] only in their window
     for dl in list(tried):
         if dl not in live:
@@ -603,7 +605,10 @@ def resume_errored(A, d, st, vol, free, dry, label, categories):
             continue
         util.log(f"{label}: resume torrent stuck in error: {t['name'][:70]}", dry)
         if not dry:
-            A["torrent"].resume(t["hash"])
+            try:
+                A["torrent"].resume(t["hash"])
+            except RuntimeError as e:
+                util.log(f"{label}: resuming it failed, trying again in 15 min: {str(e)[:150]}", dry)
         tried[t["hash"]] = time.time()
     hashes = {t["hash"] for t in ts}
     for h in list(tried):
@@ -620,10 +625,9 @@ def inflight_bytes(A, d, vol):
         dl = (q.get("downloadId") or "").upper()
         if dl:
             tracked.setdefault(dl, q)
-    spath = {x["id"]: x.get("path") or "" for x in d["series"]}
 
     def mine(q):
-        return (spath.get(q.get("seriesId")) or (q.get("movie") or {}).get("path") or "").startswith(vol)
+        return (apps.series_path(d, q.get("seriesId")) or (q.get("movie") or {}).get("path") or "").startswith(vol)
     total, done = 0, set()
     ts = [] if A.get("torrent") is None else torrents(A, d)
     if ts is None:
