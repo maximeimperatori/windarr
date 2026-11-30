@@ -20,7 +20,9 @@ test:
     matrix:
       - PY: ["3.11", "3"]
   script:
-    - python tests/test_windarr.py
+    # Not as root: root reads any folder, so the tests of unreadable folders would skip themselves.
+    - useradd --create-home tester
+    - su tester -c "python tests/test_windarr.py"
     - python tests/namecheck.py
 
 build:

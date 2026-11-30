@@ -1160,8 +1160,11 @@ def t_review6(aw, ver):
         return run_quiet(load_config, path)[1]
     try:
         err = try_config(user.format("a", "/Volumes/Media", "a", 1) + user.format("b", "/Volumes/media", "b", 2) + seerr)
-        check(ver, "review 6: volumes differing only in case are the same volume", isinstance(err, aw.ConfigError),
-              f"err={err!r}")
+        if sys.platform == "darwin":
+            check(ver, "review 6: volumes differing only in case are the same volume (macOS)",
+                  isinstance(err, aw.ConfigError), f"err={err!r}")
+        else:
+            check(ver, "review 6: volumes differing only in case are two volumes (Linux)", err is None, f"err={err!r}")
         err = try_config(user.format("a", "/Volumes/A", "x", 1) + user.format("b", "/Volumes/B", "x", 2) + seerr)
         check(ver, "review 6: two users with the same Jellyfin account are refused", isinstance(err, aw.ConfigError),
               f"err={err!r}")
