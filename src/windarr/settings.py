@@ -17,6 +17,8 @@ QBIT_URL = "http://localhost:8080"   # [clients.QBittorrent] url
 QBIT_USERNAME = QBIT_PASSWORD = None  # [clients.QBittorrent] username, password: its Web UI login (None: it
                                       # bypasses authentication for clients on localhost)
 SAB_INI = None                 # [clients.Sabnzbd] config: sabnzbd.ini, its category folders are checked when it's set
+TRANSMISSION_URL = "http://localhost:9091/transmission"   # [clients.Transmission] url (its RPC: <url>/rpc)
+TRANSMISSION_USERNAME = TRANSMISSION_PASSWORD = None      # [clients.Transmission] username, password (None: no login)
 
 CLIENT_OPTIONS = {}            # [clients.<name>] sections: the settings of adapters other packages add
 
@@ -62,7 +64,7 @@ EST_PER_MIN_DEFAULT = 60e6
 SKIP_TAG = "no-window"
 # load_config's defaults: the values above, as they were before any config was read
 CONFIG_DEFAULTS = {k: globals()[k] for k in (
-    "SEERR_URL", "JELLYFIN_URL", "QBIT_URL", "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD",
+    "SEERR_URL", "JELLYFIN_URL", "QBIT_URL", "TRANSMISSION_URL", "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD",
     "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER", "PACK_AFTER", "WHOLE_SEASON_PACKS", "WHOLE_SEASON_ALERT",
     "FREE_PACKS_EARLY", "BLOCK_FAKES", "FAKE_EXT", "STALL", "EST_PER_MIN_DEFAULT")}
 TOO_BIG = 1.5                  # a dropped release this much above a series' usual episode size is blocklisted
@@ -247,10 +249,11 @@ def load_config(path):
                 built[name] = check(sec, f"{group}.{name}", builtin[name].config_keys)
             else:
                 opts[name] = dict(sec)
-    qb, sab, ntfy = (built.get(n, {}) for n in ("QBittorrent", "Sabnzbd", "ntfy"))
+    qb, sab, tr, ntfy = (built.get(n, {}) for n in ("QBittorrent", "Sabnzbd", "Transmission", "ntfy"))
     shared = section("shared_volume", ("path", "alert_below_gb", "clear_above_gb"), ("path",) if "shared_volume" in c else ())
-    if ("username" in qb) != ("password" in qb):
-        raise ConfigError(f"{path}: [clients.QBittorrent] username and password go together")
+    for name, sec in (("QBittorrent", qb), ("Transmission", tr)):
+        if ("username" in sec) != ("password" in sec):
+            raise ConfigError(f"{path}: [clients.{name}] username and password go together")
     win = section("window", ("ahead", "next_season_at", "margin_gb", "future_days", "season_pack_after_days",
                              "whole_season_packs", "whole_season_alert_days", "free_packs_early"))
     dsec = section("downloads", ("block_fakes", "fake_extensions", "stall_hours"))
@@ -289,6 +292,9 @@ def load_config(path):
            "QBIT_USERNAME": text(qb, "clients.QBittorrent", "username"),
            "QBIT_PASSWORD": text(qb, "clients.QBittorrent", "password"),
            "SAB_INI": text(sab, "clients.Sabnzbd", "config", as_path=True),
+           "TRANSMISSION_URL": text(tr, "clients.Transmission", "url", D["TRANSMISSION_URL"]).rstrip("/"),
+           "TRANSMISSION_USERNAME": text(tr, "clients.Transmission", "username"),
+           "TRANSMISSION_PASSWORD": text(tr, "clients.Transmission", "password"),
            "CLIENT_OPTIONS": client_opts,
            "NOTIFIER_OPTIONS": notifier_opts,
            "NTFY_URL": ntfy_url,

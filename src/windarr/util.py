@@ -87,6 +87,22 @@ def client_fields(client):
     return {x.get("name"): x.get("value") for x in client.get("fields") or []}
 
 
+def client_at(url, client):
+    """Is Sonarr/Radarr's download client entry `client` the one at `url` (same host, port and
+    path; localhost, 127.0.0.1 and ::1 are one)? An entry without a host can't tell: taken as it."""
+    f = client_fields(client)
+    if not f.get("host"):
+        return True
+    me = urllib.parse.urlsplit(url)
+    local = ("localhost", "127.0.0.1", "::1")
+
+    def host(h):
+        return "localhost" if (h or "").lower() in local else (h or "").lower()
+    port = me.port or (443 if me.scheme == "https" else 80)
+    return host(f.get("host")) == host(me.hostname) and str(f.get("port")) == str(port) \
+        and (f.get("urlBase") or "").strip("/") == me.path.strip("/")
+
+
 def in_folders(path, folders):
     """Is `path` inside one of `folders` (config paths, ending in /)?"""
     p = (path or "").rstrip("/") + "/"

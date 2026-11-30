@@ -56,12 +56,13 @@ requested, as long as they fit. As you watch, the next episodes come in.
   deletes unwatched episode files past the window, furthest out first, at most 10 a run, through
   Sonarr. It never deletes one whose space wouldn't come back, because a seeding torrent still
   holds the same file. It removes queued downloads that fall outside the window, with their
-  files. With qBittorrent, it removes finished torrents once their library copy is gone.
+  files. With qBittorrent or Transmission, it removes finished torrents once their library copy
+  is gone.
 - **Stalled torrents.** A stalled download holds its episode's place in the window, and
-  nothing else gets searched for while it's queued. So with qBittorrent, a torrent that made
-  no progress for 24 hours (`stall_hours`), or a magnet that couldn't fetch its file list in 6
-  hours, is removed with its files and blocklisted, and another release gets picked and
-  searched for. A pack gets 3 days. Paused and queued torrents, and torrents waiting for room
+  nothing else gets searched for while it's queued. So with qBittorrent or Transmission, a
+  torrent that made no progress for 24 hours (`stall_hours`), or a magnet that couldn't fetch its
+  file list in 6 hours, is removed with its files and blocklisted, and another release gets
+  picked and searched for. A pack gets 3 days. Paused and queued torrents, and torrents waiting for room
   after a full disk, aren't stalled. After windarr or the client was down, the clock starts
   again. If every download in the client stalls at once and nothing transfers at all (a lost
   connection, not bad releases), windarr removes none of them and sends a push instead.
@@ -79,10 +80,10 @@ requested, as long as they fit. As you watch, the next episodes come in.
   unwatched, windarr treats the show as dropped and fetches nothing more of it. A new Seerr
   request for it by that user undoes that, and so does `windarr --undrop TITLE`.
 - **Housekeeping.**
-  - With qBittorrent, it removes finished torrents once the library copy is gone (watched and
-    deleted). A season pack goes as soon as its first episode is gone from the library: the
-    other episodes keep their library copy, and each one frees its space as soon as it's
-    deleted. That stops the pack seeding early. To keep seeding until every episode is gone,
+  - With qBittorrent or Transmission, it removes finished torrents once the library copy is
+    gone (watched and deleted). A season pack goes as soon as its first episode is gone from
+    the library: the other episodes keep their library copy, and each one frees its space as
+    soon as it's deleted. That stops the pack seeding early. To keep seeding until every episode is gone,
     set `free_packs_early = false` under `[window]`.
   - It imports downloads that Sonarr/Radarr refuse only because of their free-space check. That
     check is pointless for a hardlink, which takes no extra space.
@@ -125,7 +126,7 @@ The full rules are described at the top of [`src/windarr/cli.py`](https://gitlab
   file, and reach Sonarr and Radarr at the addresses Seerr has for them.
 - **Jellyfin or Emby**, with one account per user.
 - **Something that deletes watched files**, such as Media Cleaner for Jellyfin.
-- **Any download client** Sonarr/Radarr support. qBittorrent and SABnzbd get extras (see
+- **Any download client** Sonarr/Radarr support. qBittorrent, Transmission and SABnzbd get extras (see
   [Download clients](#download-clients)).
 - **A space of their own for each user**, holding that user's library and download folders.
   Both must be on the same disk, because imports are hardlinks. The space is either:
@@ -186,6 +187,9 @@ wrong, it changes nothing:
 - For qBittorrent: it accepts windarr's login, "Use Category paths in Manual Mode" (or
   Automatic Torrent Management) is on, and each category's folders, unfinished ones too, are in
   its user's download folders.
+- For Transmission: it's 4.0 or newer and accepts windarr's login; where each client saves (its
+  Directory, or Transmission's default folder when that's empty) is in its user's download
+  folders; and "Keep incomplete files in" is off, since it's one folder for every user.
 - For SABnzbd, when `[clients.Sabnzbd] config` is set: each category's folder is in its user's
   download folders.
 
@@ -363,6 +367,13 @@ downloads from their queues. An adapter adds what only the client itself can do:
   on the Web UI's "Bypass authentication for clients on localhost". A login qBittorrent refuses
   isn't tried again until the username or password changes: failed logins get the address
   banned, and Sonarr's and Radarr's with it if they run on the same machine.
+- **Transmission** 4.0 or newer (the instance at `[clients.Transmission] url`, by default
+  `http://localhost:9091/transmission`): the same extras as qBittorrent. Sonarr/Radarr tell
+  their torrents apart by label from 4.0 on: a torrent's first label is its category. Give each
+  user's client entry a Directory in their download folders, and turn off "Keep incomplete
+  files in": it's one folder for every user's unfinished downloads. Turn on remote access, and
+  if it requires authentication, set `username` and `password` under `[clients.Transmission]`.
+  A refused login isn't tried again until they change, as with qBittorrent.
 - **SABnzbd:** removes failed jobs' `_FAILED_` folders, and checks its category folders ahead of
   time, read from `sabnzbd.ini` (see `[clients.Sabnzbd]` in the config).
 
@@ -377,8 +388,9 @@ an adapter, the second one is handled like a client without an adapter.
 ## Writing a plugin
 
 Download client adapters and notifiers are plugins: classes a separate package can add through
-an entry point group. The built-in ones (qBittorrent, SABnzbd and ntfy) ship with windarr and
-are set up in the same kind of section, such as `[clients.QBittorrent]` or `[notifiers.ntfy]`.
+an entry point group. The built-in ones (qBittorrent, Transmission, SABnzbd and ntfy) ship with
+windarr and are set up in the same kind of section, such as `[clients.QBittorrent]` or
+`[notifiers.ntfy]`.
 They show what's needed:
 
 | plugin | entry point group | built in | the methods one needs | its config section |
@@ -392,15 +404,15 @@ client. A notifier's is named after its config section:
 ```toml
 # the plugin package's pyproject.toml
 [project.entry-points."windarr.clients"]
-Transmission = "windarr_transmission:Transmission"
+Deluge = "windarr_deluge:Deluge"
 ```
 
-Install it into windarr's environment with `pipx inject windarr windarr-transmission`. Its
+Install it into windarr's environment with `pipx inject windarr windarr-deluge`. Its
 settings go in windarr's config and are passed to the plugin:
 
 ```toml
-[clients.Transmission]
-url = "http://localhost:9091"
+[clients.Deluge]
+url = "http://localhost:8112"
 ```
 
 windarr goes on without a plugin it can't load or set up, and pushes once about it. Once it's
@@ -411,7 +423,7 @@ reached) is an error like any other: the run stops, and you get a push.
 
 ```
 git clone https://gitlab.com/mimperatori/windarr.git && cd windarr
-python3 tests/test_windarr.py              # scenario tests against fake Sonarr/Radarr/qBittorrent/Jellyfin/Seerr
+python3 tests/test_windarr.py              # scenario tests against fake Sonarr/Radarr/Seerr/Jellyfin and clients
 python3 tests/test_windarr.py --base REV   # also run them on an older git revision, to see what a change fixes
 python3 tests/namecheck.py                 # undefined names (what pyflakes would catch, standard library only)
 pipx install --force .                     # install this checkout

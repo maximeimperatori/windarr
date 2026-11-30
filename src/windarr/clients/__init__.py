@@ -1,11 +1,11 @@
 """Download client adapters: what's specific to one download client.
 
 windarr works with any client Sonarr and Radarr can use: what it needs to know about downloads comes
-from their queues. An adapter adds what only the client itself can do: see qbittorrent.py (the
-torrent extras) and sabnzbd.py (the usenet extras). The setup check (checks.check_setup) records
-which clients Sonarr/Radarr use, and a run only uses those adapters (client_adapters), one per
-kind: a client without an adapter (or whose adapter isn't the one used for its kind) works too,
-minus its extras.
+from their queues. An adapter adds what only the client itself can do: see qbittorrent.py and
+transmission.py (the torrent extras) and sabnzbd.py (the usenet extras). The setup check
+(checks.check_setup) records which clients Sonarr/Radarr use, and a run only uses those adapters
+(client_adapters), one per kind: a client without an adapter (or whose adapter isn't the one used
+for its kind) works too, minus its extras.
 
 An adapter is a class with:
   kind, name        "torrent" or "usenet"; a name for messages
@@ -18,8 +18,15 @@ An adapter is a class with:
                     the setup check: category `cat`, the one user `label`'s downloads use (`cfg`:
                     their settings.USERS entry), saves into their download folders; problems go
                     into the dict `problems` ({key: one-line message})
+optionally
+  check_client(label, cfg, client, problems)
+                    used instead of check() when an adapter has it, for a client whose folder
+                    isn't (only) its category: `client` is Sonarr/Radarr's whole entry for that
+                    user, as {"category" (what check() gets), "directory" (its Directory setting,
+                    "" when it has none), "fields" (all its settings), "name"}
 and for kind "torrent": torrents(), files(hash), delete(hashes), resume(hash) and partial_suffix,
-with torrents in qBittorrent's shape (see QBittorrent); for kind "usenet": leftovers(folders),
+with torrents in qBittorrent's shape (see QBittorrent; Transmission maps its own to it); for kind
+"usenet": leftovers(folders),
 the failed jobs to remove. When the client can't be reached, these raise util.Outage (the run
 then goes on without the extras, or stops for a user whose space can't be measured).
 
@@ -32,17 +39,19 @@ Other installed packages can add one through the "windarr.clients" entry point g
 implementation name, value: the class), e.g. in their pyproject.toml:
 
     [project.entry-points."windarr.clients"]
-    Transmission = "windarr_transmission:Transmission"
+    Deluge = "windarr_deluge:Deluge"
 
-and its settings go in the config as [clients.Transmission] (passed to create() unchecked: the
-adapter checks them). The built-in ones' sections ([clients.QBittorrent], [clients.Sabnzbd]) hold
-their class's config_keys, which settings.load_config checks and reads into the settings.
+and its settings go in the config as [clients.Deluge] (passed to create() unchecked: the adapter
+checks them). The built-in ones' sections ([clients.QBittorrent], [clients.Transmission],
+[clients.Sabnzbd]) hold their class's config_keys, which settings.load_config checks and reads into
+the settings.
 """
 
 from .. import util
-from . import qbittorrent, sabnzbd
+from . import qbittorrent, sabnzbd, transmission
 
-CLIENTS = {"QBittorrent": qbittorrent.QBittorrent, "Sabnzbd": sabnzbd.SABnzbd}
+CLIENTS = {"QBittorrent": qbittorrent.QBittorrent, "Transmission": transmission.Transmission,
+           "Sabnzbd": sabnzbd.SABnzbd}
 
 
 def _problem(cls):

@@ -79,12 +79,18 @@ def check_setup(A, st, dry):
                     problems[f"{app}:{label}:client"] = (f"{name}: no enabled download client tagged '{label}' "
                                                          f"(or untagged, for a user with none of their own)")
                 for c in mine:
-                    cat = util.client_fields(c).get(catfield) or ""
+                    fields = util.client_fields(c)
+                    # what an adapter's check needs, the same for Sonarr's and Radarr's entries
+                    entry = {"category": fields.get(catfield) or "",
+                             "directory": fields.get(catfield.replace("Category", "Directory")) or "",
+                             "fields": fields, "name": c.get("name") or c.get("implementation") or "?"}
                     adapter = A["clients"].get(c.get("implementation"))
                     if adapter is None or adapter.kind != c.get("protocol") or not adapter.covers(c):
-                        unchecked.add(c.get("name") or c.get("implementation") or "?")   # (its folders can't be read here)
+                        unchecked.add(entry["name"])   # (its folders can't be read here)
+                    elif callable(getattr(adapter, "check_client", None)):
+                        adapter.check_client(label, cfg, entry, problems)   # (the whole entry: optional)
                     else:
-                        adapter.check(label, cfg, cat, problems)
+                        adapter.check(label, cfg, entry["category"], problems)
         for label in settings.USERS:
             if (A.get("sonarr") or A.get("radarr")) and label not in tagged:
                 problems[f"users:{label}:tag"] = (f"no tag '{label}' in Sonarr or Radarr: a user's titles are the "

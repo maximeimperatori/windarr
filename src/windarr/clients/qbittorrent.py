@@ -1,23 +1,18 @@
 """The qBittorrent adapter (the torrent extras). See clients/__init__.py."""
 
-import hashlib
 import os
 import urllib.error
 import urllib.parse
 import urllib.request
-from .. import settings, state, util
-
-
-class LoginFailed(RuntimeError):
-    """qBittorrent refused the username and password (now, or in an earlier run)."""
+from .. import settings, util
+from .login import LoginFailed, refused_before, remember_refused, forget_refused
 
 
 class Session(util.Api):
     """util.Api with qBittorrent's login, for a Web UI that asks for one ([clients.QBittorrent]
     username and password): it logs in on first use, and again when the session has expired (403).
-    A refused login is remembered (next to the state file, as a hash of the url, username and
-    password) and not tried again until one of them changes: every failure counts toward
-    qBittorrent's ban of this address, and that would shut out Sonarr and Radarr on it too."""
+    A refused login is remembered and not tried again until the url, username or password changes
+    (login.py: every failure counts toward qBittorrent's ban of this address)."""
 
     def __init__(self, base, username, password):
         super().__init__("qBittorrent", base, {})
@@ -35,16 +30,11 @@ class Session(util.Api):
         return super().call(method, path, params, body, form, timeout)
 
     def login(self):
-        key = hashlib.sha256("\0".join((self.base, self.username, self.password)).encode()).hexdigest()
-        marker = os.path.join(os.path.dirname(state.STATE_PATH), "qbittorrent-login-failed")
+        who = (self.base, self.username, self.password)
         refused = (f"qBittorrent refused the login as '{self.username}' ([clients.QBittorrent] username and "
                    f"password); not tried again until they change (failed logins get this address banned)")
-        try:
-            with open(marker) as f:
-                if f.read().strip() == key:
-                    raise LoginFailed(refused)
-        except FileNotFoundError:
-            pass
+        if refused_before("qbittorrent", *who):
+            raise LoginFailed(refused)
         origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(self.base))
         form = urllib.parse.urlencode({"username": self.username, "password": self.password}).encode()
         req = urllib.request.Request(self.base + "/auth/login", data=form, method="POST", headers={
@@ -58,15 +48,9 @@ class Session(util.Api):
         except OSError as e:
             raise util.Outage(f"qBittorrent unreachable: {e}")
         if answer != "Ok.":
-            os.makedirs(os.path.dirname(marker), exist_ok=True)
-            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(key + "\n")
+            remember_refused("qbittorrent", *who)
             raise LoginFailed(refused)
-        try:
-            os.remove(marker)
-        except FileNotFoundError:
-            pass
+        forget_refused("qbittorrent")
         if cookies:
             self.headers["Cookie"] = "; ".join(cookies)
         self.logged_in = True
@@ -105,15 +89,7 @@ class QBittorrent:
     def covers(self, client):
         """Is Sonarr/Radarr's client entry `client` this qBittorrent (same host, port and path)?
         A second instance elsewhere isn't: the adapter can't see its torrents."""
-        f = util.client_fields(client)
-        if not f.get("host"):
-            return True                # (can't tell: taken as this one)
-        me = urllib.parse.urlsplit(self.url)
-        local = ("localhost", "127.0.0.1", "::1")
-        host = lambda h: "localhost" if (h or "").lower() in local else (h or "").lower()
-        port = me.port or (443 if me.scheme == "https" else 80)
-        return host(f.get("host")) == host(me.hostname) and str(f.get("port")) == str(port) \
-            and (f.get("urlBase") or "").strip("/") == me.path.strip("/")
+        return util.client_at(self.url, client)
 
     def torrents(self):
         return self.api.get("/torrents/info")

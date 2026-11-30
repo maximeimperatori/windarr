@@ -58,21 +58,21 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     of their free-space check (pointless for a same-volume hardlink/move) are
     imported via Manual Import; torrents stuck in error after their space filled up are
     resumed once what's left fits;
-  - with qBittorrent: the user's finished torrents are removed (with their files) once their files
-    are no longer hardlinked into the library (watched and deleted by Media
+  - with qBittorrent or Transmission: the user's finished torrents are removed (with their files)
+    once their files are no longer hardlinked into the library (watched and deleted by Media
     Cleaner, or never imported), so seeding never holds quota. With window.free_packs_early
     (on by default) a torrent of several videos (a season pack) goes as soon as one of the
     videos that was in the library leaves it: the others keep their bytes through their
     library hardlinks, and each frees its space when it goes (it stops seeding then; turn it
     off to seed until every one is gone). Only torrents in
-    the qBittorrent categories Sonarr/Radarr use (never Prowlarr's or manual ones);
+    the categories Sonarr/Radarr use (Transmission: labels; never Prowlarr's or manual ones);
     old _FAILED_ SABnzbd folders in the user's download folders are removed too. (On every volume: a
     re-grab Sonarr/Radarr won't import, grabbed less than 3 days ago for an episode
     or movie with no file on disk and nothing else queued, is kept; a push if it's
     still not imported 3 h after finishing);
-  - stalled torrents and fakes (with qBittorrent; [downloads]): a queued torrent for a title in
-    the user's space is removed with its files and blocklisted, so another release is picked
-    (its episodes are searched again, a movie gets a new release lookup), when it made no
+  - stalled torrents and fakes (with qBittorrent or Transmission; [downloads]): a queued torrent
+    for a title in the user's space is removed with its files and blocklisted, so another
+    release is picked (its episodes are searched again, a movie gets a new release lookup), when it made no
     progress for 24 h (downloads.stall_hours, 0: off; a pack: 3 days at least; a magnet still
     fetching its file list: 6 h at most), or, with downloads.block_fakes (off by default), when
     its file list holds an executable (fake_extensions) or no video at all (archives aren't
@@ -81,14 +81,14 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     download in the client stalls with nothing transferring (a lost connection) none is removed
     (a push instead). A pack the season-pack step grabbed keeps its own stall check above. With
     block_fakes, a push when one episode or movie got 3 fakes in a week, naming the indexers;
-  - "ghost" downloads (with qBittorrent): Sonarr remembers (in memory, until it restarts) every
-    download it imported, so when an episode whose file was deleted to make room
+  - "ghost" downloads (with qBittorrent or Transmission): Sonarr remembers (in memory, until it
+    restarts) every download it imported, so when an episode whose file was deleted to make room
     comes back and Sonarr grabs the same release again, that download never shows
     in its queue and is never imported. Such torrents in the user's space (newest
     Sonarr history event for the hash is a grab, not in the queue, not hardlinked
     into the library) are treated as queued: their space counts, they're imported
     via Manual Import once finished and their episode is in the window, and
-    they're removed through qBittorrent when they fall outside it. One that
+    they're removed through the torrent client when they fall outside it. One that
     still isn't imported after 3 tries is marked failed in Sonarr (blocklisted,
     so another release gets picked) and removed.
 Watched = played in Jellyfin (or Emby) by the user whose space it's in. Nothing here deletes watched episodes:
@@ -117,8 +117,8 @@ requested instead of "Deleted", its requests go away).
 
 Hourly it checks the settings of other apps it relies on (hardlinks and "unmonitor deleted" in
 Sonarr/Radarr, completed download handling; for each user a tag, a root folder in their space and
-a download client; qBittorrent's login and qBittorrent/SABnzbd category folders in each user's
-space; Seerr's Sonarr automatic search off and its user ids; Seerr's default servers on every
+a download client; qBittorrent's and Transmission's login, and the qBittorrent/Transmission/SABnzbd
+folders in each user's space; Seerr's Sonarr automatic search off and its user ids; Seerr's default servers on every
 run): while one is wrong, every run stops before changing anything, and the problem is pushed
 once (check_setup).
 

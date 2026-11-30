@@ -1387,17 +1387,17 @@ def t_clients(aw, ver):
         finally:
             aw.SAB_INI = saved_ini
         return probs, err, out, st, A
-    transmission = [{"name": "Transmission", "implementation": "Transmission", "protocol": "torrent", "enable": True, "tags": [],
+    deluge = [{"name": "Deluge", "implementation": "Deluge", "protocol": "torrent", "enable": True, "tags": [],
                      "fields": [{"name": "tvCategory", "value": "tv"}]}]
-    probs, err, out, st, A = setup(transmission, [])
-    check(ver, "clients: a Transmission user passes; qBittorrent isn't asked; its folder can't be checked (said once)",
-          err is None and probs == {} and not A["qbit"].calls and st.get("clients_in_use") == ["Transmission"]
-          and st.get("torrents_in_use") is True and st.get("torrent_clients_without_adapter") == ["sonarr:Transmission"]
-          and "Transmission" in out,
+    probs, err, out, st, A = setup(deluge, [])
+    check(ver, "clients: a Deluge user passes; qBittorrent isn't asked; its folder can't be checked (said once)",
+          err is None and probs == {} and not A["qbit"].calls and st.get("clients_in_use") == ["Deluge"]
+          and st.get("torrents_in_use") is True and st.get("torrent_clients_without_adapter") == ["sonarr:Deluge"]
+          and "Deluge" in out,
           f"err={err!r} problems={probs} out={out}")
     if hasattr(aw, "build"):        # (the plugin version)
         class Plugin:
-            kind, name = "torrent", "Transmission"
+            kind, name = "torrent", "Deluge"
 
             def begin_check(self):
                 pass
@@ -1414,19 +1414,19 @@ def t_clients(aw, ver):
 
         def with_plugin(aw_, **routes):
             A = real(aw_, **routes)
-            A["clients"]["Transmission"] = Plugin()
+            A["clients"]["Deluge"] = Plugin()
             A["qbit"].routes.update({("GET", "/app/preferences"): {"use_category_paths_in_manual_mode": True,
                                                                     "save_path": "/Volumes/Alice/Downloads/"},
                                      ("GET", "/torrents/categories"): {"tv-qb": {"savePath": "/Volumes/Alice/Downloads/tv"}}})
             return A
         globals()["apis"] = with_plugin
         try:
-            probs, err, out, st, A = setup([qb] + transmission, [])
+            probs, err, out, st, A = setup([qb] + deluge, [])
         finally:
             globals()["apis"] = real
         check(ver, "clients: one torrent adapter is used; another adapter's torrent client counts as one without "
                    "an adapter (its re-grabs are pushed)",
-              err is None and st.get("torrent_clients_without_adapter") == ["sonarr:Transmission"]
+              err is None and st.get("torrent_clients_without_adapter") == ["sonarr:Deluge"]
               and st.get("arr_categories") == ["tv-qb"]
               and st.get("adapters_in_use") == {"torrent": "QBittorrent", "usenet": None}, f"err={err!r} st={st}")
         remote = dict(qb, fields=[{"name": "host", "value": "nas.local"}, {"name": "port", "value": 8080},
@@ -1434,18 +1434,18 @@ def t_clients(aw, ver):
 
         def with_plugin_only(aw_, **routes):   # (no local qBittorrent: the adapter mustn't ask it)
             A = real(aw_, **routes)
-            A["clients"]["Transmission"] = Plugin()
+            A["clients"]["Deluge"] = Plugin()
             return A
         globals()["apis"] = with_plugin_only
         try:
-            probs, err, out, st, A = setup([remote] + transmission, [])
+            probs, err, out, st, A = setup([remote] + deluge, [])
         finally:
             globals()["apis"] = real
         A2 = {"clients": A["clients"]}
         aw.client_adapters(A2, st)
         check(ver, "clients: the adapter used is one that covers a client in use (a remote qBittorrent isn't: "
-                   "the Transmission adapter is used)",
-              err is None and st.get("adapters_in_use") == {"torrent": "Transmission", "usenet": None}
+                   "the Deluge adapter is used)",
+              err is None and st.get("adapters_in_use") == {"torrent": "Deluge", "usenet": None}
               and st.get("torrent_clients_without_adapter") == ["sonarr:qBittorrent"] and st.get("arr_categories") == ["tv"]
               and isinstance(A2["torrent"], Plugin) and A2["usenet"] is None and not A["qbit"].calls
               and st.get("setup_unchecked") == ["qBittorrent"], f"err={err!r} st={st} qbit calls={A['qbit'].calls}")
@@ -1515,7 +1515,7 @@ def t_adapters(aw, ver):
                   {"adapters_in_use": {"torrent": "QBittorrent", "usenet": "Sabnzbd"}}, {})
         expected = [(None, None), ("qBittorrent", "SABnzbd"), (None, None)]
     else:
-        states = ({"clients_in_use": ["Transmission"]}, {"clients_in_use": ["QBittorrent", "Sabnzbd"]}, {})
+        states = ({"clients_in_use": ["Deluge"]}, {"clients_in_use": ["QBittorrent", "Sabnzbd"]}, {})
         expected = [(None, None), ("qBittorrent", "SABnzbd"), ("qBittorrent", "SABnzbd")]
     for st in states:
         A = apis(aw)
@@ -1594,7 +1594,7 @@ def t_adapters(aw, ver):
     # without an adapter: a stuck re-grab is found from Sonarr's history alone, pushed once
     now = time.time()
     grab = {"eventType": "grabbed", "date": iso(now - 4 * 3600), "downloadId": "H1", "seriesId": 10, "episodeId": 101,
-            "sourceTitle": "Show.S01E01.1080p", "data": {"downloadClientName": "Transmission", "protocol": "2"}}
+            "sourceTitle": "Show.S01E01.1080p", "data": {"downloadClientName": "Deluge", "protocol": "2"}}
 
     def history(p, b, f):
         if p.get("downloadId") == "H1":
@@ -1610,7 +1610,7 @@ def t_adapters(aw, ver):
                              ("GET", "/episode"): [{"id": 101, "hasFile": False, "monitored": True}]})
         A["radarr"], A["torrent"] = None, None
         d = {"queue": [], "rqueue": [], "series": [{"id": 10}], "movies": []}
-        st = {"torrent_clients_without_adapter": ["sonarr:Transmission"]}
+        st = {"torrent_clients_without_adapter": ["sonarr:Deluge"]}
         _, err, out = run_quiet(aw.stuck_regrabs, A, d, st, False)
         _, err2, _ = run_quiet(aw.stuck_regrabs, A, dict(d), st, False)
     finally:
@@ -1630,7 +1630,7 @@ def t_adapters(aw, ver):
                              ("GET", "/episode"): [{"id": 101, "hasFile": False, "monitored": True}]})
         A["radarr"] = None
         _, err, _ = run_quiet(aw.stuck_regrabs, A, {"queue": [], "rqueue": [], "series": [{"id": 10}], "movies": []},
-                              {"torrent_clients_without_adapter": ["sonarr:Transmission"]}, False)
+                              {"torrent_clients_without_adapter": ["sonarr:Deluge"]}, False)
     finally:
         aw.notify = lambda title, body, urgent=False: None
     check(ver, "adapters: a grab sent to a client with an adapter isn't judged by the history check",
@@ -1649,7 +1649,7 @@ def t_adapters(aw, ver):
         A = apis(aw, sonarr={("GET", "/history/since"): lambda p, b, f: [events["H4"][0]], ("GET", "/history"): history4,
                              ("GET", "/episode"): [{"id": 101, "hasFile": False, "monitored": True}]})
         A["radarr"], A["torrent"] = None, None
-        st = {"torrent_clients_without_adapter": ["sonarr:Transmission"]}
+        st = {"torrent_clients_without_adapter": ["sonarr:Deluge"]}
         run_quiet(aw.stuck_regrabs, A, {"queue": [], "rqueue": [], "series": [{"id": 10}], "movies": []}, st, False)
         events["H4"] = [again, {"eventType": "downloadFolderImported", "date": iso(now - 40 * 3600)}, first]
         run_quiet(aw.stuck_regrabs, A, {"queue": [], "rqueue": [], "series": [{"id": 10}], "movies": []}, st, False)
@@ -1735,7 +1735,7 @@ def t_plugins(aw, ver):
         def check(self, label, cfg, cat, problems): pass
 
     class Plugin(Adapter):
-        kind, name, partial_suffix = "torrent", "Transmission", ".part"
+        kind, name, partial_suffix = "torrent", "Deluge", ".part"
         def torrents(self): return []
         def files(self, h): return []
         def delete(self, hashes): pass
@@ -1774,7 +1774,7 @@ def t_plugins(aw, ver):
                 raise self.error
             return self.obj
 
-    eps = [EP("Transmission", "windarr_transmission:Transmission", Plugin),
+    eps = [EP("Deluge", "windarr_deluge:Deluge", Plugin),
            EP("QBittorrent", "other:QB", object),          # a built-in's name: the built-in stays
            EP("Broken", "broken:Adapter", error=ImportError("No module named 'broken'")),
            EP("NotOne", "notone:thing", object),
@@ -1798,14 +1798,14 @@ def t_plugins(aw, ver):
         found, broken = aw.available()
         check(ver, "plugins: an installed adapter is found, a built-in's name stays built-in, one that can't be "
                    "loaded, isn't an adapter or lacks a method is left out",
-              found.get("Transmission") is Plugin and found.get("QBittorrent") is aw.CLIENTS["QBittorrent"]
+              found.get("Deluge") is Plugin and found.get("QBittorrent") is aw.CLIENTS["QBittorrent"]
               and sorted(broken) == ["Broken", "Half", "NotOne"] and "Broken" not in found and not logged
               and "delete, name, partial_suffix" in broken["Half"], f"found={found} broken={broken} logged={logged}")
-        built, problems = aw.build({"Transmission": {"url": "u"}, "Transmision": {"url": "u"}})
+        built, problems = aw.build({"Deluge": {"url": "u"}, "Delugee": {"url": "u"}})
         check(ver, "plugins: build() gives each adapter its settings; one whose create() fails, and settings no "
                    "installed adapter is for (a typo), are problems, not a crash",
-              built["Transmission"].options == {"url": "u"} and "QBittorrent" in built and "Failing" not in built
-              and sorted(problems) == ["Broken", "Failing", "Half", "NotOne", "Transmision"]
+              built["Deluge"].options == {"url": "u"} and "QBittorrent" in built and "Failing" not in built
+              and sorted(problems) == ["Broken", "Delugee", "Failing", "Half", "NotOne"]
               and "KeyError" in problems["Failing"], f"built={built} problems={problems}")
         st = {}
         aw.report(st, problems, False)
@@ -1825,13 +1825,13 @@ def t_plugins(aw, ver):
                 f.write('[users.x]\nvolume = "/Volumes/X"\ndownloads = "/Volumes/X/Downloads"\njellyfin_user = "x"\n'
                         'seerr_id = 4\n[seerr]\nsettings = "s"\n' + extra)
             return run_quiet(aw.real_load_config, path)[1]
-        err = load('[clients.Transmission]\nurl = "http://localhost:9091"\n')
+        err = load('[clients.Deluge]\nurl = "http://localhost:9091"\n')
         check(ver, "plugins: [clients.<name>] holds that adapter's settings",
-              err is None and aw.CLIENT_OPTIONS == {"Transmission": {"url": "http://localhost:9091"}},
+              err is None and aw.CLIENT_OPTIONS == {"Deluge": {"url": "http://localhost:9091"}},
               f"err={err!r} options={aw.CLIENT_OPTIONS}")
-        err = load('[clients.Transmision]\nurl = "x"\n[clients.Broken]\nurl = "x"\n')
+        err = load('[clients.Delugee]\nurl = "x"\n[clients.Broken]\nurl = "x"\n')
         check(ver, "plugins: [clients.<name>] for an adapter that isn't there or can't be loaded doesn't stop "
-                   "windarr (build() reports it)", err is None and sorted(aw.CLIENT_OPTIONS) == ["Broken", "Transmision"],
+                   "windarr (build() reports it)", err is None and sorted(aw.CLIENT_OPTIONS) == ["Broken", "Delugee"],
               f"err={err!r}")
         if getattr(aw, "CONFIG_FORMAT", 1) >= 2:   # (the built-in plugins' sections under their group)
             err = load('[clients.QBittorrent]\nurl = "http://localhost:8383/"\n[clients.Sabnzbd]\nconfig = "~/s.ini"\n'
@@ -3423,8 +3423,228 @@ def t_bad(aw, ver):
         aw.notify = lambda title, body, urgent=False: None
 
 
+# ------------------------------------------------------------------ Transmission adapter (0.3.0)
+def t_transmission(aw, ver):
+    if "Transmission" not in getattr(aw, "CLIENTS", {}):
+        return check(ver, "transmission: a built-in adapter", False, "not in this version")
+    import base64 as b64
+    import http.server
+    import threading
+
+    class Tr(http.server.BaseHTTPRequestHandler):   # Transmission's RPC: a session id, maybe a login
+        sid, auth, calls, handshakes = "s1", None, [], 0
+
+        def log_message(self, *a):
+            pass
+
+        def reply(self, code, obj=None, sid=None):
+            body = json.dumps(obj).encode() if obj is not None else b""
+            self.send_response(code)
+            if sid:
+                self.send_header("X-Transmission-Session-Id", sid)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+            Tr.calls.append((self.headers.get("X-Transmission-Session-Id"), req.get("method")))
+            if self.path != "/transmission/rpc":
+                return self.reply(404)
+            if Tr.auth and self.headers.get("Authorization") != "Basic " + b64.b64encode(Tr.auth.encode()).decode():
+                return self.reply(401)
+            if self.headers.get("X-Transmission-Session-Id") != Tr.sid:
+                Tr.handshakes += 1
+                return self.reply(409, sid=Tr.sid)
+            self.reply(200, {"result": "success", "arguments": {"torrents": []}})
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Tr)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    names = ("TRANSMISSION_URL", "TRANSMISSION_USERNAME", "TRANSMISSION_PASSWORD", "STATE_PATH")
+    saved = {k: getattr(aw, k) for k in names}
+    aw.TRANSMISSION_URL = f"http://127.0.0.1:{server.server_address[1]}/transmission"
+    aw.STATE_PATH = os.path.join(WORK, ver + "-tr", "state.json")
+    marker = os.path.join(os.path.dirname(aw.STATE_PATH), "transmission-login-failed")
+
+    def run(user, password, steps):     # one windarr run: a new adapter
+        aw.TRANSMISSION_USERNAME, aw.TRANSMISSION_PASSWORD = user, password
+        tr = aw.Transmission.create({})
+        out = []
+        for step in steps:
+            try:
+                out.append(step(tr))
+            except Exception as e:
+                out.append(e)
+        return out
+
+    def restart(tr):
+        Tr.sid = "s2"
+        return "restarted"
+    try:
+        plain = run(None, None, [lambda tr: tr.torrents(), lambda tr: tr.torrents(), restart, lambda tr: tr.torrents()])
+        handshakes = Tr.handshakes
+        Tr.calls.clear()
+        Tr.auth = "u:right"
+        good = run("u", "right", [lambda tr: tr.torrents()])
+        bad1 = run("u", "wrong", [lambda tr: tr.torrents()])
+        mode = oct(os.stat(marker).st_mode & 0o777) if os.path.exists(marker) else None
+        n_bad = len(Tr.calls)
+        probs = {}
+        bad2 = run("u", "wrong", [lambda tr: tr.torrents(), lambda tr: tr.check_client(
+            "a", {"downloads": ("/x/",)}, {"category": "tv", "directory": "/x/", "fields": {}, "name": "T"}, probs)])
+        quiet = len(Tr.calls) == n_bad
+        fixed = run("u", "right", [lambda tr: tr.torrents()])
+        no_user = run(None, None, [lambda tr: tr.torrents()])
+    finally:
+        server.shutdown()
+        for k, v in saved.items():
+            setattr(aw, k, v)
+    check(ver, "transmission: the session id handshake (409), kept, and redone after a restart",
+          plain == [[], [], "restarted", []] and handshakes == 2, f"{plain} handshakes={handshakes}")
+    check(ver, "transmission: a refused login is tried once, remembered privately, is a setup problem, and is "
+          "tried again once the password changes",
+          good == [[]] and isinstance(bad1[0], aw.LoginFailed) and mode == "0o600" and isinstance(bad2[0], aw.LoginFailed)
+          and quiet and list(probs) == ["transmission:login"] and "wrong" not in str(bad1[0]) and fixed == [[]]
+          and not os.path.exists(marker) and isinstance(no_user[0], aw.LoginFailed) and "username" in str(no_user[0]),
+          f"good={good} bad1={bad1} mode={mode} bad2={bad2} quiet={quiet} probs={probs} fixed={fixed} no_user={no_user}")
+
+    # its torrents in qBittorrent's shape
+    def fake(torrents=(), session=None, files=None):
+        calls = []
+
+        def h(p, body, f):
+            calls.append(body)
+            m, a = body["method"], body["arguments"]
+            if m == "session-get":
+                return {"result": "success", "arguments": session or {"rpc-version": 19, "version": "4.1.4",
+                                                                      "download-dir": "/Volumes/A/Downloads/"}}
+            if m == "torrent-get":
+                found = (files or {}).get(a["ids"][0]) if "ids" in a else list(torrents)
+                return {"result": "success", "arguments": {"torrents": found or []}}
+            return {"result": "success", "arguments": {}}
+        return aw.Transmission(Fake(aw, "transmission", {("POST", "/rpc"): h}), "http://localhost:9091/transmission"), calls
+
+    def T(status, done=0.5, error=0, err_str="", down=0, up=0, meta=1, labels=("tv-sonarr",), name="Show.S01E01"):
+        return {"hashString": "ab" * 20, "name": name, "labels": list(labels), "status": status, "error": error,
+                "errorString": err_str, "percentDone": done, "leftUntilDone": int((1 - done) * 1e9),
+                "sizeWhenDone": int(1e9), "downloadDir": "/Volumes/A/Downloads/complete/", "doneDate": 0 if done < 1 else 500,
+                "addedDate": 100, "rateDownload": down, "rateUpload": up, "metadataPercentComplete": meta}
+    cases = [(T(6, 1, up=100), "uploading"), (T(6, 1), "stalledUP"), (T(4, down=100), "downloading"), (T(4), "stalledDL"),
+             (T(4, meta=0.2, done=0), "metaDL"), (T(0, meta=0.2, done=0), "stoppedDL"), (T(0), "stoppedDL"),
+             (T(0, 1), "stoppedUP"), (T(3), "queuedDL"), (T(5, 1), "queuedUP"), (T(2), "checkingDL"), (T(1, 1), "checkingUP"),
+             (T(0, error=3, err_str="No space left on device"), "error"),
+             (T(0, error=3, err_str="No data found! Ensure your drives are connected"), "missingFiles"),
+             (T(4, error=2, err_str="Tracker gave HTTP 404"), "stalledDL")]
+    tr, _ = fake([c for c, _ in cases])
+    got = [t["state"] for t in tr.torrents()]
+    want = [w for _, w in cases]
+    rec = aw.Transmission.record(T(6, 1, up=5, down=0))
+    tr_inc, _ = fake([T(4, down=10), T(6, 1)], session={"rpc-version": 19, "incomplete-dir-enabled": True,
+                                                        "incomplete-dir": "/Volumes/A/Downloads/incomplete/"})
+    inc = tr_inc.torrents()
+    check(ver, "transmission: states, category (first label), paths, sizes and speeds in qBittorrent's shape",
+          got == want and rec["hash"] == "ab" * 20 and rec["category"] == "tv-sonarr" and rec["progress"] == 1
+          and rec["content_path"] == "/Volumes/A/Downloads/complete/Show.S01E01"
+          and rec["save_path"] == "/Volumes/A/Downloads/complete" and rec["download_path"] == ""
+          and rec["completion_on"] == 500 and rec["upspeed"] == 5 and rec["amount_left"] == 0
+          and aw.Transmission.record(T(4, labels=()))["category"] == ""
+          and aw.Transmission.record(T(4, meta=0.2, done=0))["progress"] == 0
+          and inc[0]["content_path"] == "/Volumes/A/Downloads/incomplete/Show.S01E01"
+          and inc[0]["download_path"] == "/Volumes/A/Downloads/incomplete"
+          and inc[1]["content_path"] == "/Volumes/A/Downloads/complete/Show.S01E01",
+          f"got={got}\nwant={want}\nrec={rec}\ninc={inc}")
+
+    h = "AB" * 20
+    tr, calls = fake(files={h.lower(): [{"files": [{"name": "P/e1.mkv", "length": 5}, {"name": "P/x.nfo", "length": 1}],
+                                         "wanted": [True, False]}]})
+    files, none = tr.files(h), tr.files("cd" * 20)
+    tr.delete([h])
+    tr.resume(h)
+    sent = [(c["method"], c["arguments"]) for c in calls]
+    check(ver, "transmission: files (not wanted: priority 0; none for a magnet or a gone torrent), remove with "
+          "data, start",
+          files == [{"name": "P/e1.mkv", "size": 5, "priority": 1}, {"name": "P/x.nfo", "size": 1, "priority": 0}]
+          and none == [] and ("torrent-remove", {"ids": [h.lower()], "delete-local-data": True}) in sent
+          and ("torrent-start", {"ids": [h.lower()]}) in sent, f"files={files} none={none} sent={sent}")
+
+    # setup check: version, the client's Directory (or Transmission's default folder), no incomplete folder
+    def chk(session, directory, plain=False):
+        tr, _ = fake(session=session)
+        probs = {}
+        cfg = {"downloads": ("/Volumes/A/Downloads/",)}
+        if plain:
+            tr.check("a", cfg, "tv-sonarr", probs)
+        else:
+            tr.check_client("a", cfg, {"category": "tv-sonarr", "directory": directory, "fields": {}, "name": "T"}, probs)
+        return sorted(k.split(":")[1] if k.count(":") == 1 else k.split(":")[1] for k in probs), probs
+    base = {"rpc-version": 19, "version": "4.1.4", "download-dir": "/Users/x/Downloads"}
+    r_ok = chk(base, "/Volumes/A/Downloads/complete")
+    r_out = chk(base, "/Volumes/B/Downloads")
+    r_default = chk(base, "")
+    r_old = chk(dict(base, **{"rpc-version": 16, "version": "3.00"}), "/Volumes/A/Downloads/complete")
+    r_inc = chk(dict(base, **{"incomplete-dir-enabled": True, "incomplete-dir": "/Users/x/Incomplete"}),
+                "/Volumes/A/Downloads/complete")
+    r_plain = chk(dict(base, **{"download-dir": "/Volumes/A/Downloads/complete"}), "", plain=True)
+    check(ver, "transmission: setup check: 4.0+, its Directory (else the default folder) and no incomplete folder "
+          "outside the user's download folders",
+          r_ok[1] == {} and list(r_out[1]) == ["transmission:a:T"] and "its Directory" in r_out[1]["transmission:a:T"]
+          and list(r_default[1]) == ["transmission:a:T"] and "default folder" in r_default[1]["transmission:a:T"]
+          and list(r_old[1]) == ["transmission:version"] and list(r_inc[1]) == ["transmission:incomplete:a"]
+          and r_plain[1] == {}, f"{r_ok} {r_out} {r_default} {r_old} {r_inc} {r_plain}")
+
+    # check_setup: a Transmission entry (URL Base /transmission/) is covered, checked with its Directory,
+    # and its category and post-import category are the ones cleanup touches
+    entry = {"name": "Transmission alice", "implementation": "Transmission", "protocol": "torrent", "enable": True,
+             "tags": [1], "fields": [{"name": "host", "value": "localhost"}, {"name": "port", "value": 9091},
+                                     {"name": "urlBase", "value": "/transmission/"},
+                                     {"name": "tvCategory", "value": "tv-sonarr-alice"},
+                                     {"name": "tvImportedCategory", "value": "tv-done"},
+                                     {"name": "tvDirectory", "value": "/Volumes/Alice/Downloads/complete"}]}
+    A = apis(aw, sonarr={("GET", "/config/mediamanagement"): {"copyUsingHardlinks": True,
+                                                             "autoUnmonitorPreviouslyDownloadedEpisodes": True},
+                         ("GET", "/config/downloadclient"): {"enableCompletedDownloadHandling": True},
+                         ("GET", "/downloadclient"): [entry], ("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Series"}],
+                         ("GET", "/tag"): [{"label": "alice", "id": 1}]},
+             seerr={("GET", f"/user/{c['seerr_id']}"): {"jellyfinUsername": c["jellyfin_user"]} for c in aw.USERS.values()})
+    A["radarr"], A["cfg"] = None, {"sonarr": [{"isDefault": True, "preventSearch": True}]}
+    A["clients"]["Transmission"], tcalls = fake(session=dict(base, **{"download-dir": "/Users/x/Downloads"}))
+    st = {}
+    saved_ini, aw.SAB_INI = aw.SAB_INI, None
+    try:
+        with only_users(aw, "alice"):
+            probs, err, out = run_quiet(aw.check_setup, A, st, False)
+    finally:
+        aw.SAB_INI = saved_ini
+    check(ver, "transmission: check_setup covers its entry, checks it with its Directory, uses its categories",
+          err is None and probs == {} and st.get("adapters_in_use", {}).get("torrent") == "Transmission"
+          and st.get("arr_categories") == ["tv-done", "tv-sonarr-alice"] and not st.get("torrent_clients_without_adapter")
+          and any(c["method"] == "session-get" for c in tcalls), f"{err!r} probs={probs} st={st}\n{out}")
+
+    # config: [clients.Transmission] url, username and password (together)
+    path = os.path.join(WORK, ver + "-tr.toml")
+    keep = {k: getattr(aw, k) for k in ("USERS", "SEERR_SETTINGS", "TRANSMISSION_URL", "TRANSMISSION_USERNAME",
+                                        "TRANSMISSION_PASSWORD", "CLIENT_OPTIONS", "NOTIFIER_OPTIONS")}
+    head = ('[users.a]\nvolume = "/Volumes/A"\ndownloads = "/Volumes/A/Downloads"\njellyfin_user = "a"\nseerr_id = 1\n'
+            '[seerr]\nsettings = "s.json"\n')
+    errs = []
+    try:
+        for body in ('[clients.Transmission]\nurl = "http://mini:9091/transmission/"\nusername = "u"\npassword = "p"\n',
+                     '[clients.Transmission]\nusername = "u"\n', '[clients.Transmission]\nurl = "x"\nport = 9091\n'):
+            with open(path, "w") as f:
+                f.write(head + body)
+            errs.append((run_quiet(aw.real_load_config, path)[1], aw.TRANSMISSION_URL, aw.TRANSMISSION_USERNAME,
+                         dict(aw.CLIENT_OPTIONS)))
+    finally:
+        for k, v in keep.items():
+            setattr(aw, k, v)
+    check(ver, "transmission: [clients.Transmission] url, username and password (together; nothing else)",
+          errs[0][0] is None and errs[0][1:] == ("http://mini:9091/transmission", "u", {})
+          and isinstance(errs[1][0], aw.ConfigError) and "go together" in str(errs[1][0])
+          and isinstance(errs[2][0], aw.ConfigError) and "port" in str(errs[2][0]), f"{errs}")
+
+
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")

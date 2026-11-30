@@ -37,14 +37,19 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
 # username = "admin"              # e.g.: its Web UI login; leave both out if Options > Web UI > "Bypass
 # password = "..."                # authentication for clients on localhost" is on
 
+# [clients.Transmission]          # Transmission 4.0 or newer
+# url = "http://localhost:9091/transmission"   # its RPC is <url>/rpc
+# username = "admin"              # e.g.: Settings > Remote > "Require authentication"; leave both
+# password = "..."                # out when that's off
+
 # [clients.Sabnzbd]
 # config = "~/Library/Application Support/SABnzbd/sabnzbd.ini"   # e.g.; without it, its category folders
 #                                                                  # aren't checked (on Linux usually
 #                                                                  # ~/.sabnzbd/sabnzbd.ini)
 
 # One another package adds; what goes in it is up to that adapter.
-# [clients.Transmission]
-# url = "http://localhost:9091"
+# [clients.Deluge]
+# url = "http://localhost:8112"
 
 # Notifiers: where pushes for things that need a look go, one section each; every one that's set up
 # gets every push. ntfy is built in: without its url, $NTFY_URL or the NTFY_URL= line in
