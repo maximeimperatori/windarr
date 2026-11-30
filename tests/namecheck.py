@@ -1,8 +1,7 @@
 #!/usr/bin/env -S python3 -IB
 """Name check for the windarr package (or the folder given), from the standard library only and
-without importing anything: undefined global names in each module (what pyflakes would catch; a
-name set at runtime, like __file__, shows up too and is fine), and `sibling.name` references to a
-windarr module that doesn't define `name`.
+without importing anything: undefined global names in each module (what pyflakes would catch), and
+`sibling.name` references to a windarr module that doesn't define `name`. Exit code 1 when it finds any.
   tests/namecheck.py [PACKAGE_DIR]"""
 import ast, builtins, os, symtable, sys
 root = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "windarr")
@@ -28,6 +27,7 @@ def top_names(tree):
 
 trees = {m: ast.parse(open(p).read()) for m, p in files.items()}
 tops = {m: top_names(t) for m, t in trees.items()}
+MODULE_NAMES = {"__file__", "__cached__", "__loader__", "__package__", "__path__", "__spec__"}   # set at import
 problems = []
 for mod, path in sorted(files.items()):
     src = open(path).read()
@@ -38,7 +38,7 @@ for mod, path in sorted(files.items()):
         for s in t.get_symbols():
             if s.is_referenced() and (s.is_global() and not s.is_declared_global() or (t is top and not s.is_assigned())):
                 n = s.get_name()
-                if n not in defined and not hasattr(builtins, n):
+                if n not in defined and n not in MODULE_NAMES and not hasattr(builtins, n):
                     problems.append(f"{path}: undefined {n!r} in {t.get_name()} (line {t.get_lineno()})")
         for c in t.get_children():
             walk(c)
@@ -60,3 +60,4 @@ for mod, path in sorted(files.items()):
             if n.attr not in tops[sibs[n.value.id]]:
                 problems.append(f"{path}:{n.lineno}: {n.value.id}.{n.attr} isn't defined in {sibs[n.value.id]}")
 print("\n".join(problems) or "no undefined names")
+sys.exit(1 if problems else 0)

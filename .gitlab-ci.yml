@@ -1,0 +1,62 @@
+# Every push runs the tests on Linux, on the oldest Python windarr supports and the newest.
+# A vX.Y.Z tag also builds windarr and publishes it to PyPI through Trusted Publishing:
+# PyPI trusts this file's `pypi` job on gitlab.com/mimperatori/windarr, so no token is
+# stored anywhere.
+
+stages: [test, build, publish]
+
+variables:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_ROOT_USER_ACTION: ignore
+
+.release:
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+
+test:
+  stage: test
+  image: python:${PY}-slim
+  parallel:
+    matrix:
+      - PY: ["3.11", "3"]
+  script:
+    - python tests/test_windarr.py
+    - python tests/namecheck.py
+
+build:
+  stage: build
+  image: python:3-slim
+  extends: .release
+  script:
+    - python -m pip install -q build twine
+    - python -m build
+    - python -m twine check --strict dist/*
+    # The tag must match __version__, or PyPI would get a version the tag doesn't name.
+    - ls dist/windarr-${CI_COMMIT_TAG#v}.tar.gz dist/windarr-${CI_COMMIT_TAG#v}-py3-none-any.whl
+    # No email address in the published metadata; PyPI keeps every release's files public.
+    - |
+      python - <<'EOF'
+      import email, glob, zipfile
+      wheel = zipfile.ZipFile(glob.glob("dist/*.whl")[0])
+      name = next(n for n in wheel.namelist() if n.endswith(".dist-info/METADATA"))
+      meta = email.message_from_bytes(wheel.read(name))
+      found = [k for k in ("Author-email", "Maintainer-email") if meta[k]]
+      assert not found, f"the metadata has {', '.join(found)}"
+      EOF
+  artifacts:
+    paths: [dist/]
+
+pypi:
+  stage: publish
+  image: python:3-slim
+  extends: .release
+  environment:
+    name: pypi
+    url: https://pypi.org/project/windarr/
+  id_tokens:
+    PYPI_ID_TOKEN:
+      aud: pypi
+  script:
+    - python -m pip install -q twine
+    # With no token given, twine trades the PYPI_ID_TOKEN above for a short-lived upload token.
+    - python -m twine upload dist/*

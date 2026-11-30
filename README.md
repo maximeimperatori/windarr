@@ -325,6 +325,12 @@ The code is in [`src/windarr/`](https://gitlab.com/mimperatori/windarr/-/blob/ma
 | `notifiers/` | where pushes go (ntfy built in) |
 | `state.py`, `util.py` | the state file; logging, pushes, the API client |
 
+GitLab CI runs the tests and the name check on Linux for every push, on Python 3.11 and the newest
+Python. To release, set `__version__` in `src/windarr/__init__.py`, commit, then push a tag that names
+it (`git tag -a v0.2.0 -m "windarr 0.2.0" && git push origin v0.2.0`). The tag's pipeline builds
+windarr and publishes it to PyPI through [Trusted Publishing](https://docs.pypi.org/trusted-publishers/),
+so no PyPI token is stored anywhere.
+
 ## License
 
 MIT, see [LICENSE](https://gitlab.com/mimperatori/windarr/-/blob/main/LICENSE).
