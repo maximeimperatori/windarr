@@ -82,22 +82,25 @@ def pack_ping(packs, key, pk, msg, dry):
         packs[key]["pinged"] = True
 
 
-def room_at(plans, wanted, capacity, p_idx, first_rank, exclude):
+def room_at(plans, wanted, capacity, p_idx, first_rank, exclude, units=()):
     """Space a download can have at a series' place in the window (plan p_idx, from rank
     first_rank on): capacity minus what allocate() puts first: earlier ranks, same-rank items of
-    series before it in the round, pinned files, the next AHEAD of every show and the movies in the window.
-    Items in `exclude` (what the download itself replaces) don't count."""
+    series before it in the round, pinned files and grabbed whole seasons, the next AHEAD of every
+    show and the movies and waiting whole seasons in the window. Items in `exclude` (what the
+    download itself replaces) don't count."""
     before = 0
     for i, q in enumerate(plans):
         for it in q["items"]:
-            if not it["in"] or it["e"]["id"] in exclude:
+            if not it["in"] or it["e"]["id"] in exclude or it.get("unit"):
                 continue
             r = it["rank"]
             earlier = r < first_rank or (r == first_rank and i < p_idx) or it.get("pinned")
             if earlier:
                 before += it["size"]
-    movies = sum(w["size"] for w in wanted if w["in"]) if first_rank >= settings.AHEAD else 0
-    return capacity - before - movies
+    late = first_rank >= settings.AHEAD
+    movies = sum(w["size"] for w in wanted if w["in"]) if late else 0
+    whole = sum(u["size"] for u in units if u["in"] and (u["committed"] or late))
+    return capacity - before - movies - whole
 
 
 def room_without(ctx, capacity, items):
@@ -113,7 +116,7 @@ def room_without(ctx, capacity, items):
         it["size"] = sz
     p_idx, first = min(items, key=lambda x: (x[1]["rank"], x[0]))
     return room_at(ctx["plans"], ctx["wanted"], capacity, p_idx, first["rank"],
-                   {it["e"]["id"] for _, it in items}), first
+                   {it["e"]["id"] for _, it in items}, ctx.get("units", ())), first
 
 
 def pack_download_id(S, sid, title, since):
@@ -126,22 +129,210 @@ def pack_download_id(S, sid, title, since):
     return None
 
 
+def whole_active():
+    """Whole seasons are on: [window] whole_season_packs, and season pack lookups (PACK_AFTER) that
+    find their packs."""
+    return bool(settings.WHOLE_SEASON_PACKS and settings.PACK_AFTER)
+
+
+def migrate_whole(st):
+    """Once, when whole seasons are first on: the season packs windarr grabbed before (still
+    following, or imported within the last month) become whole seasons."""
+    if st.get("whole_migrated"):
+        return
+    whole = st.setdefault("whole_seasons", {})
+    for key, pk in st.get("packs", {}).items():
+        if pk.get("result") in ("grabbed", "done") and key not in whole:
+            ts = pk.get("ts") or time.time()
+            whole[key] = {"since": ts, "size": 0, "grabbed": ts}
+    st["whole_migrated"] = True
+
+
+def whole_units(st, plans, by_dl, my_sids, dry, label):
+    """The whole seasons (whole_season_packs) among this user's plans, as units for allocate(),
+    their items marked it["unit"]. A season waiting for its pack covers its missing episodes and
+    costs the pack's size (what's on disk or downloading of it is planned as usual); its first
+    AHEAD missing episodes are marked "unit_watch": they stay monitored, so a single release that
+    turns up is still grabbed by RSS. A download covering all it still needs is its pack. Once its pack is grabbed, the season covers what's on disk
+    and downloading of it, always in the window and never deleted, until it's watched; an episode
+    the pack lacked goes back to the usual rules. A waiting season ends when one of its episodes
+    downloads on its own (back to episode by episode, with fresh searches) or nothing of it is
+    missing any more; a grabbed one once nothing of it is left on disk or queued."""
+    whole = st.setdefault("whole_seasons", {})
+    packs = st.get("packs", {})
+    searched, season_searched = st.setdefault("searched", {}), st.setdefault("season_searched", {})
+    seasons = {}
+    for p in plans:
+        for it in p["items"]:
+            seasons.setdefault(f"{p['s']['id']}:{it['e']['seasonNumber']}", (p, []))[1].append(it)
+    units = []
+    for key in sorted(whole, key=lambda k: (whole[k].get("since", 0), k)):
+        sid, n = (int(x) for x in key.split(":"))
+        if sid not in my_sids:
+            continue
+        rec = whole[key]
+        p, its = seasons.get(key, (None, []))
+        missing = [it for it in its if it["kind"] == "missing"]
+        if not rec.get("grabbed"):
+            q = next((it["q"] for it in its if it["kind"] == "queued"), None)
+            if not q and not missing:
+                whole.pop(key)          # nothing of it left to fetch
+                continue
+            if q:
+                covers = {r.get("episodeId") for r in by_dl.get(downloads.dl_key(q), [])}
+                if {it["e"]["id"] for it in its if it["kind"] in ("missing", "queued")} <= covers:
+                    rec["grabbed"] = time.time()    # its season pack after all: by hand, or Sonarr's own
+                else:
+                    single = [(it["e"]["seasonNumber"], it["e"]["episodeNumber"]) for it in its
+                              if it["kind"] == "queued"]
+                    util.log(f"{label}: {p['s']['title']} {util.ep_label(single)} turned up as single episodes: "
+                        f"S{n} goes back to episode by episode", dry)
+                    for it in missing:
+                        searched.pop(str(it["e"]["id"]), None)
+                        season_searched.pop(str(it["e"]["id"]), None)
+                    whole.pop(key)
+                    continue
+            elif n not in p["seasons"]:
+                continue                # not reached yet: nothing planned for it
+        pending = False
+        if rec.get("grabbed"):
+            items = [it for it in its if it["kind"] in ("present", "queued")]
+            # grabbed a moment ago, not linked to its download yet (season_packs: pack_download_id)
+            pk = packs.get(key, {})
+            pending = pk.get("result") == "grabbed" and not pk.get("dl") and bool(missing) \
+                and not any(it["kind"] == "queued" for it in its)
+            if not items and not pending:
+                whole.pop(key)          # watched (or its pack went)
+                continue
+            size = sum(it["size"] for it in items)
+            if pending:                 # grabbed, not in the queue yet: what was reserved for it
+                items += missing
+                size += rec.get("size") or 0
+        else:
+            items, size = missing, rec["size"]
+        for it in items:
+            it["unit"] = key
+        if not rec.get("grabbed") or pending:
+            for it in sorted(missing, key=lambda it: it["e"]["episodeNumber"])[:settings.AHEAD]:
+                it["unit_watch"] = True
+        fetch = (rec.get("size") or 0) if pending else 0 if rec.get("grabbed") else size   # (the pack, still to come)
+        units.append({"key": key, "n": n, "p": p, "items": items, "size": size, "committed": bool(rec.get("grabbed")),
+                      "rec": rec, "fetch": fetch, "in": False})
+    return units
+
+
+def lookup_packs(S, sid, n):
+    """Sonarr's releases for season n of series sid (an interactive search: slow), and the usable
+    season packs among them, in Sonarr's order (its preferred first): pack_ok, a known size, and
+    for a torrent at least one seeder."""
+    rel = S.call("GET", "/release", {"seriesId": sid, "seasonNumber": n}, timeout=900) or []
+    return rel, [r for r in rel if pack_ok(r) and r.get("size") and r.get("seeders") != 0]
+
+
+def grab_pack(S, packs, dry, label, key, sid, r, pk, msg):
+    """Grab release r through Sonarr and follow it in `packs`. Returns False when the grab
+    failed (logged; tried again in an hour)."""
+    util.log(f"{label}: {msg}", dry)
+    if dry:
+        return True
+    try:
+        S.call("POST", "/release", body={"guid": r["guid"], "indexerId": r["indexerId"]})
+    except RuntimeError as e:
+        util.log(f"{label}: grabbing that pack failed, retrying in an hour: {str(e)[:120]}", dry)
+        packs[key] = {"ts": time.time() - settings.PACK_RETRY + 3600, "pinged": pk.get("pinged"),
+                      "result": "grab failed"}
+        return False
+    packs[key] = {"ts": time.time(), "result": "grabbed", "title": r["title"], "sid": sid, "pinged": pk.get("pinged")}
+    return True
+
+
+def whole_alerts(st, dry, label, ctx):
+    """One push for a whole season that has waited WHOLE_SEASON_ALERT for its pack."""
+    if not settings.WHOLE_SEASON_ALERT:
+        return
+    msgs = []
+    for u in ctx.get("units", ()):
+        rec = u["rec"]
+        waited = time.time() - rec.get("since", time.time())
+        if u["committed"] or rec.get("alerted") or waited < settings.WHOLE_SEASON_ALERT:
+            continue
+        why = ("there's room for it, but no usable season pack fits that room right now" if u.get("planned_in") else
+               f"it comes after every show's next {settings.AHEAD} episodes and the requested movies, and there "
+               f"hasn't been room for it")
+        msgs.append(f"{label}'s {u['p']['s']['title']} S{u['n']} has waited {waited / 86400:.0f} days for its season "
+                    f"pack ({rec['size'] / 1e9:.1f} GB): {why}.")
+        rec["alerted"] = True
+    for m in msgs:
+        util.log(m, dry)
+    if msgs and not dry:
+        util.notify("windarr: a whole season is still waiting", "\n".join(msgs))
+
+
+def whole_grab(A, st, dry, label, ctx):
+    """A waiting whole season with its room in the window (planned in): once the space is really
+    free (its size + 1 GB), look its packs up again and grab the one Sonarr ranks highest that
+    fits the room made for it. If none does, the reservation follows the preferred pack that
+    fits the whole space, and it looks again after WHOLE_GRAB_RETRY. Returns True when it looked
+    something up (at most one lookup per user and run)."""
+    S = A["sonarr"]
+    packs, now, free = st.setdefault("packs", {}), time.time(), ctx.get("free", 0)
+    for u in ctx.get("units", ()):
+        rec, key = u["rec"], u["key"]
+        if u["committed"] or not u.get("planned_in") or now - rec.get("tried", 0) < settings.WHOLE_GRAB_RETRY:
+            continue
+        if rec["size"] and free < rec["size"] + 1e9:
+            continue                    # the window is still making room
+        sid, title = u["p"]["s"]["id"], u["p"]["s"]["title"]
+        rec["tried"] = now
+        try:
+            _, ok = lookup_packs(S, sid, u["n"])
+        except (RuntimeError, util.Outage) as e:
+            util.log(f"{label}: season pack lookup for {title} S{u['n']} failed, trying again in "
+                f"{settings.WHOLE_GRAB_RETRY // 3600} hours: {str(e)[:120]}", dry)
+            return True
+        fits = [r for r in ok if r["size"] <= min(free - 1e9, rec["size"] + settings.KEEP_SLACK)]
+        if fits:
+            if grab_pack(S, packs, dry, label, key, sid, fits[0], packs.get(key) or {},
+                         f"grabbing season pack {fits[0]['title'][:80]} ({fits[0]['size'] / 1e9:.1f} GB) for "
+                         f"{title} S{u['n']}, kept as a whole season"):
+                rec["grabbed"] = time.time()
+            return True
+        best = next((r for r in ok if r["size"] <= ctx["capacity"]), None)
+        if best and best["size"] != rec["size"]:
+            util.log(f"{label}: {title} S{u['n']}: no season pack fits the {rec['size'] / 1e9:.1f} GB reserved for it "
+                f"any more; reserving {best['size'] / 1e9:.1f} GB ({best['title'][:70]})", dry)
+            rec["size"] = best["size"]
+        elif not best:
+            util.log(f"{label}: {title} S{u['n']}: no usable season pack fits right now, looking again in "
+                f"{settings.WHOLE_GRAB_RETRY // 3600} hours", dry)
+        return True
+    return False
+
+
 def season_packs(A, st, dry, label, ctx):
     """Episodes in the window that searches haven't found for PACK_AFTER (common for anime only
     released as season batches): look up the season's packs (Sonarr interactive search, slow;
-    run() calls this after every user's window) and grab one whole through Sonarr if it fits at
-    the stuck episodes' place in the window (room_without, on the window's reserved capacity, so
-    a bit stricter than oversized_packs and never undone by it); the window's usual rules then
-    drop the furthest-out episodes to fit it. Releases of unknown size and torrents reported with
-    0 seeders are skipped. A grabbed pack that's actively downloading but makes no progress for
-    PACK_STALL is removed and blocklisted so another can be tried. Otherwise push once for that
-    season. At most one lookup per user per run. PACK_AFTER 0 ([window] season_pack_after_days):
-    no lookups, but packs grabbed earlier are still followed. API errors raise (RuntimeError is logged by run(),
-    an outage goes to main()'s outage handling)."""
+    run() calls this after every user's window). Releases of unknown size and torrents reported
+    with 0 seeders are skipped. A grabbed pack that's actively downloading but makes no progress
+    for PACK_STALL is removed and blocklisted so another can be tried. At most one lookup per user
+    per run. PACK_AFTER 0 ([window] season_pack_after_days): no lookups, but packs grabbed earlier
+    are still followed.
+    With whole seasons (whole_active): the season becomes one item (whole_units), with the size
+    of the pack Sonarr ranks highest among those that fit the user's whole space. It's planned
+    after every show's next AHEAD episodes and the movies, grabbed right away if it fits there and
+    the space is free, else once it is (whole_grab), and kept whole once on disk. A push when no
+    usable pack exists or none fits the whole space, and when it has waited WHOLE_SEASON_ALERT.
+    Without them: grab one whole through Sonarr if it fits at the stuck episodes' place in the
+    window (room_without, on the window's reserved capacity, so a bit stricter than
+    oversized_packs and never undone by it); the window's usual rules then drop the
+    furthest-out episodes to fit it. Otherwise push once for that season, and look again every
+    PACK_RETRY.
+    API errors raise (RuntimeError is logged by run(), an outage goes to main()'s outage handling)."""
     S = A.get("sonarr")
     if S is None:
         return
     packs = st.setdefault("packs", {})
+    whole = st.setdefault("whole_seasons", {})
     now = time.time()
     plans, by_dl = ctx["plans"], ctx["downloads"]
     # grabbed packs: follow them in the queue, drop stalled ones
@@ -155,6 +346,8 @@ def season_packs(A, st, dry, label, ctx):
             if not pk.get("dl"):
                 if now - pk["ts"] > 3600:     # never showed up
                     pk["result"] = "lost"
+                    if key in whole:
+                        whole[key]["grabbed"] = None    # waits for a pack again
                 continue
             pk["moved"] = now
         recs = by_dl.get(pk["dl"])
@@ -176,30 +369,42 @@ def season_packs(A, st, dry, label, ctx):
             if not dry:
                 downloads.dequeue(S, q["id"], blocklist=True)
                 packs[key] = {"ts": 0, "result": "stalled", "pinged": pk.get("pinged")}
+                if key in whole:
+                    whole[key]["grabbed"] = None    # waits for another pack
             return
     if not settings.PACK_AFTER:
         return
+    if whole_active():
+        whole_alerts(st, dry, label, ctx)
+        if whole_grab(A, st, dry, label, ctx):
+            return
     searched = st.get("searched", {})
     stuck = {}
     for i, p in enumerate(plans):
         for it in p["items"]:
             t = searched.get(str(it["e"]["id"]))
-            if it["in"] and it["kind"] == "missing" and it["aired"] and t and now - t > settings.PACK_AFTER:
+            if it["in"] and it["kind"] == "missing" and it["aired"] and t and now - t > settings.PACK_AFTER \
+                    and not it.get("unit"):
                 stuck.setdefault((p["s"]["id"], it["e"]["seasonNumber"]), (i, p, []))[2].append(it)
     for (sid, n), (p_idx, p, its) in sorted(stuck.items()):
         key = f"{sid}:{n}"
         pk = packs.get(key) or {}
         if pk.get("result") == "grabbed" or (pk and now - pk.get("ts", 0) < settings.PACK_RETRY):
             continue
+        if whole_active() and (key in whole or any(it["kind"] == "queued" for it in p["items"]
+                                                   if it["e"]["seasonNumber"] == n)):
+            continue                    # (something of it still downloading: once that's settled)
         title = p["s"]["title"]
         retry_soon = {"ts": now - settings.PACK_RETRY + 3600, "pinged": pk.get("pinged")}
         try:
-            rel = S.call("GET", "/release", {"seriesId": sid, "seasonNumber": n}, timeout=900) or []
+            rel, ok = lookup_packs(S, sid, n)
         except (RuntimeError, util.Outage) as e:      # a 15-min timeout is a slow search, not an outage
             util.log(f"{label}: season pack lookup for {title} S{n} failed, retrying in an hour: {str(e)[:120]}", dry)
             packs[key] = dict(retry_soon, result="lookup failed")
             return
-        ok = [r for r in rel if pack_ok(r) and r.get("size") and r.get("seeders") != 0]
+        if whole_active():
+            whole_start(S, st, dry, label, ctx, key, p, its, rel, ok, pk)
+            return
         season_items = [(p_idx, it) for it in p["items"] if it["e"]["seasonNumber"] == n
                         and (it["kind"] == "missing" or (it["kind"] == "present" and it["in"]))]
         room, _ = room_without(ctx, ctx["capacity"], season_items)
@@ -213,18 +418,54 @@ def season_packs(A, st, dry, label, ctx):
                          f"the smallest usable season pack ({smallest / 1e9:.1f} GB) doesn't fit "
                          f"({max(0, room) / 1e9:.1f} GB can be made free)."), dry)
             return
-        util.log(f"{label}: {title} S{n} has no single-episode releases; grabbing season pack {best['title'][:80]} "
-            f"({best['size'] / 1e9:.1f} GB; the furthest-out episodes make way)", dry)
-        if not dry:
-            try:
-                S.call("POST", "/release", body={"guid": best["guid"], "indexerId": best["indexerId"]})
-            except RuntimeError as e:
-                util.log(f"{label}: grabbing that pack failed, retrying in an hour: {str(e)[:120]}", dry)
-                packs[key] = dict(retry_soon, result="grab failed")
-                return
-            packs[key] = {"ts": time.time(), "result": "grabbed", "title": best["title"], "sid": sid,
-                          "pinged": pk.get("pinged")}
+        grab_pack(S, packs, dry, label, key, sid, best, pk,
+                  f"{title} S{n} has no single-episode releases; grabbing season pack {best['title'][:80]} "
+                  f"({best['size'] / 1e9:.1f} GB; the furthest-out episodes make way)")
         return
+
+
+def whole_start(S, st, dry, label, ctx, key, p, its, rel, ok, pk):
+    """Season `key` of plan p can't be found as single episodes (its stuck episodes `its`): make it
+    a whole season, sized after the pack Sonarr ranks highest among the usable ones that fit the
+    user's whole space, and grab that pack right away if the season fits in the window planned
+    with it (after every show's next AHEAD and the movies) and the space is free. No usable pack,
+    or none that fits the whole space: one push per season, looked up again every PACK_RETRY."""
+    packs, whole, now = st["packs"], st.setdefault("whole_seasons", {}), time.time()
+    sid, n = (int(x) for x in key.split(":"))
+    title = p["s"]["title"]
+    fit = [r for r in ok if r["size"] <= ctx["capacity"]]
+    if not fit:
+        packs[key] = {"ts": now, "result": "none" if not ok else "too big"}
+        smallest = min((r["size"] for r in ok), default=0)
+        pack_ping(packs, key, pk, f"{label}'s {title} S{n}: {len(its)} episode(s) in the window can't be found as "
+                  f"single episodes, and "
+                  + (f"there's no usable season pack either ({len(rel)} releases found)." if not ok else
+                     f"the smallest usable season pack ({smallest / 1e9:.1f} GB) is bigger than all of {label}'s "
+                     f"space ({max(0, ctx['capacity']) / 1e9:.1f} GB)."), dry)
+        return
+    pick = fit[0]
+    missing = [it for it in p["items"] if it["e"]["seasonNumber"] == n and it["kind"] == "missing"]
+    u = {"key": key, "n": n, "p": p, "items": missing, "size": pick["size"], "committed": False, "rec": {},
+         "fetch": pick["size"], "in": False}
+    for it in missing:
+        it["unit"] = key
+    units = ctx.setdefault("units", [])        # (allocate() plans the window's own list)
+    units.append(u)
+    ctx["allocate"](ctx["capacity"])           # (flags clobbered: nothing after this relies on them)
+    units.remove(u)
+    for it in missing:
+        it.pop("unit", None)
+    rec = whole[key] = {"since": now, "size": pick["size"]}
+    if u["in"] and ctx.get("free", 0) >= pick["size"] + 1e9:
+        if grab_pack(S, packs, dry, label, key, sid, pick, pk,
+                     f"{title} S{n} has no single-episode releases; grabbing season pack {pick['title'][:80]} "
+                     f"({pick['size'] / 1e9:.1f} GB), kept as a whole season"):
+            rec["grabbed"] = time.time()
+        return
+    util.log(f"{label}: {title} S{n} has no single-episode releases: it comes as one season pack "
+        f"({pick['size'] / 1e9:.1f} GB, {pick['title'][:70]}), once there's room for it after every show's next "
+        f"{settings.AHEAD} episodes and the requested movies", dry)
+    packs[key] = {"ts": now, "result": "whole", "pinged": pk.get("pinged")}
 
 
 def oversized_packs(A, st, dry, label, ctx):
@@ -248,6 +489,8 @@ def oversized_packs(A, st, dry, label, ctx):
         size, left = q.get("size") or 0, q.get("sizeleft") or 0
         if len(recs) < 3 or len(seasons) != 1 or not items or not size:
             continue                         # not a season pack (e.g. a double episode)
+        if any(it.get("unit") for _, it in items):
+            continue                         # a whole season's own pack: planned as a whole
         if left < size * 0.5 or q.get("trackedDownloadState") not in (None, "downloading"):
             continue                         # mostly or fully downloaded: let it finish
         room, first = room_without(ctx, ctx["capacity"], items)
@@ -486,6 +729,10 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
         for it in p["items"]:
             it["pinned"] = it["kind"] == "present" and \
                 not downloads.frees_space(A, d, st, vol, cats, (it["file"] or {}).get("path") or "")
+    # seasons only found as one season pack: one item each (whole_units)
+    if whole_active():
+        migrate_whole(st)
+    units = whole_units(st, plans, by_dl, {s["id"] for s in mine}, dry, label) if whole_active() else []
 
     rescanned = st.setdefault("rescanned", {})
     for sid, eps in gone.items():
@@ -584,11 +831,13 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
         for p in plans:
             for it in p["items"]:
                 it["in"] = it["kept"] = False
-                if it.get("pinned"):     # (its room is taken whatever the plan: counted first)
+                if it.get("pinned") and not it.get("unit"):   # (its room is taken whatever the plan: first)
                     it["in"], it["kept"] = True, it["rank"] >= settings.AHEAD
                     total += it["size"]
         for w in wanted:
             w["in"] = False
+        for u in units:
+            u["in"] = False
 
         def fill_tv(ranks):
             nonlocal total
@@ -597,6 +846,9 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
                     if not open_[i] or r >= len(p["items"]):
                         continue
                     it = p["items"][r]
+                    if it.get("unit"):  # a whole season: planned after the movies, and the show waits for it
+                        open_[i] = False
+                        continue
                     if it.get("pinned"):
                         continue
                     committed = it["kind"] != "missing" or str(it["e"]["id"]) in st.get("searched", {})
@@ -613,6 +865,15 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
             if w["kind"] == "queued" or total + w["size"] <= cap + (settings.KEEP_SLACK if committed else 0):
                 w["in"] = True
                 total += w["size"]
+        # whole seasons, oldest first: one grabbed (downloading or on disk) always keeps its place,
+        # one waiting for its pack gets in while it fits
+        for u in units:
+            slack = settings.KEEP_SLACK if u["rec"].get("reserved") else 0
+            if u["committed"] or total + u["size"] <= cap + slack:
+                u["in"] = True
+                total += u["size"]
+                for it in u["items"]:
+                    it["in"], it["kept"] = True, it["rank"] >= settings.AHEAD
         # past those, what's on disk stays (in rounds, while it fits): deletions after a gap only
         # make room for the next AHEAD episodes of every series and for movies. Then downloads
         # already running past them (also a grab by hand from a later season) stay in the room
@@ -637,8 +898,8 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
     # (kept only grows, so capacity only shrinks and this settles; a download whose last
     # in-window episode drops out stays reserved this run: conservative, never over-committed)
     base = capacity
-    ctx = {"plans": plans, "wanted": wanted, "downloads": by_dl, "allocate": allocate,
-           "capacity": base, "my_sids": {s["id"] for s in mine}}
+    ctx = {"plans": plans, "wanted": wanted, "downloads": by_dl, "allocate": allocate, "units": units,
+           "capacity": base, "free": free, "my_sids": {s["id"] for s in mine}}
     if oversized_packs(A, st, dry, label, ctx):
         return True   # recompute without it next run
     def plan(start):
@@ -679,8 +940,10 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
                           if not it["in"] and it["q"] and downloads.dl_key(it["q"]) in final_kept)
 
     all_items = [(p, it) for p in plans for it in p["items"]]
-    fetch = sum(it["size"] - it["fsize"] for _, it in all_items if it["in"]) \
-        + sum(w["size"] for w in wanted if w["in"]) - inflight   # still to download, incl. upgrades
+    # still to download, incl. upgrades (a whole season's missing episodes: its pack, once)
+    fetch = sum(it["size"] - it["fsize"] for _, it in all_items
+                if it["in"] and not (it.get("unit") and it["kind"] == "missing")) \
+        + sum(w["size"] for w in wanted if w["in"]) + sum(u["fetch"] for u in units if u["in"]) - inflight
     # files shared with an episode in the window (multi-episode files) are never deleted
     in_files = {(it["file"] or {}).get("id") for _, it in all_items if it["in"] and it["kind"] == "present"}
     outside = [(p, it) for p, it in all_items if it["kind"] == "present" and not it["in"]
@@ -731,6 +994,18 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
                 elif e["monitored"]:
                     acts["pause"].append((p, it))      # no upgrades while outside the window
             continue
+        if it.get("unit") and it["kind"] == "missing":
+            # a whole season's missing episodes come with its pack, never searched one by one; its
+            # first few stay monitored, so RSS still grabs a single release that turns up
+            if it.get("unit_watch"):
+                if not e["monitored"]:
+                    acts["monitor"].append((p, it))
+                deferred.discard(eid)
+            elif e["monitored"]:
+                acts["unmonitor"].append((p, it))
+            else:
+                deferred.add(eid)
+            continue
         if it["in"]:
             if not e["monitored"]:
                 acts["monitor"].append((p, it))
@@ -752,7 +1027,14 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
         else:
             deferred.add(eid)                          # already unmonitored: just remember it
 
-    report.append((label, free, capacity, total, plans, inflight, other, wanted, cfg.get("cap")))
+    for u in units:                 # (what season_packs and the report go by: allocate() runs again there)
+        u["planned_in"] = u["in"]
+        if not u["committed"]:
+            if u["in"] and not u["rec"].get("reserved"):
+                util.log(f"{label}: reserve {u['size'] / 1e9:.1f} GB for {u['p']['s']['title']} S{u['n']}, "
+                    f"a whole season pack", dry)
+            u["rec"]["reserved"] = u["in"]
+    report.append((label, free, capacity, total, plans, inflight, other, wanted, units, cfg.get("cap")))
 
     def names(lst):
         by = {}
@@ -950,7 +1232,7 @@ def movie_lookups(A, st, dry, jobs):
 
 
 def print_report(report):
-    for label, free, capacity, total, plans, inflight, other, wanted, cap in report:
+    for label, free, capacity, total, plans, inflight, other, wanted, units, cap in report:
         print(f"\n{label}: {free / 1e9:.1f} GB free{f' (cap {cap / 1e9:.0f} GB)' if cap else ''}, "
               f"{inflight / 1e9:.1f} GB in Downloads, "
               f"{other / 1e9:.1f} GB other downloads queued; {capacity / 1e9:.1f} GB usable for "
@@ -965,5 +1247,13 @@ def print_report(report):
                 codes.append(f"S{it['e']['seasonNumber']}E{it['e']['episodeNumber']}{c}{'' if it['in'] else '-'}")
             print(f"  {p['s']['title']} (fetching season {'+'.join(map(str, p['seasons']))}, "
                   f"~{p['est'] / 1e9:.1f} GB/ep): {' '.join(codes)}")
+            for u in units:
+                if u["p"] is p:
+                    rec = u["rec"]
+                    state = ("on disk" if all(it["kind"] == "present" for it in u["items"]) else "downloading") \
+                        if u["committed"] else \
+                        f"waiting for room since {time.strftime('%Y-%m-%d', time.localtime(rec.get('since', 0)))}" \
+                        + ("" if u["planned_in"] else ", outside the window (does not fit)")
+                    print(f"    S{u['n']} whole season ({u['size'] / 1e9:.1f} GB): {state}")
     if report:
         print("  (F on disk, Q queued, M missing; '-' = outside the window)")

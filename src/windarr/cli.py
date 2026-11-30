@@ -36,6 +36,20 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     make room, and the movie is searched once the space is really free. Nothing
     is reserved for movies with no usable release. A movie already downloading
     always keeps its place;
+  - season packs: an episode in the window still not found 3 days
+    (window.season_pack_after_days) after its search gets a lookup of its season's packs
+    (Sonarr interactive search, after every user's window). With window.whole_season_packs
+    (on by default) the season becomes one item, planned like a requested movie: the size of
+    the pack Sonarr ranks highest among those that fit the user's whole space is reserved after
+    every show's next 3 and the requested movies, the window makes room, and the pack is
+    grabbed once the space is really free. Once on disk, nothing of the season is deleted to
+    make room: it stays until watched. While it waits, its first 3 missing episodes stay
+    monitored (never searched), and one that turns up as a single release (RSS) turns the
+    season back to episode by episode. A push when no pack is usable, when none fits the whole
+    space, and when it has waited 14 days (window.whole_season_alert_days). Off: a pack is
+    grabbed only if it fits at the stuck episodes' own place in the window, else a push. A
+    grabbed pack that stalls for 3 days is removed and blocklisted, and so is a pack early in
+    its download that's too big for its place in the window;
   - upgrades stay on: a queued upgrade counts as extra space for its episode until
     imported; episodes on disk but outside the window are unmonitored ("upgrades
     paused") and re-monitored when they're back in it;
@@ -281,6 +295,8 @@ def run(args, st):
         st["deleted_done"] = {k: v for k, v in st.get("deleted_done", {}).items()
                               if now - v < settings.DELETED_MAX_BACK + 86400}
         st["dropped"] = {k: v for k, v in st.get("dropped", {}).items() if int(k) in series_ids}
+        st["whole_seasons"] = {k: v for k, v in st.get("whole_seasons", {}).items()
+                               if int(k.split(":")[0]) in series_ids}
         st["forgiven"] = {k: v for k, v in st.get("forgiven", {}).items() if now - v < 7 * 86400}
     # what was monitored before the next request comes in (owner_waiting); only once check_shared
     # looked at every request, or a request it didn't get to would be baked into the snapshot

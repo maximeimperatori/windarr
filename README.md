@@ -27,11 +27,24 @@ requested, as long as they fit. As you watch, the next episodes come in.
   `ahead = 3`, a season of up to 3 episodes), windarr asks Sonarr for a season search, so Sonarr
   can pick a pack if your profiles prefer one. When an episode still isn't found
   3 days after its search (common for anime that only comes out as season batches), windarr
-  looks for a season pack that Sonarr would accept and grabs the one Sonarr ranks highest that
-  fits. The furthest-out episodes make way for it. If none fits, you get a push, and it looks
-  again every week. A pack that stalls for 3 days is removed and blocklisted, and so is a pack
-  early in its download that's too big for the room the window has for it. To never grab
-  packs this way, set `season_pack_after_days = 0` under `[window]`.
+  looks for a season pack that Sonarr would accept. That season then becomes one item, like a
+  requested movie:
+  - It takes the size of the pack Sonarr ranks highest among those that fit in the user's space,
+    and waits for room after every show's next episodes and the requested movies. Files past
+    the window make room for it, as they do for a movie.
+  - Once the room is really free, windarr grabs that pack.
+  - Once it's on disk, the whole season stays until it's watched. None of it is deleted to make
+    room.
+  - While it waits, its next 3 episodes stay monitored. If single episodes turn up after all,
+    Sonarr grabs them, and the season goes back to episode by episode.
+  - You get a push if no pack is usable, if none fits in the user's space at all, or if the
+    season has waited 14 days (`whole_season_alert_days`).
+
+  A pack that stalls for 3 days is removed and blocklisted, and another one is tried. So is a
+  pack early in its download that's too big for the room the window has for it. With
+  `whole_season_packs = false` under `[window]`, windarr grabs a pack only if it fits at the
+  show's own place in the window, and pushes otherwise. To never grab packs this way, set
+  `season_pack_after_days = 0`.
 - **Seerr requests decide what's wanted.** The seasons someone requested are fetched, and new
   seasons too if they asked for all of them. Shows nobody requested follow Sonarr's own
   monitoring. Requested movies get space right after every show's next episodes, and are
@@ -77,6 +90,8 @@ anything:
 alice: 120.0 GB free, 3.2 GB in Downloads, 0.0 GB other downloads queued; 140.0 GB usable for requested movies + series, window uses 46.1 GB
   Some Show (fetching season 1, ~2.5 GB/ep): S1E4F S1E5Q S1E6M S1E7M- S1E8M- S1E9M-
   Another Show (fetching season 2, ~1.4 GB/ep): S2E1F S2E2F S2E3F S2E4M-
+  Some Anime (fetching season 1, ~1.4 GB/ep): S1E1M- S1E2M- S1E3M- S1E4M- S1E5M- S1E6M-
+    S1 whole season (9.2 GB): waiting for room since 2026-12-03, outside the window (does not fit)
   (F on disk, Q queued, M missing; '-' = outside the window)
 ```
 
@@ -289,7 +304,9 @@ windarr pushes only when something needs a look, and each problem once:
 - an app has been unreachable for 15 minutes, or a run failed with an error
 - a download that won't be imported, or one that isn't in its user's download folders
 - a request for a title that's in someone else's library
-- episodes that can't be found, with no season pack that fits
+- episodes that can't be found, with no usable season pack, or none that fits in the user's
+  space
+- a whole season that has waited 14 days for its season pack
 - the drive in `[shared_volume]` running low on space
 - a plugin that can't be used
 - lookups for leftover downloads failing for a while

@@ -1,3 +1,3 @@
 """windarr: keep every user's TV a few episodes ahead in Sonarr, within the room in their own space."""
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"

@@ -73,7 +73,12 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
 # margin_gb = 5                   # free space kept in every user's space (a user's margin_gb overrides it)
 # future_days = 7                 # an unaired episode holds space once it airs within this many days
 # season_pack_after_days = 3      # an episode in the window still not found this many days after its
-                                  # search: grab a season pack that fits (0: never)
+                                  # search: look for a season pack (0: never)
+# whole_season_packs = true       # such a season becomes one item, like a requested movie: room for its pack
+                                  # after every show's next episodes and the movies, the pack grabbed once the
+                                  # space is free, the season kept whole until watched. false: grab a pack only
+                                  # if it fits at the show's own place in the window
+# whole_season_alert_days = 14    # a push when such a season has waited this long for its pack (0: never)
 # free_packs_early = true         # a finished torrent of several videos (a season pack) is removed, and stops
                                   # seeding, as soon as one of its videos is deleted from the library. The
                                   # others keep their library copy, and each frees its space as soon as it's

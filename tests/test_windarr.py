@@ -2847,8 +2847,238 @@ def t_free_early(aw, ver):
         aw.FREE_PACKS_EARLY = saved
 
 
+# ------------------------------------------------------------------ whole season packs (0.2.0)
+def t_whole(aw, ver):
+    if not hasattr(aw, "whole_units"):
+        return check(ver, "whole seasons: a season only found as a pack is one item", False, "not in this version")
+    now = time.time()
+    sids = [100 + n for n in range(1, 13)]           # show S: season 1, E1-E12, ~1.4 GB/ep estimated
+
+    def env(name, free, *, s_files=None, b_missing=False, queue=(), whole=None, packs=None, releases=(),
+            played=False, searched=True):
+        """Show S (id 10) and show B (id 11, E1-E8 on disk, 2 GB each; or E1-E6 missing, ~3 GB each).
+        s_files: size of S's episode files on disk (None: S is missing). Returns what run() needs."""
+        vol = os.path.join(WORK, ver, "ws-" + name) + "/"
+        eps = {10: [], 11: []}
+        for n in range(1, 13):
+            e = {"id": 100 + n, "seasonNumber": 1, "episodeNumber": n, "monitored": True, "hasFile": False,
+                 "airDateUtc": iso(now - 400 * 86400)}
+            if s_files:
+                path = vol + f"Series/S/s{n}.mkv"
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                open(path, "w").close()
+                e.update(hasFile=True, episodeFile={"id": 800 + n, "path": path, "size": s_files})
+            eps[10].append(e)
+        os.makedirs(vol + "Series/S", exist_ok=True)
+        os.makedirs(vol + "Series/B", exist_ok=True)
+        for n in range(1, 7 if b_missing else 9):
+            e = {"id": 200 + n, "seasonNumber": 1, "episodeNumber": n, "monitored": True, "hasFile": False,
+                 "airDateUtc": iso(now - 400 * 86400)}
+            if not b_missing:
+                path = vol + f"Series/B/b{n}.mkv"
+                open(path, "w").close()
+                e.update(hasFile=True, episodeFile={"id": 900 + n, "path": path, "size": 2e9})
+            eps[11].append(e)
+        series = [{"id": 10, "tags": [1], "path": vol + "Series/S", "title": "S", "runtime": 24, "qualityProfileId": 9,
+                   "tvdbId": 10, "monitored": True, "seasons": []},
+                  {"id": 11, "tags": [1], "path": vol + "Series/B", "title": "B", "runtime": 50, "qualityProfileId": 9,
+                   "tvdbId": 11, "monitored": True, "seasons": []}]
+        d = {"series": series, "tags": {"alice": 1}, "rtags": {}, "queue": list(queue), "rqueue": [], "movies": [],
+             "requests": [], "roots": [{"path": vol + "Series", "freeSpace": free}],
+             "played": {"alice": [e["episodeFile"]["path"] for e in eps[10] if played and e.get("hasFile")]},
+             "tv_requests": {}, "_eps": eps, "_torrents": [], "deleted": [], "deleted_until": iso(now)}
+        st = {"searched": {str(i): now - 4 * 86400 for i in sids} if searched and not s_files else {}, "deferred": []}
+        if whole is not None:
+            st["whole_seasons"] = whole
+        if packs is not None:
+            st["packs"] = packs
+        routes = {("PUT", "/episode/monitor"): None, ("POST", "/command"): None, ("GET", "/release"): list(releases),
+                  ("POST", "/release"): None, ("GET", "/history/series"): []}
+        routes.update({("DELETE", f"/episodefile/{x}"): None for x in list(range(801, 813)) + list(range(901, 909))})
+        A = apis(aw, sonarr=routes)
+        cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+        return A, d, st, cfg
+
+    def run(A, d, st, cfg, packs_step=True):
+        sent, jobs, report = [], [], []
+        aw.notify = lambda title, body, urgent=False: sent.append(body)
+        _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), report, jobs, None)
+        if err is None and packs_step:
+            for label, ctx in jobs:
+                _, err, o = run_quiet(aw.season_packs, A, st, False, label, ctx)
+                out += o
+        out += run_quiet(aw.print_report, report)[2] if report else ""
+        calls = A["sonarr"].calls
+        info = {"err": err, "sent": sent, "out": out,
+                "deleted": sorted(int(c[1].rsplit("/", 1)[1]) for c in calls if c[0] == "DELETE"),
+                "lookups": sum(c[:2] == ("GET", "/release") for c in calls),
+                "grabs": [c[3]["guid"] for c in calls if c[:2] == ("POST", "/release")],
+                "searched_eps": {i for c in calls if c[:2] == ("POST", "/command") for i in (c[3] or {}).get("episodeIds") or []},
+                "unmonitored": {i for c in calls if c[:2] == ("PUT", "/episode/monitor") and not c[3]["monitored"]
+                                for i in c[3]["episodeIds"]}}
+        return info
+
+    rel = lambda guid, size: {"guid": guid, "indexerId": 1, "title": f"S.S01.{guid}", "size": size, "fullSeason": True,
+                              "rejections": ["Not all episodes in the season are monitored"], "seeders": 5}
+    saved = (aw.WHOLE_SEASON_PACKS, aw.WHOLE_SEASON_ALERT)
+    try:
+        # free 10 GB: 21 GB usable. An 18 GB pack doesn't fit after B's next 3 (6 GB): reserved, no
+        # push, nothing of B deleted for it; S's E4-E12 unmonitored, none of S searched one by one
+        A, d, st, cfg = env("reserve", 10e9, releases=[rel("big", 30e9), rel("p18", 18e9)])
+        r1 = run(A, d, st, cfg)
+        rec = st.get("whole_seasons", {}).get("10:1", {})
+        A2 = apis(aw, sonarr=A["sonarr"].routes)
+        r2 = run(A2, d, st, cfg)
+        check(ver, "whole seasons: a pack that doesn't fit now is reserved (the preferred one that fits the whole space)",
+              r1["err"] is None and rec.get("size") == 18e9 and not rec.get("grabbed") and not r1["grabs"]
+              and not r1["sent"] and r2["err"] is None and not r2["deleted"] and r2["lookups"] == 0
+              and set(sids[3:]) <= r2["unmonitored"] and not (set(sids) & r2["searched_eps"])
+              and "S1 whole season (18.0 GB): waiting for room" in r2["out"] and "does not fit" in r2["out"],
+              f"1: {r1['err']!r} rec={rec} grabs={r1['grabs']} sent={r1['sent']}\n{r1['out']}\n"
+              f"2: {r2['err']!r} deleted={r2['deleted']} unmon={sorted(r2['unmonitored'])} searched={r2['searched_eps']}\n{r2['out']}")
+
+        # free 40 GB: it fits now and the space is there: grabbed right away
+        A, d, st, cfg = env("grab", 40e9, releases=[rel("p15", 15e9)])
+        r = run(A, d, st, cfg)
+        rec = st.get("whole_seasons", {}).get("10:1", {})
+        check(ver, "whole seasons: a pack that fits now is grabbed right away, the season kept whole",
+              r["err"] is None and r["grabs"] == ["p15"] and rec.get("grabbed") and st["packs"]["10:1"]["result"] == "grabbed",
+              f"{r['err']!r} grabs={r['grabs']} rec={rec}\n{r['out']}")
+
+        # bigger than the whole space, or no usable pack: one push, nothing reserved
+        A, d, st, cfg = env("toobig", 10e9, releases=[rel("big", 30e9)])
+        r = run(A, d, st, cfg)
+        A, d, st2, cfg = env("none", 10e9, releases=[])
+        r2 = run(A, d, st2, cfg)
+        check(ver, "whole seasons: a pack bigger than the whole space, or none usable: a push, nothing reserved",
+              r["err"] is None and len(r["sent"]) == 1 and "bigger than all of alice's space" in r["sent"][0]
+              and not st.get("whole_seasons") and r2["err"] is None and len(r2["sent"]) == 1
+              and "no usable season pack" in r2["sent"][0] and not st2.get("whole_seasons"),
+              f"{r['err']!r} {r['sent']} {st.get('whole_seasons')}; {r2['err']!r} {r2['sent']}")
+
+        # reserved before, in the window now (21 GB usable: B's next 3 + 15 GB), 10 GB free: B's
+        # files past the window make room, no lookup yet; 40 GB free: looked up and grabbed
+        waiting = lambda: {"10:1": {"since": now - 86400, "size": 15e9, "reserved": True}}
+        A, d, st, cfg = env("room", 10e9, whole=waiting())
+        r = run(A, d, st, cfg)
+        A, d, st2, cfg = env("room2", 40e9, whole=waiting(), releases=[rel("p15", 15e9)])
+        r2 = run(A, d, st2, cfg)
+        check(ver, "whole seasons: in the window, files past it make room; grabbed once the space is free",
+              r["err"] is None and r["deleted"] == [905, 906, 907, 908] and r["lookups"] == 0
+              and r2["err"] is None and r2["grabs"] == ["p15"] and st2["whole_seasons"]["10:1"].get("grabbed"),
+              f"{r['err']!r} deleted={r['deleted']} lookups={r['lookups']}\n{r['out']}\n{r2['err']!r} {r2['grabs']}\n{r2['out']}")
+
+        # waited 15 days without room: one push, once; whole_season_alert_days 0: none
+        stale = lambda: {"10:1": {"since": now - 15 * 86400, "size": 18e9}}
+        A, d, st, cfg = env("alert", 10e9, whole=stale())
+        r = run(A, d, st, cfg)
+        r2 = run(apis(aw, sonarr=A["sonarr"].routes), d, st, cfg)
+        aw.WHOLE_SEASON_ALERT = 0
+        A, d, st3, cfg = env("alert0", 10e9, whole=stale())
+        r3 = run(A, d, st3, cfg)
+        aw.WHOLE_SEASON_ALERT = saved[1]
+        check(ver, "whole seasons: one push after waiting whole_season_alert_days, none when it's 0",
+              r["err"] is None and len(r["sent"]) == 1 and "waited 15 days" in r["sent"][0] and not r2["sent"]
+              and r3["err"] is None and not r3["sent"], f"{r['sent']} {r2['sent']} {r3['sent']}\n{r['out']}")
+
+        # on disk (grabbed): none of it is deleted to make room for B, which needs it; with the
+        # setting off, S's episodes past the window go
+        def ondisk(name):
+            return env(name, 1e9, s_files=1.5e9, b_missing=True, whole={"10:1": {"since": now, "size": 0, "grabbed": now}})
+        A, d, st, cfg = ondisk("disk")
+        r = run(A, d, st, cfg)
+        aw.WHOLE_SEASON_PACKS = False
+        A, d, st2, cfg = ondisk("disk-off")
+        r2 = run(A, d, st2, cfg)
+        aw.WHOLE_SEASON_PACKS = saved[0]
+        check(ver, "whole seasons: on disk, nothing of it is deleted to make room (setting off: it is)",
+              r["err"] is None and not r["deleted"] and "S1 whole season (18.0 GB): on disk" in r["out"]
+              and r2["err"] is None and r2["deleted"] and min(r2["deleted"]) > 803,
+              f"on: {r['err']!r} {r['deleted']}\n{r['out']}\noff: {r2['err']!r} {r2['deleted']}")
+
+        # a single release turns up while it waits: back to episode by episode, with fresh searches;
+        # a season pack turns up (by hand): that's its pack
+        single = {"id": 1, "downloadId": "ONE", "seriesId": 10, "episodeId": 101, "seasonNumber": 1, "size": 1e9,
+                  "sizeleft": 1e9, "title": "S.S01E01", "trackedDownloadState": "downloading", "protocol": "usenet",
+                  "outputPath": "/elsewhere/ONE"}
+        A, d, st, cfg = env("single", 10e9, whole=waiting(), queue=[single])
+        r = run(A, d, st, cfg, packs_step=False)
+        pack = [dict(single, id=10 + i, downloadId="PACK", episodeId=100 + i, size=15e9, sizeleft=15e9) for i in range(1, 13)]
+        A, d, st2, cfg = env("byhand", 40e9, whole=waiting(), queue=pack)
+        r2 = run(A, d, st2, cfg, packs_step=False)
+        A, d, st3, cfg = env("batch", 10e9, whole=waiting(), queue=pack[:3])     # E1-E3 in one release
+        r3 = run(A, d, st3, cfg, packs_step=False)
+        check(ver, "whole seasons: a single release while it waits turns it back; a pack by hand is its pack",
+              r["err"] is None and "10:1" not in st["whole_seasons"] and "turned up" in r["out"]
+              and r3["err"] is None and "10:1" not in st3["whole_seasons"]
+              and {102, 103} <= r["searched_eps"] and r2["err"] is None and st2["whole_seasons"]["10:1"].get("grabbed")
+              and not r2["deleted"],
+              f"{r['err']!r} {st.get('whole_seasons')} searched={sorted(st['searched'])}\n{r['out']}\n"
+              f"{r2['err']!r} {st2.get('whole_seasons')}\n{r2['out']}\nbatch: {r3['err']!r} {st3.get('whole_seasons')}\n{r3['out']}")
+
+        # watched: it ends; a pack grabbed before whole seasons existed becomes one (migration)
+        A, d, st, cfg = env("watched", 10e9, s_files=1.5e9, played=True, whole={"10:1": {"since": now, "size": 0, "grabbed": now}})
+        r = run(A, d, st, cfg, packs_step=False)
+        A, d, st2, cfg = env("migrate", 1e9, s_files=1.5e9, b_missing=True,
+                             packs={"10:1": {"result": "done", "ts": now - 86400}})
+        r2 = run(A, d, st2, cfg, packs_step=False)
+        check(ver, "whole seasons: watched, it ends; a pack windarr grabbed before becomes a whole season",
+              r["err"] is None and not st["whole_seasons"] and r2["err"] is None
+              and st2["whole_seasons"].get("10:1", {}).get("grabbed") and not r2["deleted"],
+              f"{r['err']!r} {st.get('whole_seasons')}; {r2['err']!r} {st2.get('whole_seasons')} {r2['deleted']}")
+
+        # imported a moment ago (its packs entry still says grabbed): nothing reserved on top of its
+        # files, so nothing of B is deleted; grabbed but not in the queue yet: its size is reserved
+        A, d, st, cfg = env("imported", 1e9, s_files=1.5e9, whole={"10:1": {"since": now, "size": 15e9, "grabbed": now}},
+                            packs={"10:1": {"result": "grabbed", "dl": "X", "ts": now - 600, "sid": 10, "title": "x"}})
+        r = run(A, d, st, cfg, packs_step=False)
+        A, d, st2, cfg = env("pending", 10e9, whole={"10:1": {"since": now, "size": 15e9, "grabbed": now}},
+                             packs={"10:1": {"result": "grabbed", "ts": now - 60, "sid": 10, "title": "x"}})
+        r2 = run(A, d, st2, cfg, packs_step=False)
+        check(ver, "whole seasons: just imported, nothing more is reserved; grabbed and not queued yet, its size is",
+              r["err"] is None and not r["deleted"] and r2["err"] is None and r2["deleted"] == [905, 906, 907, 908]
+              and "S1 whole season (15.0 GB): downloading" in r2["out"],
+              f"{r['err']!r} {r['deleted']}\n{r['out']}\n{r2['err']!r} {r2['deleted']}\n{r2['out']}")
+
+        # a grabbed pack that stalls: removed, and the season waits for another one
+        st = {"packs": {"10:1": {"result": "grabbed", "dl": "DL1", "ts": now - 6 * 86400, "moved": now - 4 * 86400,
+                                 "left": 5e9, "sid": 10, "title": "S.S01"}},
+              "whole_seasons": {"10:1": {"since": now - 6 * 86400, "size": 15e9, "grabbed": now - 6 * 86400}}}
+        q = {"id": 77, "downloadId": "DL1", "sizeleft": 5e9, "status": "warning", "trackedDownloadState": "downloading"}
+        A = apis(aw, sonarr={("DELETE", "/queue/77"): None})
+        _, err, _ = run_quiet(aw.season_packs, A, st, False, "alice", {"plans": [], "downloads": {"DL1": [q]}, "my_sids": {10}})
+        check(ver, "whole seasons: its pack stalls: removed, the season waits for another",
+              err is None and st["packs"]["10:1"]["result"] == "stalled" and not st["whole_seasons"]["10:1"]["grabbed"],
+              f"{err!r} {st}")
+
+        # the setting off: the 0.1 fallback measures room at S's own place, so the same 18 GB pack
+        # that waits above (after B's next 3) is grabbed right away, pushing B's episodes out
+        aw.WHOLE_SEASON_PACKS = False
+        A, d, st, cfg = env("off", 10e9, releases=[rel("p18", 18e9)])
+        r = run(A, d, st, cfg)
+        aw.WHOLE_SEASON_PACKS = saved[0]
+        check(ver, "whole seasons: off, the pack is measured at the show's own place, as before",
+              r["err"] is None and not st.get("whole_seasons") and r["grabs"] == ["p18"],
+              f"{r['err']!r} {st.get('whole_seasons')} {r['grabs']}\n{r['out']}")
+
+        # config
+        path = os.path.join(WORK, ver + "-whole.toml")
+        errs = []
+        for line in ('whole_season_packs = 1', 'whole_season_alert_days = -1'):
+            with open(path, "w") as f:
+                f.write('[users.a]\nvolume = "/Volumes/A"\ndownloads = "/Volumes/A/Downloads"\njellyfin_user = "a"\n'
+                        f'seerr_id = 1\n[seerr]\nsettings = "s.json"\n[window]\n{line}\n')
+            errs.append(run_quiet(aw.real_load_config, path)[1])
+        check(ver, "whole seasons: whole_season_packs must be true or false, whole_season_alert_days a number >= 0",
+              isinstance(errs[0], aw.ConfigError) and "whole_season_packs must be true or false" in str(errs[0])
+              and isinstance(errs[1], aw.ConfigError) and "whole_season_alert_days" in str(errs[1]), f"{errs}")
+    finally:
+        aw.WHOLE_SEASON_PACKS, aw.WHOLE_SEASON_ALERT = saved
+        aw.notify = lambda title, body, urgent=False: None
+
+
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")
