@@ -132,38 +132,34 @@ def torrent_links(A, d, t, media_only=False):
     """(highest and lowest hardlink count, bytes on disk, a file is missing) over a torrent's files;
     files set to "do not download" in qBittorrent are never on disk and don't count. media_only:
     only its video files (what an import links into the library)."""
-    hi, lo, size, missing = 0, None, 0, False
-    files = torrent_files(A, d, t["hash"])
-    largest = max((f.get("size") or 0 for f in files if f["name"].lower().endswith(settings.MEDIA_EXT)), default=0)
-    for f in files:
-        if f.get("priority", 1) == 0 or (media_only and not is_media(f["name"], f.get("size"), largest)):
-            continue
-        try:
-            sb = os.lstat(os.path.join(t["save_path"], f["name"]))
-        except FileNotFoundError:
-            missing = True
-            continue
-        hi, lo = max(hi, sb.st_nlink), sb.st_nlink if lo is None else min(lo, sb.st_nlink)
-        size += sb.st_blocks * 512
-    return hi, lo or 0, size, missing
+    on, gone = torrent_disk_files(A, d, t)
+    vals = [v for v in on.values() if v[3] or not media_only]
+    links = [v[0] for v in vals]
+    return (max(links, default=0), min(links, default=0), sum(v[1] for v in vals),
+            any(media or not media_only for media in gone.values()))
 
 
 def torrent_disk_files(A, d, t):
-    """A torrent's files on disk, as {name: (hardlink count, bytes on disk, (device, inode), a video
-    file)}; files set to "do not download" and missing ones are left out."""
-    files = torrent_files(A, d, t["hash"])
-    largest = max((f.get("size") or 0 for f in files if f["name"].lower().endswith(settings.MEDIA_EXT)), default=0)
-    out = {}
-    for f in files:
-        if f.get("priority", 1) == 0:
-            continue
-        try:
-            sb = os.lstat(os.path.join(t["save_path"], f["name"]))
-        except FileNotFoundError:
-            continue
-        out[f["name"]] = (sb.st_nlink, sb.st_blocks * 512, (sb.st_dev, sb.st_ino),
-                          is_media(f["name"], f.get("size"), largest))
-    return out
+    """A torrent's files, read once per run: ({name: (hardlink count, bytes on disk, (device,
+    inode), a video file)} for the ones on disk, {name: a video file} for the missing ones).
+    Files set to "do not download" are never on disk and left out."""
+    cache = d.setdefault("_tdisk", {})
+    if t["hash"] not in cache:
+        files = torrent_files(A, d, t["hash"])
+        largest = max((f.get("size") or 0 for f in files if f["name"].lower().endswith(settings.MEDIA_EXT)), default=0)
+        on, gone = {}, {}
+        for f in files:
+            if f.get("priority", 1) == 0:
+                continue
+            media = is_media(f["name"], f.get("size"), largest)
+            try:
+                sb = os.lstat(os.path.join(t["save_path"], f["name"]))
+            except FileNotFoundError:
+                gone[f["name"]] = media
+                continue
+            on[f["name"]] = (sb.st_nlink, sb.st_blocks * 512, (sb.st_dev, sb.st_ino), media)
+        cache[t["hash"]] = (on, gone)
+    return cache[t["hash"]]
 
 
 def lost_from_library(A, d, t, linked):
@@ -171,7 +167,7 @@ def lost_from_library(A, d, t, linked):
     before (linked: {hash: [names]}, kept up to date here) and aren't any more. A file that was
     never linked (an extra Radarr doesn't import, an episode Sonarr skipped) doesn't count."""
     h = t["hash"].upper()
-    files = torrent_disk_files(A, d, t)
+    files = torrent_disk_files(A, d, t)[0]
     now_linked = {n for n, (links, _, _, media) in files.items() if media and links > 1}
     seen = set(linked.get(h, ())) & set(files)
     linked[h] = sorted(seen | now_linked)
@@ -193,8 +189,7 @@ def frees_space(A, d, st, vol, categories, path):
     a file of it leaves the library (free_packs_early: a file cleanup saw linked); or when it's the
     only file of its torrent still in the library (the whole torrent goes then). No otherwise: a
     seeding torrent (or something else) keeps the bytes, so deleting it would only lose an
-    episode. Raises util.Outage when the torrent adapter's client can't be read: every hardlinked
-    file would look held, and the window would plan as if its room were gone."""
+    episode. None (can't tell) when the torrent adapter's client can't be read."""
     try:
         sb = os.lstat(path)
     except FileNotFoundError:
@@ -203,16 +198,16 @@ def frees_space(A, d, st, vol, categories, path):
         return True
     cache = d.setdefault("_inodes", {})
     if vol not in cache:            # (once per run and volume: only needed when a file has another link)
-        inodes = {}
         ts = torrents(A, d) if A.get("torrent") is not None else []
-        if ts is None:
-            raise util.Outage(f"{A['torrent'].name} unreachable: can't tell which files its torrents hold")
+        inodes = None if ts is None else {}
         tracked = tracked_hashes(d)
-        for t in ts:
+        for t in ts or []:
             if cleanup_candidate(t, vol, categories, tracked):
-                for name, (_, _, ino, _) in torrent_disk_files(A, d, t).items():
+                for name, (_, _, ino, _) in torrent_disk_files(A, d, t)[0].items():
                     inodes[ino] = (t, name)
         cache[vol] = inodes
+    if cache[vol] is None:
+        return None
     hit = cache[vol].get((sb.st_dev, sb.st_ino))
     if hit is None or sb.st_nlink > 2:
         return False                # its other link isn't a torrent cleanup can remove
@@ -220,7 +215,7 @@ def frees_space(A, d, st, vol, categories, path):
     if settings.FREE_PACKS_EARLY and name in st.get("linked_seen", {}).get(t["hash"].upper(), ()):
         return True
     ino = (sb.st_dev, sb.st_ino)
-    return all(links <= 1 or i == ino for links, _, i, _ in torrent_disk_files(A, d, t).values())
+    return all(links <= 1 or i == ino for links, _, i, _ in torrent_disk_files(A, d, t)[0].values())
 
 
 def download_history(A, d, app, h):
@@ -355,7 +350,7 @@ def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset()
                 pinged[h] = int(time.time())
             continue
         if lost:
-            files = torrent_disk_files(A, d, t)
+            files = torrent_disk_files(A, d, t)[0]
             n_in = sum(1 for links, _, _, media in files.values() if media and links > 1)
             early.append((t, sum(b for links, b, _, _ in files.values() if links <= 1), len(lost), n_in))
         else:

@@ -2783,7 +2783,7 @@ def t_free_early(aw, ver):
 
         # eviction: show A has E1-E8 on disk (2 GB each), E6-E8 hardlinked from a seeding pack, E5
         # from a single-episode torrent; show B is new and needs room
-        def evict(name, early):
+        def evict(name, early, down=False):
             aw.FREE_PACKS_EARLY = early
             vol = os.path.join(WORK, ver, "fe-w" + name) + "/"
             pack, pfiles, ppaths = make_torrent(vol, "APack", ["e6.mkv", "e7.mkv", "e8.mkv"],
@@ -2809,7 +2809,8 @@ def t_free_early(aw, ver):
                       for sid, t in ((10, "A"), (11, "B"))]
             d = {"series": series, "tags": {"alice": 1}, "rtags": {}, "queue": [], "rqueue": [], "movies": [],
                  "requests": [], "roots": [{"path": vol + "Series", "freeSpace": 4e9}], "played": {"alice": []},
-                 "tv_requests": {}, "_eps": eps, "_torrents": [pack, single], "deleted": [], "deleted_until": iso(now)}
+                 "tv_requests": {}, "_eps": eps, "_torrents": None if down else [pack, single], "deleted": [],
+                 "deleted_until": iso(now)}
             st = {"searched": {}, "deferred": [], "arr_categories": ["tv-sonarr"]}
             by_hash = {pack["hash"]: pfiles, single["hash"]: sfiles}
             routes = {("PUT", "/episode/monitor"): None, ("POST", "/command"): None, ("GET", "/history"): imported}
@@ -2827,14 +2828,11 @@ def t_free_early(aw, ver):
         check(ver, "free packs early: files whose deletion frees nothing are kept and planned as taken (off)",
               e1 is None and del_off == [5] and e2 is None and del_on == [5, 6, 7, 8],
               f"off: {e1!r} deleted A E{del_off}\n{o1}\non: {e2!r} deleted A E{del_on}\n{o2}")
-        # qBittorrent unreachable: which files a torrent holds can't be told, so the window stops
-        vol = os.path.join(WORK, ver, "fe-down") + "/"
-        _, _, lib = make_torrent(vol, "P", ["e1.mkv"], ["e1.mkv"])
-        A = apis(aw)
-        d = {"_torrents": None, "queue": [], "rqueue": []}
-        _, err, _ = run_quiet(aw.frees_space, A, d, {}, vol, {"tv-sonarr"}, lib["e1.mkv"])
-        check(ver, "free packs early: qBittorrent unreachable while a library file has another link: an outage",
-              isinstance(err, aw.Outage), f"{err!r}")
+        # qBittorrent unreachable: which files a torrent holds can't be told. The window still runs,
+        # and deletes none of them this run
+        e3, del_down, o3 = evict("down", True, down=True)
+        check(ver, "free packs early: qBittorrent unreachable: the window runs, no hardlinked file is deleted",
+              e3 is None and del_down == [], f"{e3!r} deleted A E{del_down}\n{o3}")
 
         path = os.path.join(WORK, ver + "-free-early.toml")
         with open(path, "w") as f:
@@ -2855,20 +2853,25 @@ def t_whole(aw, ver):
     sids = [100 + n for n in range(1, 13)]           # show S: season 1, E1-E12, ~1.4 GB/ep estimated
 
     def env(name, free, *, s_files=None, b_missing=False, queue=(), whole=None, packs=None, releases=(),
-            played=False, searched=True):
+            played=False, searched=True, s_have=None, played_n=0, s2=False):
         """Show S (id 10) and show B (id 11, E1-E8 on disk, 2 GB each; or E1-E6 missing, ~3 GB each).
-        s_files: size of S's episode files on disk (None: S is missing). Returns what run() needs."""
+        s_files: size of S's episode files on disk (None: S is missing), for the episodes in s_have
+        (all by default); played: all of them watched, played_n: the first n. s2: S also has a
+        season 2 (E1-E3, ids 151-153, missing). Returns what run() needs."""
         vol = os.path.join(WORK, ver, "ws-" + name) + "/"
         eps = {10: [], 11: []}
         for n in range(1, 13):
             e = {"id": 100 + n, "seasonNumber": 1, "episodeNumber": n, "monitored": True, "hasFile": False,
                  "airDateUtc": iso(now - 400 * 86400)}
-            if s_files:
+            if s_files and (s_have is None or n in s_have):
                 path = vol + f"Series/S/s{n}.mkv"
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 open(path, "w").close()
                 e.update(hasFile=True, episodeFile={"id": 800 + n, "path": path, "size": s_files})
             eps[10].append(e)
+        for n in range(1, 4) if s2 else ():
+            eps[10].append({"id": 150 + n, "seasonNumber": 2, "episodeNumber": n, "monitored": True,
+                            "hasFile": False, "airDateUtc": iso(now - 300 * 86400)})
         os.makedirs(vol + "Series/S", exist_ok=True)
         os.makedirs(vol + "Series/B", exist_ok=True)
         for n in range(1, 7 if b_missing else 9):
@@ -2885,7 +2888,8 @@ def t_whole(aw, ver):
                    "tvdbId": 11, "monitored": True, "seasons": []}]
         d = {"series": series, "tags": {"alice": 1}, "rtags": {}, "queue": list(queue), "rqueue": [], "movies": [],
              "requests": [], "roots": [{"path": vol + "Series", "freeSpace": free}],
-             "played": {"alice": [e["episodeFile"]["path"] for e in eps[10] if played and e.get("hasFile")]},
+             "played": {"alice": [e["episodeFile"]["path"] for e in eps[10] if e.get("hasFile")
+                                  and (played or e["episodeNumber"] <= played_n)]},
              "tv_requests": {}, "_eps": eps, "_torrents": [], "deleted": [], "deleted_until": iso(now)}
         st = {"searched": {str(i): now - 4 * 86400 for i in sids} if searched and not s_files else {}, "deferred": []}
         if whole is not None:
@@ -2991,8 +2995,10 @@ def t_whole(aw, ver):
         A, d, st2, cfg = ondisk("disk-off")
         r2 = run(A, d, st2, cfg)
         aw.WHOLE_SEASON_PACKS = saved[0]
-        check(ver, "whole seasons: on disk, nothing of it is deleted to make room (setting off: it is)",
+        check(ver, "whole seasons: on disk, nothing of it is deleted to make room, and its room is taken first "
+              "(setting off: it is deleted)",
               r["err"] is None and not r["deleted"] and "S1 whole season (18.0 GB): on disk" in r["out"]
+              and not (r["searched_eps"] & set(range(201, 207)))
               and r2["err"] is None and r2["deleted"] and min(r2["deleted"]) > 803,
               f"on: {r['err']!r} {r['deleted']}\n{r['out']}\noff: {r2['err']!r} {r2['deleted']}")
 
@@ -3016,16 +3022,45 @@ def t_whole(aw, ver):
               f"{r['err']!r} {st.get('whole_seasons')} searched={sorted(st['searched'])}\n{r['out']}\n"
               f"{r2['err']!r} {st2.get('whole_seasons')}\n{r2['out']}\nbatch: {r3['err']!r} {st3.get('whole_seasons')}\n{r3['out']}")
 
+        # E11-E12 of a grabbed season left (E1-E10 watched): season 2 joins as usual
+        A, d, st, cfg = env("next", 40e9, s_files=1.5e9, played_n=10, s2=True,
+                            whole={"10:1": {"since": now, "size": 0, "grabbed": now}})
+        r = run(A, d, st, cfg, packs_step=False)
+        check(ver, "whole seasons: the next season joins while a grabbed one is being watched",
+              r["err"] is None and 151 in r["searched_eps"], f"{r['err']!r} searched={sorted(r['searched_eps'])}\n{r['out']}")
+
+        # room for the pack, but a download on its way takes most of the free space: no grab yet
+        upgrade = {"id": 3, "downloadId": "UP", "seriesId": 11, "episodeId": 201, "seasonNumber": 1, "size": 30e9,
+                   "sizeleft": 30e9, "title": "B.S01E01.2160p", "trackedDownloadState": "downloading",
+                   "protocol": "usenet", "outputPath": "/elsewhere/UP"}
+        A, d, st, cfg = env("coming", 40e9, whole=waiting(), queue=[upgrade], releases=[rel("p15", 15e9)])
+        r = run(A, d, st, cfg)
+        check(ver, "whole seasons: the pack waits while other downloads on their way take the free space",
+              r["err"] is None and not r["grabs"] and r["lookups"] == 0, f"{r['err']!r} {r['grabs']}\n{r['out']}")
+
+        # a single release downloaded and imported between two runs turns it back too
+        A, d, st, cfg = env("arrived", 10e9, s_files=1.5e9, s_have={1},
+                            whole={"10:1": {"since": now, "size": 15e9, "missing": sids}})
+        r = run(A, d, st, cfg, packs_step=False)
+        check(ver, "whole seasons: an episode on disk since the last run (a single release) turns it back",
+              r["err"] is None and "10:1" not in st["whole_seasons"] and "turned up" in r["out"],
+              f"{r['err']!r} {st.get('whole_seasons')}\n{r['out']}")
+
         # watched: it ends; a pack grabbed before whole seasons existed becomes one (migration)
         A, d, st, cfg = env("watched", 10e9, s_files=1.5e9, played=True, whole={"10:1": {"since": now, "size": 0, "grabbed": now}})
         r = run(A, d, st, cfg, packs_step=False)
         A, d, st2, cfg = env("migrate", 1e9, s_files=1.5e9, b_missing=True,
-                             packs={"10:1": {"result": "done", "ts": now - 86400}})
+                             packs={"10:1": {"result": "grabbed", "dl": "X", "ts": now - 86400, "sid": 10, "title": "x"}})
         r2 = run(A, d, st2, cfg, packs_step=False)
-        check(ver, "whole seasons: watched, it ends; a pack windarr grabbed before becomes a whole season",
+        A, d, st3, cfg = env("migrate-done", 1e9, s_files=1.5e9, b_missing=True,
+                             packs={"10:1": {"result": "done", "ts": now - 86400}})   # (or removed by hand)
+        r3 = run(A, d, st3, cfg, packs_step=False)
+        check(ver, "whole seasons: watched, it ends; a pack windarr is still following becomes a whole season",
               r["err"] is None and not st["whole_seasons"] and r2["err"] is None
-              and st2["whole_seasons"].get("10:1", {}).get("grabbed") and not r2["deleted"],
-              f"{r['err']!r} {st.get('whole_seasons')}; {r2['err']!r} {st2.get('whole_seasons')} {r2['deleted']}")
+              and st2["whole_seasons"].get("10:1", {}).get("grabbed") and not r2["deleted"]
+              and r3["err"] is None and not st3["whole_seasons"],
+              f"{r['err']!r} {st.get('whole_seasons')}; {r2['err']!r} {st2.get('whole_seasons')} {r2['deleted']}; "
+              f"{st3.get('whole_seasons')}")
 
         # imported a moment ago (its packs entry still says grabbed): nothing reserved on top of its
         # files, so nothing of B is deleted; grabbed but not in the queue yet: its size is reserved
@@ -3048,7 +3083,8 @@ def t_whole(aw, ver):
         A = apis(aw, sonarr={("DELETE", "/queue/77"): None})
         _, err, _ = run_quiet(aw.season_packs, A, st, False, "alice", {"plans": [], "downloads": {"DL1": [q]}, "my_sids": {10}})
         check(ver, "whole seasons: its pack stalls: removed, the season waits for another",
-              err is None and st["packs"]["10:1"]["result"] == "stalled" and not st["whole_seasons"]["10:1"]["grabbed"],
+              err is None and st["packs"]["10:1"]["result"] == "stalled" and not st["whole_seasons"]["10:1"]["grabbed"]
+              and st["whole_seasons"]["10:1"]["since"] > now - 60,
               f"{err!r} {st}")
 
         # the setting off: the 0.1 fallback measures room at S's own place, so the same 18 GB pack
