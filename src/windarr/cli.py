@@ -27,8 +27,8 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     is needed for the next 3 episodes of a series or a requested movie, furthest
     ahead first;
   - requested movies: once a movie is out (Radarr isAvailable), a
-    release lookup (Radarr interactive search; while missing every 6 h in the first
-    30 days after release, weekly after that) finds the
+    release lookup (Radarr interactive search, slow, so done after every user's window; while
+    missing every 6 h in the first 30 days after release, weekly after that) finds the
     release Radarr would pick; if one exists that fits or is rejected only for
     lack of space, its size is reserved before the rest of the TV, the TV window shrinks to
     make room, and the movie is searched once the space is really free. Nothing
@@ -219,11 +219,12 @@ def run(args, st):
     step(titles.tidy_seerr_deleted, A, d, args.dry_run)
     step(checks.check_shared_space, d, st, args.dry_run)
     step(downloads.misplaced_downloads, d, st, args.dry_run)
-    seen, report, pack_jobs = set(), [], []
+    seen, report, pack_jobs, lookup_jobs = set(), [], [], []
     again = bool(moved) and not args.dry_run            # moved: windows wait for settled data
     for label, cfg in ([] if again else settings.USERS.items()):
         try:
-            again |= bool(window.window(A, d, st, args.dry_run, label, cfg, seen, report, pack_jobs))
+            again |= bool(window.window(A, d, st, args.dry_run, label, cfg, seen, report, pack_jobs,
+                                        lookup_jobs))
         except Exception as e:   # one user's problem (e.g. an unmounted volume) mustn't stop the others
             # a real error wins over an outage: it's alerted right away (an outage only after a while)
             if failure is None or (isinstance(failure, util.Outage) and not isinstance(e, util.Outage)):
@@ -242,8 +243,10 @@ def run(args, st):
         step(downloads.stuck_regrabs, A, d, st, args.dry_run)  # (after the windows: a slow history doesn't hold them up)
     if args.dry_run or args.verbose:
         window.print_report(report)
-    # season packs (slow lookups) after every user's window, so none waits on another's lookup.
-    # API errors are logged and retried later; an outage goes to main()'s outage handling.
+    # movie release lookups and season packs (slow lookups) after every user's window, so none waits
+    # on another's lookup. API errors are logged and retried later; for season packs an outage goes
+    # to main()'s outage handling
+    window.movie_lookups(A, st, args.dry_run, lookup_jobs)
     for label, ctx in pack_jobs:
         try:
             window.season_packs(A, st, args.dry_run, label, ctx)
@@ -294,8 +297,8 @@ def run(args, st):
     if failure is not None:
         raise failure            # main() alerts (once per distinct error); next run is a full one
     st.update({"fp": fp, "last_full": now, "baseline_done": True})
-    if again or young:
-        st.pop("fp", None)   # next run is a full one
+    if again or young or lookup_jobs:
+        st.pop("fp", None)   # next run is a full one (a movie just looked up gets planned)
 
 
 def remonitor(S, ids):

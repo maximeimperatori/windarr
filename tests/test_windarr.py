@@ -2392,6 +2392,49 @@ def t_review10(aw, ver):
     check(ver, "review 10: a Jellyfin user name in another case is found", err is None and d and d["played"].get("alice"),
           f"err={err!r}")
 
+    # a movie's release lookup (slow) waits until after every user's window; a new movie is planned
+    # the run after, and while a lookup is due again the last one still plans it
+    vol = os.path.join(WORK, ver, "lookups") + "/"
+    os.makedirs(vol + "Movies", exist_ok=True)
+    movie = {"id": 8, "title": "N", "year": 2026, "path": vol + "Movies/N", "tags": [5], "monitored": True,
+             "hasFile": False, "isAvailable": True, "digitalRelease": iso(time.time() - 86400)}
+    searches = []
+    A = apis(aw, radarr={("GET", "/queue"): {"records": []}, ("GET", "/movie"): [movie],
+                         ("GET", "/tag"): [{"label": "alice", "id": 5}],
+                         ("GET", "/rootfolder"): [{"path": vol + "Movies", "freeSpace": 50e9}],
+                         ("POST", "/command"): lambda p, b, f: searches.append(b)},
+             seerr={("GET", "/request"): {"results": [], "pageInfo": {"results": 0}}},
+             qbit={("GET", "/torrents/info"): []})
+    A["sonarr"] = None
+    cfg = {"volume": vol, "downloads": (vol + "Downloads/",), "jellyfin_user": "alice", "seerr_id": 3}
+    saved_users, saved_shared = aw.USERS, aw.SHARED_VOLUME
+    aw.USERS, aw.SHARED_VOLUME = {"alice": cfg}, None
+    st, errs = {}, []
+
+    def win():           # (no /release route: a lookup inside the window would fail it)
+        jobs = []
+        errs.append(run_quiet(aw.window, A, dict(d, _torrents=[]), st, False, "alice", cfg, set(), [], None, jobs)[1])
+        return jobs
+    try:
+        d, err, _ = run_quiet(aw.gather, A, {})
+        errs.append(err)
+        jobs1 = win()
+        A["radarr"].routes[("GET", "/release")] = [{"size": 5e9, "rejected": False}]
+        errs.append(run_quiet(aw.movie_lookups, A, st, False, jobs1)[1])
+        size = st.get("movie_lookup", {}).get("8", {}).get("size")
+        del A["radarr"].routes[("GET", "/release")]
+        jobs2 = win()
+        searched = list(searches)
+        st["movie_lookup"]["8"]["ts"] -= 86400        # a day later: due again
+        jobs3 = win()
+    finally:
+        aw.USERS, aw.SHARED_VOLUME = saved_users, saved_shared
+    check(ver, "review 10: a movie's release lookup waits until after the windows; it's planned the run after",
+          errs == [None] * 5 and jobs1 == [("alice", movie)] and size == 5e9 and jobs2 == []
+          and searched == [{"name": "MoviesSearch", "movieIds": [8]}] and jobs3 == [("alice", movie)]
+          and searches == searched and "8" in st.get("movie_reserved", []),
+          f"errs={errs} jobs={jobs1, jobs2, jobs3} size={size} searches={searches} reserved={st.get('movie_reserved')}")
+
 
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
 TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10)

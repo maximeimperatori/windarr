@@ -265,7 +265,7 @@ def oversized_packs(A, st, dry, label, ctx):
     return removed and not dry
 
 
-def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None):
+def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=None):
     tag = d["tags"].get(label)
     if tag is None and d["rtags"].get(label) is None:
         return                 # no tag for this user in either app
@@ -312,7 +312,10 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None):
         raise RuntimeError(f"no Sonarr/Radarr root folder with free space info on {vol}")
     free = roots[0]["freeSpace"]
     if cfg.get("cap") is not None:      # a size cap: what's left under it, if the disk has that much
-        free = min(free, cfg["cap"] - util.folder_bytes(vol))   # (below 0 over the cap: the window shrinks)
+        # (below 0 over the cap: the window shrinks). Counted afresh every run, not cached: `free` must
+        # fall as fast as `inflight` grows, or capacity would rise while downloads run. Quick anyway: a
+        # window keeps few files (a few thousand take a fraction of a second)
+        free = min(free, cfg["cap"] - util.folder_bytes(vol))
     downloads.unblock_imports(A, d, st, vol, dry, label)
     downloads.resume_errored(A, d, st, vol, free, dry, label, cats)
     played = set(d["played"].get(label, []))
@@ -533,7 +536,12 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None):
             continue
         lk = lookups.get(mid)
         if not lk or time.time() - lk["ts"] > (settings.MOVIE_LOOKUP_RETRY if lk.get("error") else downloads.movie_lookup_interval(m)):
-            lk = lookups[mid] = downloads.movie_lookup(A, m, dry, label)
+            if lookup_jobs is None:
+                lk = lookups[mid] = downloads.movie_lookup(A, m, dry, label)
+            else:   # slow (up to 3 min): after every user's window (movie_lookups); till then the last one
+                lookup_jobs.append((label, m))
+                if not lk:
+                    continue   # never looked up: planned next run, once its size is known
         if lk.get("size"):   # a release exists that fits, or is rejected only for lack of space
             wanted.append({"m": m, "q": None, "kind": "missing", "size": lk["size"], "in": False,
                            "fits": lk.get("fits"), "lookup_ts": lk["ts"]})
@@ -915,6 +923,14 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None):
     if pack_jobs is not None:
         pack_jobs.append((label, dict(ctx, capacity=capacity)))
     return False
+
+
+def movie_lookups(A, st, dry, jobs):
+    """The movie release lookups the windows asked for (Radarr interactive searches, up to 3 minutes
+    each), after every user's window so none waits on another's. Their results are planned next run."""
+    lookups = st.setdefault("movie_lookup", {})
+    for label, m in jobs:
+        lookups[str(m["id"])] = downloads.movie_lookup(A, m, dry, label)
 
 
 def print_report(report):
