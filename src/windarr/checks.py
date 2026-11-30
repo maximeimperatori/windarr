@@ -27,6 +27,7 @@ def check_setup(A, st, dry):
                                       "adapters_in_use")):
         return {}
     problems, arr_cats, used, torrents_used, unchecked = {}, set(), set(), False, set()
+    tagged = set()                     # the users with a tag in Sonarr or Radarr
     no_adapter = set()                 # "app:client name" of torrent clients without an adapter
     covered = []                       # (app, client, its category field) of torrent clients an adapter covers
     covering = {"torrent": set(), "usenet": set()}   # the adapters that cover a client in use
@@ -60,12 +61,13 @@ def check_setup(A, st, dry):
                     no_adapter.add(f"{app}:{c.get('name')}")
             roots = [r.get("path") or "" for r in A[app].get("/rootfolder")]
             tags = {t.get("label"): t.get("id") for t in A[app].get("/tag")}
+            tagged |= set(tags)
             for label, cfg in settings.USERS.items():
                 vol = cfg["volume"]
                 if label not in tags:
                     continue
-                if not any(r.startswith(vol) for r in roots):
-                    problems[f"{app}:{label}:root"] = f"{name}: no root folder on {vol}"
+                if not any(util.in_folders(r, [vol]) for r in roots):
+                    problems[f"{app}:{label}:root"] = f"{name}: no root folder in {vol}"
                 # the clients for a user's titles, per protocol as Sonarr/Radarr pick them: those
                 # tagged for the user, else that protocol's untagged ones
                 mine = []
@@ -83,6 +85,10 @@ def check_setup(A, st, dry):
                         unchecked.add(c.get("name") or c.get("implementation") or "?")   # (its folders can't be read here)
                     else:
                         adapter.check(label, cfg, cat, problems)
+        for label in settings.USERS:
+            if (A.get("sonarr") or A.get("radarr")) and label not in tagged:
+                problems[f"users:{label}:tag"] = (f"no tag '{label}' in Sonarr or Radarr: a user's titles are the "
+                                                  f"ones with their tag ([users.{label}] in the config)")
         if A.get("sonarr") and not apps.default_server(A["cfg"]["sonarr"]).get("preventSearch"):
             problems["seerr:search"] = ("Seerr: 'Enable Automatic Search' is on for Sonarr (Settings > Services): "
                                         "requests get searched all at once")
@@ -93,7 +99,7 @@ def check_setup(A, st, dry):
                 if "HTTP 404" not in str(e):
                     raise                  # Seerr answered with an error: can't tell, not "missing"
                 who = None
-            if who != cfg["jellyfin_user"]:
+            if who is None or who.casefold() != cfg["jellyfin_user"].casefold():   # (names ignore case)
                 problems[f"seerr:user:{label}"] = (f"Seerr user {cfg['seerr_id']} is {who or 'missing'}, not "
                                                    f"{cfg['jellyfin_user']} ([users.{label}] seerr_id in the config)")
     except util.Outage:
@@ -143,8 +149,8 @@ def check_shared_space(d, st, dry):
     free = roots[0]["freeSpace"]
     if free < settings.LOW_SPACE_ALERT and not st.get("low_space_alerted"):
         name = os.path.basename(settings.SHARED_VOLUME.rstrip("/"))
-        msg = (f"{name} has {free / 1e9:.0f} GB free. Every volume on that drive draws from the same free "
-               f"space, so none can grow once it's gone.")
+        msg = (f"{name} has {free / 1e9:.0f} GB free. Every volume and folder on that drive draws from the "
+               f"same free space, so none can grow once it's gone.")
         util.log(msg, dry)
         if not dry:
             util.notify(f"windarr: {name} is running low", msg)

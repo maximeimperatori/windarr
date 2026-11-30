@@ -163,6 +163,18 @@ def apis(aw, **routes):
     return A
 
 
+@contextlib.contextmanager
+def only_users(aw, *labels):
+    """Only these users for a while: a setup check fixture that has no tag for the others would
+    report them (a user needs a tag)."""
+    saved = aw.USERS
+    aw.USERS = {k: v for k, v in saved.items() if k in labels}
+    try:
+        yield
+    finally:
+        aw.USERS = saved
+
+
 def run_quiet(fn, *a):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
@@ -425,7 +437,8 @@ def t_setup(aw, ver):
     saved = {k: getattr(aw, k) for k in ("SAB_INI", "STATE_PATH", "load_state", "save_state", "run")
              if hasattr(aw, k)}
     try:
-        _t_setup(aw, ver)
+        with only_users(aw, "alice", "bob"):   # (carol has no tag in its fixture)
+            _t_setup(aw, ver)
     finally:
         for k, v in saved.items():
             setattr(aw, k, v)   # (later tests keep the harness's guards)
@@ -514,6 +527,27 @@ def _t_setup(aw, ver):
     check(ver, "setup: a Seerr error is no problem found (the check fails), a 404 is one",
           isinstance(err, RuntimeError) and probs is None and err404 is None and list(probs404) == ["seerr:user:alice"],
           f"err={err!r} probs={probs} 404={probs404} {err404!r}")
+    # a root folder that is the user's space itself; a user needs a tag in Sonarr or Radarr (one is
+    # enough); a Seerr user's Jellyfin name in another case is the same name
+    roots = A["sonarr"].routes[("GET", "/rootfolder")]
+    A["sonarr"].routes[("GET", "/rootfolder")] = [{"path": "/Volumes/Alice"}, {"path": "/Volumes/Bob/Series"}]
+    probs_top, err_top, _ = run_check({})
+    A["sonarr"].routes[("GET", "/rootfolder")] = roots
+    A["sonarr"].routes[("GET", "/tag")] = [{"label": "alice", "id": 1}]
+    probs_one, err_one, _ = run_check({})
+    A["radarr"].routes[("GET", "/tag")] = [{"label": "alice", "id": 1}]
+    probs_none, err_none, _ = run_check({})
+    A["sonarr"].routes[("GET", "/tag")] = A["radarr"].routes[("GET", "/tag")] = tags
+    A["seerr"].routes[("GET", "/user/3")] = {"jellyfinUsername": "Alice"}
+    probs_case, err_case, _ = run_check({})
+    A["seerr"].routes[("GET", "/user/3")] = {"jellyfinUsername": "alice"}
+    check(ver, "setup: a root folder can be the user's space itself", err_top is None and probs_top == {},
+          f"err={err_top!r} problems={probs_top}")
+    check(ver, "setup: a user needs a tag in Sonarr or Radarr (one is enough)",
+          err_one is None and probs_one == {} and err_none is None and list(probs_none) == ["users:bob:tag"],
+          f"one app: {probs_one} {err_one!r}; neither: {probs_none} {err_none!r}")
+    check(ver, "setup: a Seerr user's Jellyfin name may differ in case", err_case is None and probs_case == {},
+          f"err={err_case!r} problems={probs_case}")
     # relative folders: qBittorrent's under its default save folder, SABnzbd's under complete_dir;
     # SABnzbd category names in any case
     with open(ini, "w") as f:
@@ -818,7 +852,8 @@ def t_users(aw, ver):
                             for c in aw.USERS.values()})
             A["cfg"]["sonarr"][0]["preventSearch"] = True
             st = {}
-            probs, err, out = run_quiet(aw.check_setup, A, st, False)
+            with only_users(aw, "carol"):
+                probs, err, out = run_quiet(aw.check_setup, A, st, False)
             ok = err is None and bool(probs) == want_problem and (not want_problem or "qbit:tv-sonarr" in probs)
             check(ver, f"users: setup check uses the untagged clients for a user without their own "
                        f"({'wrong folder' if want_problem else 'fine'})",
@@ -1334,7 +1369,8 @@ def t_clients(aw, ver):
         saved_ini, aw.SAB_INI = aw.SAB_INI, None
         st = {}
         try:
-            probs, err, out = run_quiet(aw.check_setup, A, st, False)
+            with only_users(aw, "alice"):
+                probs, err, out = run_quiet(aw.check_setup, A, st, False)
         finally:
             aw.SAB_INI = saved_ini
         return probs, err, out, st, A
@@ -2304,8 +2340,61 @@ def t_jf(aw, ver):
           and d["played"]["alice"], f"err={err!r}")
 
 
+# ------------------------------------------------------------------ review 10 (2026-11-30)
+def t_review10(aw, ver):
+    if not hasattr(aw, "remonitor"):
+        return check(ver, "review 10: re-monitoring, user names, Jellyfin name case", False, "not in this version")
+    # re-monitoring: one gone episode fails a call for several (Sonarr monitors the rest, then
+    # answers 500); by itself a gone one answers 404; another error is tried again next run
+    monitored, exist = set(), {1, 2, 3}
+
+    def put(p, b, f):
+        ids = b["episodeIds"]
+        if ids == [3]:
+            raise RuntimeError("sonarr PUT /episode/monitor: HTTP 500 b'database is locked'")
+        if len(ids) == 1 and ids[0] not in exist:
+            raise RuntimeError("sonarr PUT /episode/monitor: HTTP 404 b''")
+        monitored.update(i for i in ids if i in exist and i != 3)
+        if any(i not in exist or i == 3 for i in ids):
+            raise RuntimeError("sonarr PUT /episode/monitor: HTTP 500 b'Expected query to return 3 rows'")
+    A = apis(aw, sonarr={("PUT", "/episode/monitor"): put})
+    retry, err, _ = run_quiet(aw.remonitor, A["sonarr"], [1, 2, 9])
+    retry2, err2, _ = run_quiet(aw.remonitor, A["sonarr"], [2, 3])
+    calls = len(A["sonarr"].calls)
+    retry3, err3, _ = run_quiet(aw.remonitor, A["sonarr"], [1, 2])
+    check(ver, "review 10: re-monitoring forgets gone episodes and tries ones Sonarr failed on again next run",
+          err is None and retry == [] and err2 is None and retry2 == [3] and monitored == {1, 2}
+          and err3 is None and retry3 == [] and len(A["sonarr"].calls) == calls + 1,
+          f"retry={retry} {err!r} retry2={retry2} {err2!r} retry3={retry3} monitored={monitored}")
+
+    # a user is named after their tag: Sonarr/Radarr tags are lowercase letters, digits and -
+    path = os.path.join(WORK, ver + "-review10.toml")
+    user = ('[users.{0}]\nvolume = "/Volumes/{0}"\ndownloads = "/Volumes/{0}/Downloads"\njellyfin_user = "{0}"\n'
+            'seerr_id = 1\n[seerr]\nsettings = "s.json"\n')
+    errs = []
+    for label in ("Alice", "al_ice"):
+        with open(path, "w") as f:
+            f.write(user.format(label))
+        errs.append(run_quiet(aw.real_load_config, path)[1])
+    check(ver, "review 10: a user name that can't be a Sonarr/Radarr tag is refused",
+          all(isinstance(e, aw.ConfigError) and "lowercase" in str(e) for e in errs), f"{errs}")
+
+    # Jellyfin user names ignore case: the config's alice is Jellyfin's Alice
+    A = apis(aw, sonarr={("GET", "/series"): [], ("GET", "/tag"): [{"label": "alice", "id": 1}],
+                         ("GET", "/queue"): {"records": []}, ("GET", "/rootfolder"): []},
+             radarr={("GET", "/queue"): {"records": []}, ("GET", "/movie"): [], ("GET", "/tag"): [],
+                     ("GET", "/rootfolder"): []},
+             seerr={("GET", "/request"): {"results": [], "pageInfo": {"results": 0}}},
+             qbit={("GET", "/torrents/info"): []},
+             jf={("GET", "/Users"): [{"Name": "Alice", "Id": "u1"}],
+                 ("GET", "/Users/u1/Items"): {"Items": [{"Path": "/Volumes/Alice/Series/S/e1.mkv"}]}})
+    d, err, _ = run_quiet(aw.gather, A, {})
+    check(ver, "review 10: a Jellyfin user name in another case is found", err is None and d and d["played"].get("alice"),
+          f"err={err!r}")
+
+
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")

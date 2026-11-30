@@ -7,7 +7,7 @@ tag, a Jellyfin (or Emby) account and a Seerr account; the config file says whic
 It works with Sonarr, Radarr or both: whichever Seerr has a default server for. The TV parts
 below need Sonarr, the movie parts Radarr.
 
-For each Sonarr series tagged with a user's tag and stored on that user's volume, it lines up the
+For each Sonarr series tagged with a user's tag and stored in that user's space, it lines up the
 unwatched episodes of the seasons requested in Seerr, in order, and keeps a window:
   - every series keeps its next 3 unwatched episodes ready (window.ahead; on disk or
     downloading), filled in rounds across the user's series (the next episode of
@@ -38,9 +38,9 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     imported; episodes on disk but outside the window are unmonitored ("upgrades
     paused") and re-monitored when they're back in it;
   - unaired episodes hold space only once they air within 7 days;
-  - downloads on the user's volume that Sonarr/Radarr won't import only because
+  - downloads in the user's space that Sonarr/Radarr won't import only because
     of their free-space check (pointless for a same-volume hardlink/move) are
-    imported via Manual Import; torrents stuck in error after a full volume are
+    imported via Manual Import; torrents stuck in error after their space filled up are
     resumed once what's left fits;
   - with qBittorrent: the user's finished torrents are removed (with their files) once their files
     are no longer hardlinked into the library (watched and deleted by Media
@@ -53,14 +53,14 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
   - "ghost" downloads (with qBittorrent): Sonarr remembers (in memory, until it restarts) every
     download it imported, so when an episode whose file was deleted to make room
     comes back and Sonarr grabs the same release again, that download never shows
-    in its queue and is never imported. Such torrents on the user's volume (newest
+    in its queue and is never imported. Such torrents in the user's space (newest
     Sonarr history event for the hash is a grab, not in the queue, not hardlinked
     into the library) are treated as queued: their space counts, they're imported
     via Manual Import once finished and their episode is in the window, and
     they're removed through qBittorrent when they fall outside it. One that
     still isn't imported after 3 tries is marked failed in Sonarr (blocklisted,
     so another release gets picked) and removed.
-Watched = played in Jellyfin (or Emby) by the volume's user. Nothing here deletes watched episodes:
+Watched = played in Jellyfin (or Emby) by the user whose space it's in. Nothing here deletes watched episodes:
 something else must (e.g. Media Cleaner for Jellyfin), or their space never comes back.
 Episodes Sonarr still lists after their file was deleted (Sonarr rescans only every 12 h) are
 treated as watched if that user played them (remembered, since Jellyfin forgets deleted items),
@@ -76,8 +76,8 @@ user does the same, when Seerr accepts one. Sonarr's MissingFromDisk history is 
 A title lives in one folder. When someone requests a show/movie that's in another user's
 library: if it has nothing on disk (watched and deleted), it moves to the requester (folder,
 quality profile, tag); otherwise a push goes out once (they can't watch it
-there). Tags follow the volume: a user's tag is removed from titles not on their volume (they'd
-split its downloads) and added to titles on it (Seerr doesn't tag an admin's requests).
+there). Tags follow where a title is: a user's tag is removed from titles not in their space
+(they'd split its downloads) and added to titles in it (Seerr doesn't tag an admin's requests).
 For a show, the seasons a user requested themselves define what the window fetches.
 Empty leftovers are removed from Radarr/Sonarr after 7 days: unmonitored movies without a file,
 and shows with no files and nothing monitored (specials aside) unless they're still running and
@@ -86,7 +86,7 @@ requested instead of "Deleted", its requests go away).
 
 Hourly it checks the settings of other apps it relies on (hardlinks and "unmonitor deleted" in
 Sonarr/Radarr, completed download handling, per-user download clients, qBittorrent/SABnzbd category
-folders on each user's volume, Seerr's Sonarr automatic search off, Seerr user ids): while one is
+folders in each user's space, Seerr's Sonarr automatic search off, Seerr user ids): while one is
 wrong, every run stops before changing anything, and the problem is pushed once (check_setup).
 
 It also runs the search Seerr used to run on new TV requests of series no window manages
@@ -236,12 +236,8 @@ def run(args, st):
         stale = [] if again else [i for i in st.get(key, []) if i not in seen]
         if stale and A.get("sonarr"):
             util.log(f"re-monitor {len(stale)} episodes of series no longer managed ({key})", args.dry_run)
-            if not args.dry_run:
-                try:
-                    A["sonarr"].call("PUT", "/episode/monitor", body={"episodeIds": stale, "monitored": True})
-                except RuntimeError as e:
-                    util.log(f"  (some no longer exist: {e})")
-            st[key] = [i for i in st.get(key, []) if i in seen]
+            retry = [] if args.dry_run else remonitor(A["sonarr"], stale)
+            st[key] = [i for i in st.get(key, []) if i in seen or i in retry]
     if st.get("torrent_clients_without_adapter"):   # (the adapters' clients: the windows handle theirs)
         step(downloads.stuck_regrabs, A, d, st, args.dry_run)  # (after the windows: a slow history doesn't hold them up)
     if args.dry_run or args.verbose:
@@ -300,6 +296,26 @@ def run(args, st):
     st.update({"fp": fp, "last_full": now, "baseline_done": True})
     if again or young:
         st.pop("fp", None)   # next run is a full one
+
+
+def remonitor(S, ids):
+    """Monitor Sonarr episodes `ids` again. Returns the ones to try again next run (an episode that's
+    gone is done with). One gone episode fails a call for several: Sonarr monitors the others, then
+    answers 500. So after an error each is tried by itself, where a gone one answers 404."""
+    try:
+        S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": True})
+        return []
+    except RuntimeError as e:
+        util.log(f"  (re-monitor: {e}; one by one)")
+    retry = []
+    for i in ids:
+        try:
+            S.call("PUT", "/episode/monitor", body={"episodeIds": [i], "monitored": True})
+        except RuntimeError as e:
+            if "HTTP 404" not in str(e):
+                retry.append(i)
+                util.log(f"  (episode {i} is tried again next run: {e})")
+    return retry
 
 
 def alert(title, msg):

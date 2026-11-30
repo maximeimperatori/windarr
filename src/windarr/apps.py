@@ -79,17 +79,18 @@ def gather(A, st):
         if label not in d["tags"]:
             continue
         name = cfg["jellyfin_user"]
+        key = name.casefold()          # (Jellyfin user names ignore case)
 
         def played_items():
-            return A["jf"].get(f"/Users/{uids[name]}/Items", Recursive="true", IncludeItemTypes="Episode",
+            return A["jf"].get(f"/Users/{uids[key]}/Items", Recursive="true", IncludeItemTypes="Episode",
                                IsPlayed="true", Fields="Path", EnableImages="false")["Items"]
 
         def fetch_uids():
-            new = {u["Name"]: u["Id"] for u in A["jf"].get("/Users")}
-            if name not in new:
+            new = {u["Name"].casefold(): u["Id"] for u in A["jf"].get("/Users")}
+            if key not in new:
                 raise RuntimeError(f"Jellyfin user {name!r} not found")
             return new
-        cached = name in uids
+        cached = key in uids
         if not cached:
             uids = fetch_uids()
         try:

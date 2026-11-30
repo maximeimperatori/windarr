@@ -7,7 +7,7 @@ from . import settings, util, apps, downloads
 
 def requested_seasons(d, s, eps, user):
     """Seasons of series `s` that `user` asked for in Seerr: their requests, and ones made on their
-    behalf (Seerr stored a folder on their volume with it); None when there are none (then Sonarr's
+    behalf (Seerr stored a folder in their space with it); None when there are none (then Sonarr's
     monitoring rules). Someone else's request for a show in this user's library doesn't count.
     A request that covered every season out at the time also covers seasons premiering later;
     one for specific seasons covers only those."""
@@ -33,8 +33,8 @@ def wants_new_seasons(d, s, eps, user):
 
 
 def season_requests(d, s, user):
-    """`user`'s Seerr requests for show `s` and the ones made on their behalf (a folder on their
-    volume stored with it), as d["tv_requests"] tuples. Season-less ones are ignored."""
+    """`user`'s Seerr requests for show `s` and the ones made on their behalf (a folder in their
+    space stored with it), as d["tv_requests"] tuples. Season-less ones are ignored."""
     return [x for x in d["tv_requests"].get(s.get("tvdbId"), []) if x[2] and user in (x[0], x[3])]
 
 
@@ -225,9 +225,9 @@ def check_shared(A, d, st, dry):
         Downloads already started into the old folder (Radarr searches right away) are removed;
         the requester's window fetches it again into their folder;
       - otherwise it's genuinely shared: push a notification once (they can't watch it there).
-    Titles on no user's volume are left alone. Then tags follow the volume: a user's tag is removed
-    from titles not on their volume (they'd split its downloads over two users' download clients)
-    and added to titles on it (Seerr's override rules, which tag requests, skip admins). The first
+    Titles in no user's space are left alone. Then tags follow where a title is: a user's tag is
+    removed from titles not in their space (they'd split its downloads over two users' download
+    clients) and added to titles in it (Seerr's override rules, which tag requests, skip admins). The first
     run only records what's already there.
     Sets d["_moved"] once something moved (the windows then wait for the next run)."""
     first = "shared_seen" not in st
@@ -324,7 +324,7 @@ def check_shared(A, d, st, dry):
             ("sonarr", d["series"], d["tags"], "show", "/series/editor", "seriesIds"),
             ("radarr", d["movies"], d["rtags"], "movie", "/movie/editor", "movieIds")):
         user_of = {tags[l]: l for l in settings.USERS if l in tags}
-        to_add = {}   # user -> titles on their volume without their tag (one call per user)
+        to_add = {}   # user -> titles in their space without their tag (one call per user)
         for it in items:
             o = util.owner_of(it.get("path"))
             if o in tags and tags[o] not in (it.get("tags") or []):

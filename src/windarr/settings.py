@@ -157,6 +157,9 @@ def load_config(path):
         raise ConfigError(f"{path}: no [users.<tag>] sections: at least one user is needed")
     new_users = {}
     for label, u in users.items():
+        if not re.fullmatch(r"[a-z0-9-]+", label):   # (Sonarr/Radarr lowercase a tag, and allow only these)
+            raise ConfigError(f"{path}: [users.{label}]: a user is named after their Sonarr/Radarr tag, and "
+                              f"tags are lowercase letters, digits and -")
         sec = check(u, f"users.{label}", ("volume", "folder", "downloads", "jellyfin_user", "seerr_id", "margin_gb",
                                           "cap_gb"), ("downloads", "jellyfin_user", "seerr_id"))
         if ("volume" in sec) == ("folder" in sec):

@@ -484,7 +484,7 @@ def research_marks(st, eids, sonarr_searches, monitored=frozenset()):
 def unblock_imports(A, d, st, vol, dry, label):
     """Sonarr/Radarr refuse an import when the volume has less free space than the file, even for
     a hardlink or a move within the same volume, which needs no space. For the user's downloads
-    that sit on their volume and are blocked only by that check, run the import via Manual Import."""
+    that sit in their space and are blocked only by that check, run the import via Manual Import."""
     tried = st.setdefault("manual_import", {})
     path_of = {s["id"]: s["path"] for s in d["series"]}
     live = set()

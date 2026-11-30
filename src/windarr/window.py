@@ -484,7 +484,8 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None):
         util.log(f"{label}: {by_id[sid]['title']} {', '.join(parts)}: deleted from disk, asking Sonarr to rescan", dry)
         if not dry:
             # watched or skipped: not wanted again (checked on fresh data: not an upgrade's old path)
-            ids = [e["id"] for e in apps.episodes(A, d, sid, fresh=True) if e["monitored"] and e["id"] in {x["id"] for x in eps}
+            gone = {x["id"] for x in eps}
+            ids = [e["id"] for e in apps.episodes(A, d, sid, fresh=True) if e["monitored"] and e["id"] in gone
                    and not apps.ep_on_disk(e)]
             if ids:
                 S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})

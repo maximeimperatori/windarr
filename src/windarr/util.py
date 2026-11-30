@@ -94,7 +94,7 @@ def in_folders(path, folders):
 
 
 def owner_of(path):
-    """The user whose volume `path` is on, else None."""
+    """The user whose space (volume or folder) `path` is in, else None."""
     for label, cfg in settings.USERS.items():
         if (path or "").startswith(cfg["volume"]):
             return label
