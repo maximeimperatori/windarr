@@ -2531,6 +2531,31 @@ def t_review11(aw, ver):
     check(ver, "review 11: requests Seerr no longer has are forgotten", err is None and st["shared_seen"] == ["tv:7"],
           f"err={err!r} seen={st['shared_seen']}")
 
+    # [window] season_pack_after_days: 0 never looks for packs (a grabbed one is still followed)
+    path = os.path.join(WORK, ver + "-review11.toml")
+    with open(path, "w") as f:
+        f.write('[users.a]\nvolume = "/Volumes/A"\ndownloads = "/Volumes/A/Downloads"\njellyfin_user = "a"\n'
+                'seerr_id = 1\n[seerr]\nsettings = "s.json"\n[window]\nseason_pack_after_days = -1\n')
+    bad = run_quiet(aw.real_load_config, path)[1]
+    it = {"in": True, "kind": "missing", "aired": True, "rank": 0, "e": {"id": 501, "seasonNumber": 1}}
+    plan = {"s": {"id": 50, "title": "X"}, "items": [it]}
+    looked = []
+    saved_after = aw.PACK_AFTER
+    try:
+        for after in (0, 3 * 86400):
+            aw.PACK_AFTER = after
+            A = apis(aw, sonarr={("GET", "/release"): []})
+            st = {"searched": {"501": now - 4 * 86400}}
+            run_quiet(aw.season_packs, A, st, True, "alice",
+                      {"plans": [plan], "downloads": {}, "my_sids": {50}, "capacity": 0, "wanted": [],
+                       "allocate": lambda cap: None})
+            looked.append([c[1] for c in A["sonarr"].calls])
+    finally:
+        aw.PACK_AFTER = saved_after
+    check(ver, "review 11: season_pack_after_days is a setting; 0 never looks for a season pack",
+          isinstance(bad, aw.ConfigError) and "season_pack_after_days" in str(bad) and "number" in str(bad)
+          and looked[0] == [] and looked[1] == ["/release"], f"bad={bad!r} looked={looked}")
+
 
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
 TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11)

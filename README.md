@@ -23,6 +23,14 @@ requested, as long as they fit. As you watch, the next episodes come in.
 - **Monitoring is the switch.** windarr monitors episodes once they're in the window, and
   searches for each one once when it enters. It unmonitors the rest and remembers them. They
   come back as you watch.
+- **Season packs.** When a whole season is in the window, windarr asks Sonarr for a season
+  search, so Sonarr can pick a pack if your profiles prefer one. When an episode still isn't found
+  3 days after its search (common for anime that only comes out as season batches), windarr
+  looks for a season pack that Sonarr would accept and grabs the one Sonarr ranks highest that
+  fits. The furthest-out episodes make way for it. If none fits, you get a push, and it looks
+  again every week. A pack that stalls for 3 days is removed and blocklisted, and so is a pack
+  early in its download that's too big for the room the window has for it. To never grab
+  packs this way, set `season_pack_after_days = 0` under `[window]`.
 - **Seerr requests decide what's wanted.** The seasons someone requested are fetched, and new
   seasons too if they asked for all of them. Shows nobody requested follow Sonarr's own
   monitoring. Requested movies get space right after every show's next episodes, and are

@@ -135,7 +135,8 @@ def season_packs(A, st, dry, label, ctx):
     drop the furthest-out episodes to fit it. Releases of unknown size and torrents reported with
     0 seeders are skipped. A grabbed pack that's actively downloading but makes no progress for
     PACK_STALL is removed and blocklisted so another can be tried. Otherwise push once for that
-    season. At most one lookup per user per run. API errors raise (RuntimeError is logged by run(),
+    season. At most one lookup per user per run. PACK_AFTER 0 ([window] season_pack_after_days):
+    no lookups, but packs grabbed earlier are still followed. API errors raise (RuntimeError is logged by run(),
     an outage goes to main()'s outage handling)."""
     S = A.get("sonarr")
     if S is None:
@@ -176,6 +177,8 @@ def season_packs(A, st, dry, label, ctx):
                 downloads.dequeue(S, q["id"], blocklist=True)
                 packs[key] = {"ts": 0, "result": "stalled", "pinged": pk.get("pinged")}
             return
+    if not settings.PACK_AFTER:
+        return
     searched = st.get("searched", {})
     stuck = {}
     for i, p in enumerate(plans):

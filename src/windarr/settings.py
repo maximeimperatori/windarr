@@ -39,6 +39,8 @@ AHEAD = 3                      # every series keeps its next this-many unwatched
 NEXT_SEASON_AT = 2             # start on the next season when this many unwatched are left
 FUTURE_DAYS = 7                # unaired episodes hold space only once they air within this many days
 PRUNE_AFTER = 7 * 86400        # empty entries are removed from Radarr/Sonarr after this (0: never)
+PACK_AFTER = 3 * 86400         # an episode in the window still not found this long after its search:
+                               # look for a season pack and grab one that fits (0: never)
 # size estimate for missing episodes when a series has no files yet: bytes per minute of runtime by
 # Sonarr quality profile id; the default suits 1080p WEB
 EST_PER_MIN = {}
@@ -47,12 +49,11 @@ SKIP_TAG = "no-window"
 # load_config's defaults: the values above, as they were before any config was read
 CONFIG_DEFAULTS = {k: globals()[k] for k in (
     "SEERR_URL", "JELLYFIN_URL", "QBIT_URL", "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD",
-    "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER", "EST_PER_MIN_DEFAULT")}
+    "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER", "PACK_AFTER", "EST_PER_MIN_DEFAULT")}
 TOO_BIG = 1.5                  # a dropped release this much above a series' usual episode size is blocklisted
 KEEP_SLACK = 2e9               # of that margin, episodes already on disk, queued or searched may
                                # use this much before being dropped (stops flip-flopping when a
                                # real release turns out bigger than the estimate)
-PACK_AFTER = 3 * 86400         # in-window episode still not found this long after its search: try a pack
 PACK_RETRY = 7 * 86400         # look for a season pack again this often while episodes stay unfound
 PACK_STALL = 3 * 86400         # a grabbed pack with no progress this long is removed and blocklisted
 PACK_OK_REJECTIONS = ("monitored", "free space", "disk space", "existing file", "upgrade")
@@ -213,7 +214,7 @@ def load_config(path):
                 opts[name] = dict(sec)
     qb, sab, ntfy = (built.get(n, {}) for n in ("QBittorrent", "Sabnzbd", "ntfy"))
     shared = section("shared_volume", ("path", "alert_below_gb", "clear_above_gb"), ("path",) if "shared_volume" in c else ())
-    win = section("window", ("ahead", "next_season_at", "margin_gb", "future_days"))
+    win = section("window", ("ahead", "next_season_at", "margin_gb", "future_days", "season_pack_after_days"))
     prune = section("prune", ("after_days",))
     sizes = section("size_estimates", ("default_mb_per_min", "profiles"))
     if ntfy.get("url") == "":
@@ -247,6 +248,7 @@ def load_config(path):
            "AHEAD": int(num(win, "window", "ahead", D["AHEAD"], minimum=1)),
            "NEXT_SEASON_AT": int(num(win, "window", "next_season_at", D["NEXT_SEASON_AT"])),
            "FUTURE_DAYS": num(win, "window", "future_days", D["FUTURE_DAYS"]),
+           "PACK_AFTER": num(win, "window", "season_pack_after_days", D["PACK_AFTER"], 86400),
            "PRUNE_AFTER": num(prune, "prune", "after_days", D["PRUNE_AFTER"], 86400),
            "EST_PER_MIN": {int(k): v * 1e6 for k, v in profiles.items()},
            "EST_PER_MIN_DEFAULT": num(sizes, "size_estimates", "default_mb_per_min", D["EST_PER_MIN_DEFAULT"], 1e6)}
