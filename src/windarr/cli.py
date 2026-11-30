@@ -85,9 +85,11 @@ monitor new seasons. Their Seerr entry is cleared too ("Clear Data": the title s
 requested instead of "Deleted", its requests go away).
 
 Hourly it checks the settings of other apps it relies on (hardlinks and "unmonitor deleted" in
-Sonarr/Radarr, completed download handling, per-user download clients, qBittorrent/SABnzbd category
-folders in each user's space, Seerr's Sonarr automatic search off, Seerr user ids): while one is
-wrong, every run stops before changing anything, and the problem is pushed once (check_setup).
+Sonarr/Radarr, completed download handling; for each user a tag, a root folder in their space and
+a download client; qBittorrent's login and qBittorrent/SABnzbd category folders in each user's
+space; Seerr's Sonarr automatic search off and its user ids; Seerr's default servers on every
+run): while one is wrong, every run stops before changing anything, and the problem is pushed
+once (check_setup).
 
 It also runs the search Seerr used to run on new TV requests of series no window manages
 (Seerr's Sonarr "Enable Automatic Search" is off, so Seerr no longer grabs whole
@@ -110,6 +112,7 @@ import argparse
 import fcntl
 import json
 import os
+import signal
 import sys
 import time
 import traceback
@@ -187,11 +190,7 @@ def run(args, st):
             raise                       # a problem is known and its fix can't be checked: alert this
         check_error, problems = e, {}   # nothing was wrong: the run goes on, this is alerted after it
     if problems:
-        if args.dry_run:
-            print("setup problem: a real run stops here, changes nothing and pushes this:\n"
-                  + str(util.SetupProblem(problems)))
-            return
-        raise util.SetupProblem(problems)
+        raise util.SetupProblem(problems)   # (a dry run: main() prints it, exit 1)
     clients.client_adapters(A, st)   # A["torrent"], A["usenet"]: the extras for the clients in use
     d = apps.gather(A, st)
     fp = apps.fingerprint(d)
@@ -331,6 +330,12 @@ def alert(title, msg):
     return 0 if sent else 1
 
 
+class Stopped(BaseException):
+    """SIGTERM in the middle of a run (systemd's time limit, launchctl bootout). A BaseException, so
+    no `except Exception` on the way stops it: main() saves what the run did so far (the windows
+    write unmonitored episodes into the state before unmonitoring them)."""
+
+
 def main():
     if sys.version_info < (3, 11):
         print("windarr needs Python 3.11 or newer (for tomllib)", file=sys.stderr)
@@ -340,8 +345,9 @@ def main():
     ap.add_argument("--release", action="store_true", help="re-monitor all deferred episodes")
     ap.add_argument("--undrop", metavar="TITLE", help="stop treating a show as dropped (deleted unwatched); "
                     "re-monitor its deleted episodes")
-    ap.add_argument("-v", "--verbose", action="store_true", help="print the windows after a run")
-    ap.add_argument("--config", default=settings.CONFIG_PATH, help=f"config file (default {settings.CONFIG_PATH})")
+    ap.add_argument("-v", "--verbose", action="store_true", help="print the windows when a run plans them")
+    ap.add_argument("--config", default=settings.CONFIG_PATH,
+                    help=f"config file (default {settings.CONFIG_PATH}; $WINDARR_CONFIG sets another)")
     args = ap.parse_args()
     # one run at a time (launchd and systemd timers never overlap a job with itself, but a manual run can)
     os.makedirs(os.path.dirname(state.STATE_PATH), exist_ok=True)
@@ -357,6 +363,10 @@ def main():
     rc = 0
     by_hand = manual or sys.stdout.isatty()   # (said, not pushed: the scheduled job still alerts it once)
     util.UNSENT.clear()
+
+    def stop(signum, frame):
+        raise Stopped()
+    signal.signal(signal.SIGTERM, stop)
     try:
         settings.load_config(args.config)      # a problem in it alerts once, like any other error (below)
         util.NOTIFIERS, notifier_problems = notifiers.build(settings.NOTIFIER_OPTIONS)
@@ -368,18 +378,21 @@ def main():
         st.pop("last_error", None)
         st.pop("outage_since", None)
         st.pop("outage_alerted", None)
+    except Stopped:
+        util.log("stopped (SIGTERM): saving what this run did so far")
+        rc = 143
     except util.Outage as e:
         if args.dry_run:
             raise
         st.setdefault("outage_since", time.time())
-        if time.time() - st["outage_since"] > settings.OUTAGE_ALERT_AFTER and not st.get("outage_alerted"):
+        if by_hand:                         # by hand: said right away (the job waits before it alerts)
+            util.log(f"{e}; nothing done")
+            rc = 1
+        elif time.time() - st["outage_since"] > settings.OUTAGE_ALERT_AFTER and not st.get("outage_alerted"):
             msg = f"{e} (for over {settings.OUTAGE_ALERT_AFTER // 60} minutes)"
             util.log(msg)
-            if by_hand:
-                rc = 1
-            else:
-                st["outage_alerted"] = True
-                rc = alert("windarr: an app can't be reached", msg)
+            st["outage_alerted"] = True
+            rc = alert("windarr: an app can't be reached", msg)
     except settings.ConfigError as e:
         if by_hand:                         # by hand: always said; the scheduled job still alerts it once
             print(f"config problem, nothing done: {e}")
@@ -422,6 +435,7 @@ def main():
             util.log(msg)
             st["last_error"] = sig
             rc = alert("windarr: setup problem" if isinstance(e, util.SetupProblem) else "windarr failed", msg)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)   # (the state gets saved, then it exits)
     if util.UNSENT:                              # pushes no notifier got: last in the output (notify-on-fail
         util.log("not pushed (no notifier got them):")   # pushes its last 15 lines), and exit 1
         for title, body in util.UNSENT[-7:]:

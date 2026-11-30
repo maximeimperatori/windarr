@@ -23,8 +23,9 @@ requested, as long as they fit. As you watch, the next episodes come in.
 - **Monitoring is the switch.** windarr monitors episodes once they're in the window, and
   searches for each one once when it enters. It unmonitors the rest and remembers them. They
   come back as you watch.
-- **Season packs.** When a whole season is in the window, windarr asks Sonarr for a season
-  search, so Sonarr can pick a pack if your profiles prefer one. When an episode still isn't found
+- **Season packs.** When a whole season is in the window, aired and missing (with the default
+  `ahead = 3`, a season of up to 3 episodes), windarr asks Sonarr for a season search, so Sonarr
+  can pick a pack if your profiles prefer one. When an episode still isn't found
   3 days after its search (common for anime that only comes out as season batches), windarr
   looks for a season pack that Sonarr would accept and grabs the one Sonarr ranks highest that
   fits. The furthest-out episodes make way for it. If none fits, you get a push, and it looks
@@ -38,19 +39,29 @@ requested, as long as they fit. As you watch, the next episodes come in.
 - **Watched means played in Jellyfin or Emby.** windarr never deletes watched episodes itself.
   Something else has to, such as the [Media Cleaner](https://github.com/shemanaev/jellyfin-plugin-media-cleaner)
   plugin for Jellyfin, or the space never comes back.
+- **What it does delete.** To make room for a show's next episodes or a requested movie, it
+  deletes unwatched episode files past the window, furthest out first, at most 10 a run, through
+  Sonarr. It removes queued downloads that fall outside the window, with their files. With
+  qBittorrent, it removes finished torrents once their library copy is gone.
 - **Dropped shows.** If someone deletes everything a show has on disk while some of it is still
-  unwatched, windarr treats the show as dropped and fetches nothing more of it.
-  `windarr --undrop TITLE` undoes that.
+  unwatched, windarr treats the show as dropped and fetches nothing more of it. A new Seerr
+  request for it by that user undoes that, and so does `windarr --undrop TITLE`.
 - **Housekeeping.**
   - With qBittorrent, it removes finished torrents once the library copy is gone (watched and
     deleted).
   - It imports downloads that Sonarr/Radarr refuse only because of their free-space check. That
     check is pointless for a hardlink, which takes no extra space.
-  - It handles re-grabs that Sonarr/Radarr won't import (see [Download clients](#download-clients)).
+  - It imports Sonarr's re-grabs that Sonarr won't import by itself, and tells you about Radarr's
+    (see [Download clients](#download-clients)).
   - It removes titles that stayed empty for a week from Sonarr/Radarr, and clears them in Seerr.
   - It keeps each title's tag in line with whose space the title is in.
   - When someone requests a title that's in another user's library and has nothing on disk,
     it moves the title to them.
+  - Also for titles in no user's space: it searches new Seerr TV requests (Seerr's own search is
+    off), switches off Sonarr seasons whose episodes are all unmonitored with nothing on disk
+    once they're done (so Seerr stops showing them as processing), and clears Seerr's entries
+    for titles with nothing on disk that Seerr shows as deleted, or as processing with nothing
+    monitored.
 - **Checks and pushes.** Every hour it checks the settings it relies on in the other apps (see
   [Settings windarr checks](#settings-windarr-checks)). While one is wrong, it changes nothing,
   and it sends a push about each problem once (see [Pushes](#pushes)).
@@ -74,15 +85,15 @@ The full rules are described at the top of [`src/windarr/cli.py`](https://gitlab
 - **[Seerr](https://github.com/seerr-team/seerr)** (or Jellyseerr), with a default server for
   Sonarr, Radarr or both. windarr reads their addresses and API keys, and the media server's API
   key, from Seerr's `settings.json`. So the machine running windarr must be able to read that
-  file.
+  file, and reach Sonarr and Radarr at the addresses Seerr has for them.
 - **Jellyfin or Emby**, with one account per user.
 - **Something that deletes watched files**, such as Media Cleaner for Jellyfin.
 - **Any download client** Sonarr/Radarr support. qBittorrent and SABnzbd get extras (see
   [Download clients](#download-clients)).
 - **A space of their own for each user**, holding that user's library and download folders.
   Both must be on the same disk, because imports are hardlinks. The space is either:
-  - **a volume**: a disk, a partition, or an APFS volume with a quota. windarr uses its free
-    space.
+  - **a volume**: a disk, a partition, or an APFS volume with a quota, given as its mount point
+    (such as `/Volumes/Alice/`). windarr uses its free space.
   - **a folder** on a disk shared with others, such as `/srv/media/alice/`, usually with a size
     cap (`cap_gb`). windarr counts what's in the folder, a hardlinked file once, and uses what's
     left under the cap, or the disk's free space if that's less.
@@ -118,17 +129,28 @@ space, which is set up in the apps themselves:
    searching.
 5. **Deleting watched files.** Set up Media Cleaner (or similar) to delete what each user has
    watched in their space.
+6. **The settings below.** Turn on what the list below asks for. Some are off by default:
+   "Unmonitor Deleted Episodes/Movies" in Sonarr and Radarr, and "Use Category paths in Manual
+   Mode" in qBittorrent. Each user's Seerr account must be their Jellyfin user (signed in with
+   Jellyfin), not a local Seerr account.
 
 ### Settings windarr checks
 
-windarr checks these settings every hour, and stops changing anything while one is wrong:
+windarr checks these settings every hour, and on every run while one is wrong. While one is
+wrong, it changes nothing:
 
 - In Sonarr/Radarr: "Use Hardlinks instead of Copy", "Unmonitor Deleted Episodes/Movies" and
   "Completed Download Handling" are on.
-- In Seerr: "Enable Automatic Search" is off for Sonarr, and each user's `seerr_id` is the Seerr
-  account of their Jellyfin user.
-- For qBittorrent and SABnzbd: each category's folder is in its user's download folders. For
-  qBittorrent, "Use Category paths in Manual Mode" is on too.
+- For each user: a tag named after them in Sonarr or Radarr. In each app that has their tag, a
+  root folder in their space, and an enabled download client tagged for them (or an untagged one).
+- In Seerr: a default (non-4K) server for Sonarr and/or Radarr (checked on every run), "Enable
+  Automatic Search" off for Sonarr, and each user's `seerr_id` is the Seerr account of their
+  Jellyfin user.
+- For qBittorrent: it accepts windarr's login, "Use Category paths in Manual Mode" (or
+  Automatic Torrent Management) is on, and each category's folders, unfinished ones too, are in
+  its user's download folders.
+- For SABnzbd, when `[clients.Sabnzbd] config` is set: each category's folder is in its user's
+  download folders.
 
 Separately, windarr sends a push once about each queued download that isn't in its user's
 download folders, since it counts against the wrong space and may be copied instead of
@@ -142,12 +164,14 @@ to `~/.config/windarr/config.toml` and fill it in. Every option is documented in
 ```
 mkdir -p ~/.config/windarr
 curl -o ~/.config/windarr/config.toml https://gitlab.com/mimperatori/windarr/-/raw/main/config.example.toml
-``` Only the users and Seerr's `settings.json` are
-required:
+```
+
+Only the users and Seerr's `settings.json` are required, plus `[seerr] url` and `[jellyfin] url`
+when Seerr or Jellyfin isn't on this machine at its default port:
 
 ```toml
 [users.alice]                      # named after alice's Sonarr/Radarr tag
-volume = "/Volumes/Alice/"         # a volume of her own
+volume = "/Volumes/Alice/"         # a volume of her own (its mount point)
 downloads = "/Volumes/Alice/Downloads/"
 jellyfin_user = "alice"
 seerr_id = 2
@@ -185,13 +209,16 @@ windarr is meant to run every minute. A run prints only what it changes, so a lo
 windarr pushes the problems it finds itself (see [Pushes](#pushes)).
 [`examples/notify-on-fail`](https://gitlab.com/mimperatori/windarr/-/blob/main/examples/notify-on-fail) is an optional safety net for when it can't.
 It's a wrapper that sends an ntfy push when a run exits with an error. windarr only does that
-when its own push didn't go out: it has no config, can't read it, has no working notifier, or
-crashed. To use it, put it in `~/.local/bin`, and put `NTFY_URL=https://ntfy.sh/<your-topic>` in
-`~/.config/notify-on-fail/config`:
+when its own push didn't go out: no notifier works, or it crashed before it could push. The
+examples below use it. Without it, leave it out of the command (the plist's
+`ProgramArguments`, the service's `ExecStart`, the cron line). To use it:
 
 ```
 curl -o ~/.local/bin/notify-on-fail https://gitlab.com/mimperatori/windarr/-/raw/main/examples/notify-on-fail
 chmod 755 ~/.local/bin/notify-on-fail
+mkdir -p ~/.config/notify-on-fail
+echo 'NTFY_URL=https://ntfy.sh/<your-topic>' > ~/.config/notify-on-fail/config
+chmod 600 ~/.config/notify-on-fail/config
 ```
 
 windarr then uses the same topic for its own pushes, unless its config's `[notifiers.ntfy]`
@@ -218,6 +245,7 @@ journalctl --user -u windarr       # its output
 
 ```
 * * * * * $HOME/.local/bin/notify-on-fail windarr $HOME/.local/bin/windarr >> $HOME/windarr.log 2>&1
+* * * * * $HOME/.local/bin/windarr >> $HOME/windarr.log 2>&1     # (without notify-on-fail)
 ```
 
 ## Usage
@@ -225,27 +253,45 @@ journalctl --user -u windarr       # its output
 ```
 windarr                  normal run (prints only what it changes)
 windarr --dry-run        show the windows and what it would do; changes nothing
-windarr -v               a normal run that also prints the windows
+windarr -v               a normal run that also prints the windows, when it plans them
 windarr --release        monitor everything it held back again, and forget it
 windarr --undrop TITLE   stop treating a show as dropped
 windarr --config FILE    another config file (or set $WINDARR_CONFIG)
 ```
 
-- Tag a series or movie `no-window` in Sonarr/Radarr to keep windarr away from it.
+- A run only plans the windows when something changed, or every 30 minutes, so `-v` usually
+  prints nothing while the job runs every minute. `--dry-run` always shows them.
+- Tag a series or movie `no-window` in Sonarr/Radarr to keep it out of its user's window:
+  windarr doesn't monitor, unmonitor, search or delete its episodes. It still keeps its tag in
+  line with its space, may move it to someone who requests it, removes it once it has stayed
+  empty for a week, and searches new Seerr requests for it.
+- To stop using windarr, stop the job first (unload the plist, disable the timer or remove the
+  cron line), then run `windarr --release`. Sonarr then downloads everything that's monitored
+  again. Shows windarr treats as dropped and seasons nobody requested stay unmonitored
+  (`windarr --undrop` a show first to get it back).
 - windarr keeps its state in `~/.local/state/windarr/state.json`. Deleting that file starts
-  over, but it also forgets what was held back, so run `windarr --release` first.
-- To stop using windarr, run `windarr --release` and stop running it. Sonarr then downloads
-  everything that's monitored again.
-- The exit code is 1 when a scheduled run hit a problem nobody was told about, because no
-  notifier got its push. A problem windarr pushed itself exits 0, so `notify-on-fail` doesn't
-  push it twice. A run by hand exits 1 for any problem, and prints it instead of pushing it.
+  over, but it also forgets what was held back: stop the job and run `windarr --release` first.
+- Exit codes: a scheduled run exits 1 when something went wrong that no notifier was told
+  about. A problem windarr pushed itself exits 0, so `notify-on-fail` doesn't push it twice. A
+  run by hand (`--dry-run`, `--release`, `--undrop`, or in a terminal) prints errors, setup and
+  config problems and apps it can't reach instead of pushing them, and exits 1 for them.
 
 ## Pushes
 
-windarr pushes only when something needs a look, and each problem once. That covers a setting
-that's wrong, an app it can't reach for a while, a download that won't be imported, a request
-for a title in someone else's library, or an error. Every notifier that's set up gets every
-push.
+windarr pushes only when something needs a look, and each problem once:
+
+- a setting it relies on is wrong (see [Settings windarr checks](#settings-windarr-checks)), or
+  the config has a problem
+- an app has been unreachable for 15 minutes, or a run failed with an error
+- a download that won't be imported, or one that isn't in its user's download folders
+- a request for a title that's in someone else's library
+- episodes that can't be found, with no season pack that fits
+- the drive in `[shared_volume]` running low on space
+- a plugin that can't be used
+- lookups for leftover downloads failing for a while
+
+Every notifier that's set up gets every push. With no notifier at all, they only go to the
+output.
 
 - **ntfy** is built in: set `[notifiers.ntfy] url` in the config to your topic's URL, on
   [ntfy.sh](https://ntfy.sh) or a server of your own (or set `$NTFY_URL`).
@@ -261,7 +307,10 @@ downloads from their queues. An adapter adds what only the client itself can do:
   without an adapter):
   - removes seeding copies once the library copy is deleted, and downloads that were never
     imported
-  - imports re-grabs Sonarr/Radarr won't import by themselves
+  - imports Sonarr's re-grabs that it won't import by itself (one still not imported after 3
+    tries is marked failed, so another release gets picked). For a Radarr re-grab it sends a
+    push 3 hours after it finished, and removes it 3 days after the grab unless you imported it
+    with Radarr's Manual Import.
   - resumes torrents stuck after a full disk
   - measures in-flight downloads exactly
   - checks its category folders ahead of time
@@ -310,7 +359,9 @@ settings go in windarr's config and are passed to the plugin:
 url = "http://localhost:9091"
 ```
 
-windarr goes on without a plugin it can't load or that fails, and pushes once about it.
+windarr goes on without a plugin it can't load or set up, and pushes once about it. Once it's
+running, an adapter method that raises (other than `util.Outage`, for a client that can't be
+reached) is an error like any other: the run stops, and you get a push.
 
 ## Development
 

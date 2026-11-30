@@ -2663,8 +2663,69 @@ def t_qbit_login(aw, ver):
           and "go together" in str(err), f"err={err!r}")
 
 
+
+# ------------------------------------------------------------------ SIGTERM mid-run (2026-11-30)
+def t_sigterm(aw, ver):
+    if not hasattr(aw, "Stopped"):       # (without the handler, the signal would end the tests)
+        return check(ver, "sigterm: a stopped run keeps what it did", False, "not in this version")
+    import signal
+    names = ("STATE_PATH", "load_state", "save_state", "load_config", "run")
+    saved = {k: getattr(aw, k) for k in names}
+    store = {}
+
+    def run(args, st):
+        st["deferred"] = [7]              # (the window writes these down before unmonitoring them)
+        os.kill(os.getpid(), signal.SIGTERM)
+        st["after"] = True                # never reached
+    aw.STATE_PATH = os.path.join(WORK, ver + "-term", "state.json")
+    aw.load_state, aw.save_state = (lambda: {}), (lambda st: store.update(st))
+    aw.load_config, aw.run = (lambda p: None), run
+    real_argv, real_term = sys.argv, signal.getsignal(signal.SIGTERM)
+    try:
+        sys.argv = ["windarr"]
+        rc, err, out = run_quiet(aw.main)
+    finally:
+        sys.argv = real_argv
+        signal.signal(signal.SIGTERM, real_term)
+        for k, v in saved.items():
+            setattr(aw, k, v)
+    check(ver, "sigterm: a stopped run saves what it did so far, and exits 143",
+          err is None and rc == 143 and store.get("deferred") == [7] and "after" not in store and "stopped" in out,
+          f"rc={rc} err={err!r} store={store} out={out!r}")
+
+    # by hand, an app that can't be reached is said right away (exit 1), and a dry run that finds a
+    # setup problem prints it and exits 1 too
+    names = ("STATE_PATH", "load_state", "save_state", "load_config", "run", "make_apis", "check_setup")
+    saved = {k: getattr(aw, k) for k in names}
+    aw.STATE_PATH = os.path.join(WORK, ver + "-byhand", "state.json")
+    aw.load_state, aw.save_state, aw.load_config = (lambda: {}), (lambda st: None), (lambda p: None)
+    results = []
+
+    def down(args, st):
+        raise aw.Outage("Sonarr unreachable: connection refused")
+    real_run = aw.run
+    real_argv = sys.argv
+    try:
+        for argv, run, make_apis, check_setup in (
+                (["windarr", "--release"], down, None, None),
+                (["windarr", "--dry-run"], real_run, lambda: {}, lambda A, st, dry: {"seerr:search": "Seerr: search is on"})):
+            sys.argv = argv
+            aw.run = run
+            if make_apis:
+                aw.make_apis, aw.check_setup = make_apis, check_setup
+            results.append(run_quiet(aw.main))
+    finally:
+        sys.argv = real_argv
+        for k, v in saved.items():
+            setattr(aw, k, v)
+    (rc1, err1, out1), (rc2, err2, out2) = results
+    check(ver, "by hand: an unreachable app is said right away (exit 1); a dry run's setup problem exits 1",
+          err1 is None and rc1 == 1 and "unreachable" in out1 and err2 is None and rc2 == 1 and "setup problem" in out2,
+          f"outage: {rc1} {err1!r} {out1!r}; setup: {rc2} {err2!r} {out2!r}")
+
+
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")

@@ -10,5 +10,7 @@ Description=windarr: each user's next episodes, within their space
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/notify-on-fail windarr %h/.local/bin/windarr
-# a oneshot has no start timeout: a run stuck on a stalled network drive would block the timer
-TimeoutStartSec=15min
+# a oneshot has no start timeout: a run stuck on a stalled network drive would block the timer.
+# Generous, though: a season pack lookup alone can take 15 minutes per user. A run stopped at the
+# limit saves what it did so far.
+TimeoutStartSec=2h

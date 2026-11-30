@@ -3,7 +3,8 @@
      Replace YOU with your user name (and the paths, if windarr or notify-on-fail are elsewhere:
      `command -v windarr` shows where pipx put it), save as
      ~/Library/LaunchAgents/org.example.windarr.plist, then:
-     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.example.windarr.plist -->
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.example.windarr.plist
+     Without notify-on-fail, keep only the last string (windarr's path) in ProgramArguments. -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>

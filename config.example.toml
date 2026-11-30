@@ -1,12 +1,12 @@
 # windarr configuration. Copy to ~/.config/windarr/config.toml (or point --config or
 # $WINDARR_CONFIG at it) and fill it in. Everything except [seerr] settings and the users is
-# optional; the values shown are the defaults.
+# optional; the values shown are the defaults, except where a comment says "e.g.".
 
 # One section per user, named after their Sonarr/Radarr tag. A user's series and movies are the
 # ones carrying that tag and stored in their space: a volume or a folder (windarr keeps tags in
 # line with spaces).
 [users.alice]
-volume = "/Volumes/Alice/"        # a volume of their own (must be mounted): their library and download folders
+volume = "/Volumes/Alice/"        # the mount point of a volume of their own: their library and download folders
 downloads = "/Volumes/Alice/Downloads/"   # where their download clients put their downloads (finished and
                                           # unfinished; a list for several), in their space: imports are hardlinks
                                           # (paths are compared as written, letter case included)
@@ -34,12 +34,13 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
 # client's implementation name in Sonarr/Radarr (letter case counts). The built-in ones:
 # [clients.QBittorrent]
 # url = "http://localhost:8080"
-# username = "admin"              # its Web UI login; leave both out if Options > Web UI > "Bypass
+# username = "admin"              # e.g.: its Web UI login; leave both out if Options > Web UI > "Bypass
 # password = "..."                # authentication for clients on localhost" is on
 
 # [clients.Sabnzbd]
-# config = "~/Library/Application Support/SABnzbd/sabnzbd.ini"   # to check its category folders
-#                                                                  # (on Linux usually ~/.sabnzbd/sabnzbd.ini)
+# config = "~/Library/Application Support/SABnzbd/sabnzbd.ini"   # e.g.; without it, its category folders
+#                                                                  # aren't checked (on Linux usually
+#                                                                  # ~/.sabnzbd/sabnzbd.ini)
 
 # One another package adds; what goes in it is up to that adapter.
 # [clients.Transmission]
@@ -48,8 +49,8 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
 # Notifiers: where pushes for things that need a look go, one section each; every one that's set up
 # gets every push. ntfy is built in: without its url, $NTFY_URL or the NTFY_URL= line in
 # notify-on-fail's config (~/.config/notify-on-fail/config); url = "" turns it off. With no
-# notifier at all, only the log (and notify-on-fail, if it wraps the job, pushes the problems as
-# failed runs).
+# notifier at all, pushes only go to the output (and a run that hit an error or problem exits 1,
+# so notify-on-fail, if it wraps the job, pushes that).
 # [notifiers.ntfy]
 # url = "https://ntfy.sh/your-secret-topic"
 
@@ -59,8 +60,10 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
 
 # A drive whose free space several users' spaces share (e.g. a drive with several APFS volumes, or
 # users' folders on one disk, whose caps can add up to more than it holds): a push when it runs low.
+# windarr reads its free space from a Sonarr or Radarr root folder under `path`; without one,
+# nothing is checked.
 # [shared_volume]
-# path = "/Volumes/Media/"
+# path = "/Volumes/Media/"         # e.g.
 # alert_below_gb = 50
 # clear_above_gb = 60
 
