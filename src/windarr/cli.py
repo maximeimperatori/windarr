@@ -1,4 +1,4 @@
-"""windarr: download each user's TV in order, a few episodes ahead, within the room on their volume.
+"""windarr: download each user's TV in order, a few episodes ahead, within the room in their own space.
 
 Meant to run every minute (from launchd, a systemd timer or cron, through notify-on-fail), on macOS
 or Linux. Each user has their own volume (an APFS volume with a quota, a disk, ...) or folder (with

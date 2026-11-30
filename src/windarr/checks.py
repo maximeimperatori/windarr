@@ -117,7 +117,7 @@ def check_setup(A, st, dry):
         util.log(f"(SABnzbd's config {settings.SAB_INI} can't be read here: its category folders aren't checked)", dry)
     if unchecked and st.get("setup_unchecked") != sorted(unchecked):
         util.log(f"(download client(s) {', '.join(sorted(unchecked))}: their folders can't be checked here; make sure "
-            f"each user's downloads land on their volume)", dry)
+            f"each user's downloads land in their own space)", dry)
     st["setup_unchecked"] = sorted(unchecked)
     st["arr_categories"] = sorted(arr_cats)   # (in a dry run too: its cleanup preview needs them)
     st["clients_in_use"], st["torrents_in_use"] = sorted(x for x in used if x), torrents_used
