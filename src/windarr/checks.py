@@ -84,12 +84,12 @@ def check_setup(A, st, dry):
                     # what an adapter's check needs, the same for Sonarr's and Radarr's entries
                     entry = {"category": fields.get(catfield) or "",
                              "directory": fields.get(catfield.replace("Category", "Directory")) or "",
-                             "fields": fields, "name": c.get("name") or c.get("implementation") or "?"}
+                             "fields": fields, "name": c.get("name") or c.get("implementation") or "?", "app": name}
                     adapter = A["clients"].get(c.get("implementation"))
                     if adapter is None or adapter.kind != c.get("protocol") or not adapter.covers(c):
                         unchecked.add(entry["name"])   # (its folders can't be read here)
                     elif callable(getattr(adapter, "check_client", None)):
-                        adapter.check_client(label, cfg, entry, problems)   # (the whole entry: optional)
+                        adapter.check_client(label, cfg, entry, problems)   # (the whole entry: in place of check)
                     else:
                         adapter.check(label, cfg, entry["category"], problems)
         for label in settings.USERS:

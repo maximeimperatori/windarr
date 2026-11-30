@@ -184,12 +184,13 @@ def arr_owners(st):
 
 
 def arr_owned(t, owners):
-    """Is torrent `t` Sonarr's/Radarr's: in one of their categories, or saved in one of their
-    download clients' Directories (an entry with a Directory finds its torrents there, as Sonarr/Radarr
-    do; Sonarr 4 can't combine one with a category for Transmission)? `owners`: arr_owners(), or a
-    set of categories alone."""
-    cats, dirs = owners if isinstance(owners, tuple) else (owners, ())
-    return t.get("category") in cats or util.in_folders(t.get("save_path"), dirs)
+    """Is torrent `t` Sonarr's/Radarr's: in one of their categories (its category, or any of its
+    labels: Transmission), or saved in one of their download clients' Directories (an entry with a
+    Directory finds its torrents there, as Sonarr/Radarr do; Sonarr 4 can't combine one with a
+    category for Transmission)? `owners`: arr_owners()."""
+    cats, dirs = owners
+    return t.get("category") in cats or not cats.isdisjoint(t.get("labels") or ()) \
+        or util.in_folders(t.get("save_path"), dirs)
 
 
 def cleanup_candidate(t, vol, categories, tracked):

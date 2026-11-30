@@ -18,12 +18,12 @@ An adapter is a class with:
                     the setup check: category `cat`, the one user `label`'s downloads use (`cfg`:
                     their settings.USERS entry), saves into their download folders; problems go
                     into the dict `problems` ({key: one-line message})
-optionally
+or, in its place (used instead of check() when an adapter has it)
   check_client(label, cfg, client, problems)
-                    used instead of check() when an adapter has it, for a client whose folder
-                    isn't (only) its category: `client` is Sonarr/Radarr's whole entry for that
-                    user, as {"category" (what check() gets), "directory" (its Directory setting,
-                    "" when it has none), "fields" (all its settings), "name"}
+                    the same, for a client whose folder isn't (only) its category: `client` is
+                    Sonarr/Radarr's whole entry for that user, as {"category" (what check() gets),
+                    "directory" (its Directory setting, "" when it has none), "fields" (all its
+                    settings), "name", "app" ("Sonarr" or "Radarr")}
 and for kind "torrent": torrents(), files(hash), delete(hashes), resume(hash) and partial_suffix,
 with torrents in qBittorrent's shape (see QBittorrent; Transmission maps its own to it); for kind
 "usenet": leftovers(folders),
@@ -60,7 +60,9 @@ def _problem(cls):
     kind = getattr(cls, "kind", None)
     if kind not in needs:
         return "isn't a download client adapter (no kind \"torrent\" or \"usenet\")"
-    missing = [m for m in ("create", "begin_check", "covers", "check") + needs[kind] if not callable(getattr(cls, m, None))]
+    missing = [m for m in ("create", "begin_check", "covers") + needs[kind] if not callable(getattr(cls, m, None))]
+    if not callable(getattr(cls, "check", None)) and not callable(getattr(cls, "check_client", None)):
+        missing.append("check")
     missing += [m for m in ("name",) + (("partial_suffix",) if kind == "torrent" else ()) if not hasattr(cls, m)]
     return f"isn't a complete {kind} adapter (missing {', '.join(missing)})" if missing else None
 

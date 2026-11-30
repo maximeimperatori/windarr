@@ -185,6 +185,12 @@ def run_quiet(fn, *a):
     return res, err, out.getvalue()
 
 
+def owners(aw, cats):
+    """What cleanup_downloads/resume_errored take as Sonarr's/Radarr's torrents in `aw`'s version:
+    arr_owners()'s (categories, directories), or a set of categories before it."""
+    return None if cats is None else ((set(cats), ()) if hasattr(aw, "arr_owned") else set(cats))
+
+
 def iso(ts):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
@@ -232,7 +238,7 @@ def t_cleanup(aw, ver):
                  "movies": [{"id": 7, "hasFile": bool(movie_file), "movieFile": {"path": fpath(movie_file)}}]}
             if "cleanup_downloads" in dir(aw) and aw.cleanup_downloads.__code__.co_varnames[2] == "st":
                 if "managed" in aw.cleanup_downloads.__code__.co_varnames:
-                    res, err, out = run_quiet(aw.cleanup_downloads, A, d, st, vol, False, "alice", {"tv-sonarr"}, managed)
+                    res, err, out = run_quiet(aw.cleanup_downloads, A, d, st, vol, False, "alice", owners(aw, {"tv-sonarr"}), managed)
                 else:
                     res, err, out = run_quiet(aw.cleanup_downloads, A, d, st, vol, False, "alice")
             else:
@@ -802,7 +808,7 @@ def t_users(aw, ver):
         d = {"queue": [], "rqueue": [], "_torrents": [dict(t, category="prowlarr" if cats else "tv-sonarr")],
              "series": [], "movies": []}
         A = apis(aw)
-        _, err, out = run_quiet(aw.cleanup_downloads, A, d, {}, vol, False, "carol", cats)
+        _, err, out = run_quiet(aw.cleanup_downloads, A, d, {}, vol, False, "carol", owners(aw, cats))
         check(ver, f"users: cleanup leaves torrents outside Sonarr's/Radarr's categories ({cats})",
               err is None and not A["qbit"].calls, f"err={err!r} calls={A['qbit'].calls}")
 
@@ -1587,7 +1593,7 @@ def t_adapters(aw, ver):
              radarr={("GET", "/history"): {"records": []}})
     A["torrent"] = other
     d = {"queue": [], "rqueue": [], "series": [], "movies": []}
-    _, err, out = run_quiet(aw.cleanup_downloads, A, d, {}, vol, False, "alice", {"tv"})
+    _, err, out = run_quiet(aw.cleanup_downloads, A, d, {}, vol, False, "alice", owners(aw, {"tv"}))
     check(ver, "adapters: another torrent client's adapter is used for cleanup (no qBittorrent call)",
           err is None and other.deleted == ["abc1"] and not A["qbit"].calls, f"err={err!r} deleted={other.deleted}\n{out}")
 
@@ -2491,7 +2497,7 @@ def t_review11(aw, ver):
     t = {"hash": "H1", "state": "error", "content_path": "/Volumes/Alice/Downloads/x", "category": "tv",
          "amount_left": 1e9, "name": "x"}
     st = {}
-    _, err, out = run_quiet(aw.resume_errored, A, {"_torrents": [t]}, st, "/Volumes/Alice/", 50e9, False, "alice", {"tv"})
+    _, err, out = run_quiet(aw.resume_errored, A, {"_torrents": [t]}, st, "/Volumes/Alice/", 50e9, False, "alice", owners(aw, {"tv"}))
     check(ver, "review 11: resuming works on qBittorrent 5 and 4; a failed resume is logged, not fatal",
           e5 is None and c5 == ["/torrents/start"] and e4 is None and c4 == ["/torrents/start", "/torrents/resume"]
           and err is None and "H1" in st.get("resumed", {}) and "resuming it failed" in out,
@@ -2766,7 +2772,7 @@ def t_free_early(aw, ver):
                 for f in lose:
                     os.remove(paths[f])
             d = {"queue": [], "rqueue": [], "_torrents": [dict(t)], "series": [], "movies": []}
-            _, err, out = run_quiet(aw.cleanup_downloads, A, d, st, vol, False, "alice", {"tv-sonarr"})
+            _, err, out = run_quiet(aw.cleanup_downloads, A, d, st, vol, False, "alice", owners(aw, {"tv-sonarr"}))
             outs.append(f"{err!r} {out}")
         deleted = any(c[1] == "/torrents/delete" for c in A["qbit"].calls)
         return deleted, st, "\n".join(outs)
@@ -3494,7 +3500,12 @@ def t_transmission(aw, ver):
             "a", {"downloads": ("/x/",)}, {"category": "tv", "directory": "/x/", "fields": {}, "name": "T"}, probs)])
         quiet = len(Tr.calls) == n_bad
         fixed = run("u", "right", [lambda tr: tr.torrents()])
-        no_user = run(None, None, [lambda tr: tr.torrents()])
+        fixed_clears = not os.path.exists(marker)
+        n0 = len(Tr.calls)
+        no_user = run(None, None, [lambda tr: tr.torrents(), lambda tr: tr.torrents()])   # (the 2nd isn't sent)
+        no_user_sent = len(Tr.calls) - n0
+        no_user2 = run(None, None, [lambda tr: tr.torrents()])                            # (nor next run's)
+        no_user_quiet = len(Tr.calls) - n0 == no_user_sent
     finally:
         server.shutdown()
         for k, v in saved.items():
@@ -3505,8 +3516,11 @@ def t_transmission(aw, ver):
           "tried again once the password changes",
           good == [[]] and isinstance(bad1[0], aw.LoginFailed) and mode == "0o600" and isinstance(bad2[0], aw.LoginFailed)
           and quiet and list(probs) == ["transmission:login"] and "wrong" not in str(bad1[0]) and fixed == [[]]
-          and not os.path.exists(marker) and isinstance(no_user[0], aw.LoginFailed) and "username" in str(no_user[0]),
-          f"good={good} bad1={bad1} mode={mode} bad2={bad2} quiet={quiet} probs={probs} fixed={fixed} no_user={no_user}")
+          and fixed_clears, f"good={good} bad1={bad1} mode={mode} bad2={bad2} quiet={quiet} probs={probs} fixed={fixed}")
+    check(ver, "transmission: a login it wants without a username is said, and not asked again (this run or the next)",
+          isinstance(no_user[0], aw.LoginFailed) and isinstance(no_user[1], aw.LoginFailed) and "username" in str(no_user[0])
+          and isinstance(no_user2[0], aw.LoginFailed) and no_user_sent <= 2 and no_user_quiet,
+          f"no_user={no_user} sent={no_user_sent} no_user2={no_user2} quiet={no_user_quiet}")
 
     # its torrents in qBittorrent's shape
     def fake(torrents=(), session=None, files=None):
@@ -3568,15 +3582,13 @@ def t_transmission(aw, ver):
           and ("torrent-start", {"ids": [h.lower()]}) in sent, f"files={files} none={none} sent={sent}")
 
     # setup check: version, the client's Directory (or Transmission's default folder), no incomplete folder
-    def chk(session, directory, plain=False):
+    def chk(session, directory, category="tv-sonarr", app="Sonarr"):
         tr, _ = fake(session=session)
         probs = {}
         cfg = {"downloads": ("/Volumes/A/Downloads/",)}
-        if plain:
-            tr.check("a", cfg, "tv-sonarr", probs)
-        else:
-            tr.check_client("a", cfg, {"category": "tv-sonarr", "directory": directory, "fields": {}, "name": "T"}, probs)
-        return sorted(k.split(":")[1] if k.count(":") == 1 else k.split(":")[1] for k in probs), probs
+        tr.check_client("a", cfg, {"category": category, "directory": directory, "fields": {}, "name": "T", "app": app},
+                        probs)
+        return None, probs
     base = {"rpc-version": 19, "version": "4.1.4", "download-dir": "/Users/x/Downloads"}
     r_ok = chk(base, "/Volumes/A/Downloads/complete")
     r_out = chk(base, "/Volumes/B/Downloads")
@@ -3584,13 +3596,29 @@ def t_transmission(aw, ver):
     r_old = chk(dict(base, **{"rpc-version": 16, "version": "3.00"}), "/Volumes/A/Downloads/complete")
     r_inc = chk(dict(base, **{"incomplete-dir-enabled": True, "incomplete-dir": "/Users/x/Incomplete"}),
                 "/Volumes/A/Downloads/complete")
-    r_plain = chk(dict(base, **{"download-dir": "/Volumes/A/Downloads/complete"}), "", plain=True)
-    check(ver, "transmission: setup check: 4.0+, its Directory (else the default folder) and no incomplete folder "
-          "outside the user's download folders",
-          r_ok[1] == {} and list(r_out[1]) == ["transmission:a:T"] and "its Directory" in r_out[1]["transmission:a:T"]
-          and list(r_default[1]) == ["transmission:a:T"] and "default folder" in r_default[1]["transmission:a:T"]
+    in_a = dict(base, **{"download-dir": "/Volumes/A/Downloads/complete"})
+    r_holds = chk(in_a, "/Volumes/A/Downloads/", category="")          # Directory only, holding the default folder
+    r_own = chk(in_a, "/Volumes/A/Downloads/complete/sonarr", category="")
+    r_radarr = chk(base, "/Volumes/B/Downloads", app="Radarr")
+    k = "transmission:a:Sonarr:T"
+    check(ver, "transmission: setup check: 4.0+, its Directory (else the default folder) in the user's folders and "
+          "not holding the default folder (Directory only), no incomplete folder outside them; Sonarr's and "
+          "Radarr's entries apart",
+          r_ok[1] == {} and list(r_out[1]) == [k] and "its Directory" in r_out[1][k] and "Sonarr's 'T'" in r_out[1][k]
+          and list(r_default[1]) == [k] and "default folder" in r_default[1][k]
           and list(r_old[1]) == ["transmission:version"] and list(r_inc[1]) == ["transmission:incomplete:a"]
-          and r_plain[1] == {}, f"{r_ok} {r_out} {r_default} {r_old} {r_inc} {r_plain}")
+          and list(r_holds[1]) == [k + ":default"] and "added by hand" in r_holds[1][k + ":default"] and r_own[1] == {}
+          and list(r_radarr[1]) == ["transmission:a:Radarr:T"],
+          f"{r_ok} {r_out} {r_default} {r_old} {r_inc} {r_holds} {r_own} {r_radarr}")
+    # any label of Sonarr's/Radarr's counts; a finished torrent without a doneDate counts from when it was added
+    rec2 = aw.Transmission.record(dict(T(6, 1, labels=("mine", "tv-sonarr")), doneDate=0, addedDate=123))
+    check(ver, "transmission: any label of theirs makes a torrent Sonarr's/Radarr's; a finished one without a "
+          "doneDate finished when it was added",
+          aw.arr_owned(rec2, ({"tv-sonarr"}, ())) and not aw.arr_owned(rec2, ({"radarr"}, ()))
+          and rec2["completion_on"] == 123 and aw.Transmission.record(T(4))["completion_on"] == 0, f"{rec2}")
+    built, probs = aw.build({})
+    check(ver, "transmission: an adapter with check_client() and no check() is a complete adapter",
+          "Transmission" in built and "Transmission" not in probs and not hasattr(aw.Transmission, "check"), f"{probs}")
 
     # check_setup: a Transmission entry (URL Base /transmission/) is covered, checked with its Directory,
     # and its category and post-import category are the ones cleanup touches
