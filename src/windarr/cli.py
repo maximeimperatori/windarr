@@ -75,10 +75,12 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     (its episodes are searched again, a movie gets a new release lookup), when it made no
     progress for 24 h (downloads.stall_hours, 0: off; a pack: 3 days at least; a magnet still
     fetching its file list: 6 h at most), or, with downloads.block_fakes (off by default), when
-    its file list holds an executable (fake_extensions) or no video at all. Paused, queued and
-    full-disk (error) torrents aren't stalled. A pack the season-pack step grabbed keeps its own
-    stall check above. With block_fakes, a push when one episode or movie got 3 fakes in a week,
-    naming the indexers;
+    its file list holds an executable (fake_extensions) or no video at all (archives aren't
+    judged: an unpacker may extract them). Paused, queued and full-disk (error) torrents aren't
+    stalled; the clock starts again after windarr or the client was down, and while every
+    download in the client stalls with nothing transferring (a lost connection) none is removed
+    (a push instead). A pack the season-pack step grabbed keeps its own stall check above. With
+    block_fakes, a push when one episode or movie got 3 fakes in a week, naming the indexers;
   - "ghost" downloads (with qBittorrent): Sonarr remembers (in memory, until it restarts) every
     download it imported, so when an episode whose file was deleted to make room
     comes back and Sonarr grabs the same release again, that download never shows
