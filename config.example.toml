@@ -85,15 +85,17 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
                                   # deleted. false: it seeds until every one is gone, and holds their space
 
 # Queued torrents that go bad (with the torrent client adapter, for the titles in a user's space):
-# removed with their files and blocklisted, so another release gets picked and searched for. A push
-# when one episode or movie gets 3 fakes in a week, naming the indexers.
+# removed with their files and blocklisted, so another release gets picked and searched for. If
+# another tool (Cleanuparr, decluttarr) cleans your queue, set stall_hours = 0 and leave block_fakes off.
 # [downloads]
-# block_fakes = true              # a fake: once its file list is known, it holds an executable, or no video
+# stall_hours = 24                # a torrent with no progress this long is stalled (a pack: 3 days at least; a
+                                  # magnet fetching its file list: 6 h at most). Paused, queued and full-disk
+                                  # torrents don't count. 0: off
+# block_fakes = false             # true: a fake goes once its file list is known (it holds an executable, or
+                                  # no video). A push when one episode or movie gets 3 fakes in a week,
+                                  # naming the indexers
 # fake_extensions = ["exe", "lnk", "scr", "bat", "cmd", "com", "msi", "pif", "vbs", "js", "jar", "ps1", "hta",
 #                    "wsf", "apk"]   # what counts as an executable
-# stall_hours = 24                # no progress this long (a pack: 3 days at least; a magnet fetching its file
-                                  # list: 6 h at most): stalled (0: never). Paused, queued and full-disk
-                                  # torrents don't count
 
 # [prune]
 # after_days = 7                  # remove titles that stayed empty this long from Sonarr/Radarr (0: never)

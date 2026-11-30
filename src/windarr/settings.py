@@ -49,7 +49,7 @@ WHOLE_SEASON_ALERT = 14 * 86400  # push once when a whole season has waited this
 FREE_PACKS_EARLY = True        # a finished torrent goes (stops seeding) as soon as one of its videos leaves the
                                # library, not once all of them have: the rest keep their bytes through their
                                # library hardlinks, and each frees its space when it goes ([window] free_packs_early)
-BLOCK_FAKES = True             # a queued torrent holding an executable, or no video at all, is removed and
+BLOCK_FAKES = False            # a queued torrent holding an executable, or no video at all, is removed and
                                # blocklisted as soon as its file list is known ([downloads] block_fakes)
 FAKE_EXT = (".exe", ".lnk", ".scr", ".bat", ".cmd", ".com", ".msi", ".pif", ".vbs", ".js", ".jar", ".ps1",
             ".hta", ".wsf", ".apk")   # what makes a torrent a fake ([downloads] fake_extensions)

@@ -3345,7 +3345,7 @@ def t_bad(aw, ver):
                     'seerr_id = 1\n[seerr]\nsettings = "s.json"\n')
             got = []
             try:
-                for body in ('[downloads]\nfake_extensions = ["EXE", ".lnk"]\nstall_hours = 12\nblock_fakes = false\n',
+                for body in ('[downloads]\nfake_extensions = ["EXE", ".lnk"]\nstall_hours = 12\nblock_fakes = true\n',
                              '', '[downloads]\nfake_extensions = ["exe", "mkv"]\n', '[downloads]\nstall_hours = -1\n',
                              '[downloads]\nstall_hour = 12\n'):
                     with open(path, "w") as f:
@@ -3356,9 +3356,9 @@ def t_bad(aw, ver):
                 for k, v in keep.items():
                     setattr(aw, k, v)
             check(ver, "bad torrents: [downloads] fake_extensions (normalized; no video extension), stall_hours, "
-                  "block_fakes; defaults on, 24 h",
-                  got[0][0] is None and got[0][1:] == ((".exe", ".lnk"), 12 * 3600, False)
-                  and got[1][0] is None and got[1][2] == 24 * 3600 and got[1][3] is True and ".exe" in got[1][1]
+                  "block_fakes; by default stalls after 24 h, fakes off",
+                  got[0][0] is None and got[0][1:] == ((".exe", ".lnk"), 12 * 3600, True)
+                  and got[1][0] is None and got[1][2] == 24 * 3600 and got[1][3] is False and ".exe" in got[1][1]
                   and isinstance(got[2][0], aw.ConfigError) and ".mkv" in str(got[2][0])
                   and isinstance(got[3][0], aw.ConfigError) and "stall_hours" in str(got[3][0])
                   and isinstance(got[4][0], aw.ConfigError) and "stall_hour" in str(got[4][0]), f"{got}")
