@@ -85,7 +85,7 @@ def pack_ping(packs, key, pk, msg, dry):
 def room_at(plans, wanted, capacity, p_idx, first_rank, exclude):
     """Space a download can have at a series' place in the window (plan p_idx, from rank
     first_rank on): capacity minus what allocate() puts first: earlier ranks, same-rank items of
-    series before it in the round, the next AHEAD of every show and the movies in the window.
+    series before it in the round, pinned files, the next AHEAD of every show and the movies in the window.
     Items in `exclude` (what the download itself replaces) don't count."""
     before = 0
     for i, q in enumerate(plans):
@@ -93,7 +93,7 @@ def room_at(plans, wanted, capacity, p_idx, first_rank, exclude):
             if not it["in"] or it["e"]["id"] in exclude:
                 continue
             r = it["rank"]
-            earlier = r < first_rank or (r == first_rank and i < p_idx)
+            earlier = r < first_rank or (r == first_rank and i < p_idx) or it.get("pinned")
             if earlier:
                 before += it["size"]
     movies = sum(w["size"] for w in wanted if w["in"]) if first_rank >= settings.AHEAD else 0
@@ -480,6 +480,13 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
                     season_eps.setdefault(e["seasonNumber"], []).append(e["id"])
             plans.append({"s": s, "items": items, "seasons": seasons, "est": est, "season_eps": season_eps})
 
+    # a file whose deletion frees nothing (a seeding torrent keeps its bytes: downloads.frees_space)
+    # is pinned: always kept, never deleted, and the room it holds is planned as taken
+    for p in plans:
+        for it in p["items"]:
+            it["pinned"] = it["kind"] == "present" and \
+                not downloads.frees_space(A, d, st, vol, cats, (it["file"] or {}).get("path") or "")
+
     rescanned = st.setdefault("rescanned", {})
     for sid, eps in gone.items():
         if time.time() - rescanned.get(str(sid), 0) < 1800:
@@ -577,6 +584,9 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
         for p in plans:
             for it in p["items"]:
                 it["in"] = it["kept"] = False
+                if it.get("pinned"):     # (its room is taken whatever the plan: counted first)
+                    it["in"], it["kept"] = True, it["rank"] >= settings.AHEAD
+                    total += it["size"]
         for w in wanted:
             w["in"] = False
 
@@ -587,6 +597,8 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
                     if not open_[i] or r >= len(p["items"]):
                         continue
                     it = p["items"][r]
+                    if it.get("pinned"):
+                        continue
                     committed = it["kind"] != "missing" or str(it["e"]["id"]) in st.get("searched", {})
                     limit = cap + (settings.KEEP_SLACK if committed else 0)
                     if not it["dl"] or total + it["size"] > limit:

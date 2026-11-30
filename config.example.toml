@@ -74,6 +74,10 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
 # future_days = 7                 # an unaired episode holds space once it airs within this many days
 # season_pack_after_days = 3      # an episode in the window still not found this many days after its
                                   # search: grab a season pack that fits (0: never)
+# free_packs_early = true         # a finished torrent of several videos (a season pack) is removed, and stops
+                                  # seeding, as soon as one of its videos is deleted from the library. The
+                                  # others keep their library copy, and each frees its space as soon as it's
+                                  # deleted. false: it seeds until every one is gone, and holds their space
 
 # [prune]
 # after_days = 7                  # remove titles that stayed empty this long from Sonarr/Radarr (0: never)

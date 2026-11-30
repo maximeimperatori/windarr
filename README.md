@@ -41,14 +41,18 @@ requested, as long as they fit. As you watch, the next episodes come in.
   plugin for Jellyfin, or the space never comes back.
 - **What it does delete.** To make room for a show's next episodes or a requested movie, it
   deletes unwatched episode files past the window, furthest out first, at most 10 a run, through
-  Sonarr. It removes queued downloads that fall outside the window, with their files. With
-  qBittorrent, it removes finished torrents once their library copy is gone.
+  Sonarr. It never deletes one whose space wouldn't come back, because a seeding torrent still
+  holds the same file. It removes queued downloads that fall outside the window, with their
+  files. With qBittorrent, it removes finished torrents once their library copy is gone.
 - **Dropped shows.** If someone deletes everything a show has on disk while some of it is still
   unwatched, windarr treats the show as dropped and fetches nothing more of it. A new Seerr
   request for it by that user undoes that, and so does `windarr --undrop TITLE`.
 - **Housekeeping.**
   - With qBittorrent, it removes finished torrents once the library copy is gone (watched and
-    deleted).
+    deleted). A season pack goes as soon as its first episode is gone from the library: the
+    other episodes keep their library copy, and each one frees its space as soon as it's
+    deleted. That stops the pack seeding early. To keep seeding until every episode is gone,
+    set `free_packs_early = false` under `[window]`.
   - It imports downloads that Sonarr/Radarr refuse only because of their free-space check. That
     check is pointless for a hardlink, which takes no extra space.
   - It imports Sonarr's re-grabs that Sonarr won't import by itself, and tells you about Radarr's
@@ -306,7 +310,7 @@ downloads from their queues. An adapter adds what only the client itself can do:
 - **qBittorrent** (the instance at `[clients.QBittorrent] url`; another instance counts as a client
   without an adapter):
   - removes seeding copies once the library copy is deleted, and downloads that were never
-    imported
+    imported. A pack goes once its first episode is deleted (see `free_packs_early`).
   - imports Sonarr's re-grabs that it won't import by itself (one still not imported after 3
     tries is marked failed, so another release gets picked). For a Radarr re-grab it sends a
     push 3 hours after it finished, and removes it 3 days after the grab unless you imported it

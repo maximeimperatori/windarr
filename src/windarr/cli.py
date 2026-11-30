@@ -25,7 +25,9 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     episodes past the next 3 that are already on disk or downloading stay while
     they fit. Files on disk that come after a gap are deleted only when the space
     is needed for the next 3 episodes of a series or a requested movie, furthest
-    ahead first;
+    ahead first. A file whose deletion would free nothing (a seeding torrent still
+    holds its bytes through a hardlink, see free_packs_early below) is never
+    deleted, and the room it takes is planned as taken;
   - requested movies: once a movie is out (Radarr isAvailable), a
     release lookup (Radarr interactive search, slow, so done after every user's window; while
     missing every 6 h in the first 30 days after release, weekly after that) finds the
@@ -44,7 +46,11 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     resumed once what's left fits;
   - with qBittorrent: the user's finished torrents are removed (with their files) once their files
     are no longer hardlinked into the library (watched and deleted by Media
-    Cleaner, or never imported), so seeding never holds quota; only torrents in
+    Cleaner, or never imported), so seeding never holds quota. With window.free_packs_early
+    (on by default) a torrent of several videos (a season pack) goes as soon as one of the
+    videos that was in the library leaves it: the others keep their bytes through their
+    library hardlinks, and each frees its space when it goes (it stops seeding then; turn it
+    off to seed until every one is gone). Only torrents in
     the qBittorrent categories Sonarr/Radarr use (never Prowlarr's or manual ones);
     old _FAILED_ SABnzbd folders in the user's download folders are removed too. (On every volume: a
     re-grab Sonarr/Radarr won't import, grabbed less than 3 days ago for an episode

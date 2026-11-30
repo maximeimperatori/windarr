@@ -43,6 +43,9 @@ FUTURE_DAYS = 7                # unaired episodes hold space only once they air 
 PRUNE_AFTER = 7 * 86400        # empty entries are removed from Radarr/Sonarr after this (0: never)
 PACK_AFTER = 3 * 86400         # an episode in the window still not found this long after its search:
                                # look for a season pack and grab one that fits (0: never)
+FREE_PACKS_EARLY = True        # a finished torrent goes (stops seeding) as soon as one of its videos leaves the
+                               # library, not once all of them have: the rest keep their bytes through their
+                               # library hardlinks, and each frees its space when it goes ([window] free_packs_early)
 # size estimate for missing episodes when a series has no files yet: bytes per minute of runtime by
 # Sonarr quality profile id; the default suits 1080p WEB
 EST_PER_MIN = {}
@@ -51,7 +54,7 @@ SKIP_TAG = "no-window"
 # load_config's defaults: the values above, as they were before any config was read
 CONFIG_DEFAULTS = {k: globals()[k] for k in (
     "SEERR_URL", "JELLYFIN_URL", "QBIT_URL", "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD",
-    "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER", "PACK_AFTER", "EST_PER_MIN_DEFAULT")}
+    "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER", "PACK_AFTER", "FREE_PACKS_EARLY", "EST_PER_MIN_DEFAULT")}
 TOO_BIG = 1.5                  # a dropped release this much above a series' usual episode size is blocklisted
 KEEP_SLACK = 2e9               # of that margin, episodes already on disk, queued or searched may
                                # use this much before being dropped (stops flip-flopping when a
@@ -137,6 +140,12 @@ def load_config(path):
             raise ConfigError(f"{path}: [{name}] {key} must be a number >= {minimum}")
         return v * scale
 
+    def flag(sec, name, key, default):
+        v = sec.get(key, default)
+        if not isinstance(v, bool):
+            raise ConfigError(f"{path}: [{name}] {key} must be true or false")
+        return v
+
     def text(sec, name, key, default=None, as_path=False):
         v = sec.get(key, default)
         if v is not None and (not isinstance(v, str) or not v):
@@ -218,7 +227,8 @@ def load_config(path):
     shared = section("shared_volume", ("path", "alert_below_gb", "clear_above_gb"), ("path",) if "shared_volume" in c else ())
     if ("username" in qb) != ("password" in qb):
         raise ConfigError(f"{path}: [clients.QBittorrent] username and password go together")
-    win = section("window", ("ahead", "next_season_at", "margin_gb", "future_days", "season_pack_after_days"))
+    win = section("window", ("ahead", "next_season_at", "margin_gb", "future_days", "season_pack_after_days",
+                             "free_packs_early"))
     prune = section("prune", ("after_days",))
     sizes = section("size_estimates", ("default_mb_per_min", "profiles"))
     if ntfy.get("url") == "":
@@ -255,6 +265,7 @@ def load_config(path):
            "NEXT_SEASON_AT": int(num(win, "window", "next_season_at", D["NEXT_SEASON_AT"])),
            "FUTURE_DAYS": num(win, "window", "future_days", D["FUTURE_DAYS"]),
            "PACK_AFTER": num(win, "window", "season_pack_after_days", D["PACK_AFTER"], 86400),
+           "FREE_PACKS_EARLY": flag(win, "window", "free_packs_early", D["FREE_PACKS_EARLY"]),
            "PRUNE_AFTER": num(prune, "prune", "after_days", D["PRUNE_AFTER"], 86400),
            "EST_PER_MIN": {int(k): v * 1e6 for k, v in profiles.items()},
            "EST_PER_MIN_DEFAULT": num(sizes, "size_estimates", "default_mb_per_min", D["EST_PER_MIN_DEFAULT"], 1e6)}

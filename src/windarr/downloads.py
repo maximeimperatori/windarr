@@ -148,6 +148,81 @@ def torrent_links(A, d, t, media_only=False):
     return hi, lo or 0, size, missing
 
 
+def torrent_disk_files(A, d, t):
+    """A torrent's files on disk, as {name: (hardlink count, bytes on disk, (device, inode), a video
+    file)}; files set to "do not download" and missing ones are left out."""
+    files = torrent_files(A, d, t["hash"])
+    largest = max((f.get("size") or 0 for f in files if f["name"].lower().endswith(settings.MEDIA_EXT)), default=0)
+    out = {}
+    for f in files:
+        if f.get("priority", 1) == 0:
+            continue
+        try:
+            sb = os.lstat(os.path.join(t["save_path"], f["name"]))
+        except FileNotFoundError:
+            continue
+        out[f["name"]] = (sb.st_nlink, sb.st_blocks * 512, (sb.st_dev, sb.st_ino),
+                          is_media(f["name"], f.get("size"), largest))
+    return out
+
+
+def lost_from_library(A, d, t, linked):
+    """free_packs_early: the video files of torrent `t` that were hardlinked into the library
+    before (linked: {hash: [names]}, kept up to date here) and aren't any more. A file that was
+    never linked (an extra Radarr doesn't import, an episode Sonarr skipped) doesn't count."""
+    h = t["hash"].upper()
+    files = torrent_disk_files(A, d, t)
+    now_linked = {n for n, (links, _, _, media) in files.items() if media and links > 1}
+    seen = set(linked.get(h, ())) & set(files)
+    linked[h] = sorted(seen | now_linked)
+    return sorted(seen - now_linked)
+
+
+def cleanup_candidate(t, vol, categories, tracked):
+    """A finished torrent cleanup may remove (if its files say so): on `vol`, in a Sonarr/Radarr
+    category, settled, not in a queue, finished ORPHAN_AGE ago."""
+    return ((t.get("content_path") or "").startswith(vol) and t.get("progress", 0) >= 1
+            and categories is not None and t.get("category") in categories
+            and t.get("state") not in settings.UNSETTLED and t["hash"].upper() not in tracked
+            and time.time() - (t.get("completion_on") or 0) >= settings.ORPHAN_AGE)
+
+
+def frees_space(A, d, st, vol, categories, path):
+    """Would deleting library file `path` free its space, now or through the next run's cleanup?
+    Yes when no other hardlink holds it; when its other link is in a torrent cleanup removes once
+    a file of it leaves the library (free_packs_early: a file cleanup saw linked); or when it's the
+    only file of its torrent still in the library (the whole torrent goes then). No otherwise: a
+    seeding torrent (or something else) keeps the bytes, so deleting it would only lose an
+    episode. Raises util.Outage when the torrent adapter's client can't be read: every hardlinked
+    file would look held, and the window would plan as if its room were gone."""
+    try:
+        sb = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if sb.st_nlink <= 1:
+        return True
+    cache = d.setdefault("_inodes", {})
+    if vol not in cache:            # (once per run and volume: only needed when a file has another link)
+        inodes = {}
+        ts = torrents(A, d) if A.get("torrent") is not None else []
+        if ts is None:
+            raise util.Outage(f"{A['torrent'].name} unreachable: can't tell which files its torrents hold")
+        tracked = tracked_hashes(d)
+        for t in ts:
+            if cleanup_candidate(t, vol, categories, tracked):
+                for name, (_, _, ino, _) in torrent_disk_files(A, d, t).items():
+                    inodes[ino] = (t, name)
+        cache[vol] = inodes
+    hit = cache[vol].get((sb.st_dev, sb.st_ino))
+    if hit is None or sb.st_nlink > 2:
+        return False                # its other link isn't a torrent cleanup can remove
+    t, name = hit
+    if settings.FREE_PACKS_EARLY and name in st.get("linked_seen", {}).get(t["hash"].upper(), ()):
+        return True
+    ino = (sb.st_dev, sb.st_ino)
+    return all(links <= 1 or i == ino for links, _, i, _ in torrent_disk_files(A, d, t).values())
+
+
 def download_history(A, d, app, h):
     """An app's whole history for download `h`, newest first. Fetched once per run, in one request
     (a big pack grabbed a few times has hundreds of records, many with the same date: paging by
@@ -239,7 +314,10 @@ def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset()
     Radarr download into (arr_categories), never manual or Prowlarr ones; None (not known yet): no
     torrent is touched. A torrent that's a re-grab still waiting for its import (waiting_grab) is
     kept: a push once it has been finished for REGRAB_PING_AFTER, removed once its grab is
-    GRAB_PROTECT old. One that can't be told is kept too. Returns bytes freed."""
+    GRAB_PROTECT old. One that can't be told is kept too. With free_packs_early, a torrent goes
+    as soon as one of its video files that was in the library isn't any more (lost_from_library):
+    the files still in the library keep their bytes through their hardlinks, and each one freed
+    later frees its space right away. Returns bytes freed."""
     freed = 0
     if mount and not util.space_there(vol):
         return 0                      # volume gone: its torrents' files would all look "missing" (a folder:
@@ -247,20 +325,22 @@ def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset()
     tracked = tracked_hashes(d)
     ghosts_done, kept = st.get("ghosts_done", {}), util.kept_ids(st)
     pinged = st.setdefault("regrab_pinged", {})
-    gone, msgs = [], []
+    if not settings.FREE_PACKS_EARLY:
+        st.pop("linked_seen", None)    # (stale once it's off: it'd judge files by what it saw back then)
+    linked = st.setdefault("linked_seen", {}) if settings.FREE_PACKS_EARLY else None
+    gone, early, msgs = [], [], []
     ts = torrents(A, d)
     for t in ts or []:                 # qBittorrent unreachable: nothing to clean up this run
-        if not (t.get("content_path") or "").startswith(vol) or t.get("progress", 0) < 1:
-            continue
-        if categories is None or t.get("category") not in categories:
-            continue
-        if t.get("state") in settings.UNSETTLED:
-            continue
-        if t["hash"].upper() in tracked or time.time() - (t.get("completion_on") or 0) < settings.ORPHAN_AGE:
+        if not cleanup_candidate(t, vol, categories, tracked):
             continue
         links, _, size, missing = torrent_links(A, d, t)
-        if missing or links != 1:      # a missing file: can't verify it, leave the torrent alone
+        if missing:                    # a missing file: can't verify it, leave the torrent alone
             continue
+        lost = []
+        if links != 1:
+            lost = lost_from_library(A, d, t, linked) if linked is not None else []
+            if not lost:
+                continue
         h = t["hash"].upper()
         # a ghost we imported or gave up on is settled (an import by its files leaves the grab newest)
         app = "" if h in ghosts_done else waiting_grab(A, d, h, managed, kept)
@@ -274,11 +354,17 @@ def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset()
                             f"{settings.GRAB_PROTECT // 86400} days after the grab otherwise.")
                 pinged[h] = int(time.time())
             continue
-        gone.append((t, size))
-    if ts is not None:                 # forget pushes for torrents qBittorrent no longer has
+        if lost:
+            files = torrent_disk_files(A, d, t)
+            n_in = sum(1 for links, _, _, media in files.values() if media and links > 1)
+            early.append((t, sum(b for links, b, _, _ in files.values() if links <= 1), len(lost), n_in))
+        else:
+            gone.append((t, size))
+    if ts is not None:                 # forget what's remembered for torrents qBittorrent no longer has
         present = {t["hash"].upper() for t in ts}
-        for h in [h for h in pinged if h not in present]:
-            pinged.pop(h)
+        for mem in (pinged, linked or {}):
+            for h in [h for h in mem if h not in present]:
+                mem.pop(h)
     for m in msgs:
         util.log(f"{label}: {m}", dry)
     if msgs and not dry:
@@ -287,10 +373,18 @@ def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset()
         freed += sum(s for _, s in gone)
         util.log(f"{label}: remove finished torrents that aren't in the library ({freed / 1e9:.1f} GB): "
             + "; ".join(t["name"][:70] for t, _ in gone), dry)
-        if not dry:
-            A["torrent"].delete([t["hash"] for t, _ in gone])
-            deleted = {t["hash"] for t, _ in gone}
-            d["_torrents"] = [t for t in d["_torrents"] if t["hash"] not in deleted]
+    for t, b, n_lost, n_in in early:
+        freed += b
+        util.log(f"{label}: stop seeding {t['name'][:70]} ([window] free_packs_early): {n_lost} of its videos left "
+            f"the library, the {n_in} still there keep their library copy ({b / 1e9:.1f} GB freed now, the rest as "
+            f"they go)", dry)
+    out = [t for t, _ in gone] + [t for t, *_ in early]
+    if out and not dry:
+        A["torrent"].delete([t["hash"] for t in out])
+        deleted = {t["hash"] for t in out}
+        d["_torrents"] = [t for t in d["_torrents"] if t["hash"] not in deleted]
+        for t in out:
+            (linked or {}).pop(t["hash"].upper(), None)
     for p in A["usenet"].leftovers(folders) if A.get("usenet") else []:   # failed usenet jobs
         size = util.tree_bytes(p)
         util.log(f"{label}: remove failed {A['usenet'].name} leftover {os.path.basename(p)[8:70]} ({size / 1e9:.1f} GB)", dry)

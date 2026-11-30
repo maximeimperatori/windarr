@@ -2724,8 +2724,131 @@ def t_sigterm(aw, ver):
           f"outage: {rc1} {err1!r} {out1!r}; setup: {rc2} {err2!r} {out2!r}")
 
 
+# ------------------------------------------------------------------ free packs early (0.2.0)
+def make_torrent(vol, name, files, linked, lib="Series/S"):
+    """A finished torrent `name` under vol/Downloads/complete with `files` (5 kB each), the ones in
+    `linked` hardlinked into vol/<lib>/. Returns (the torrent, its files as qBittorrent lists them,
+    {file: library path})."""
+    save = os.path.join(vol, "Downloads/complete")
+    os.makedirs(os.path.join(save, name), exist_ok=True)
+    os.makedirs(os.path.join(vol, lib), exist_ok=True)
+    paths = {}
+    for f in files:
+        p = os.path.join(save, name, f)
+        with open(p, "w") as fh:
+            fh.write("x" * 5000)
+        if f in linked:
+            paths[f] = os.path.join(vol, lib, f)
+            os.link(p, paths[f])
+    h = (name.encode().hex().upper() * 40)[:40]
+    t = {"hash": h.lower(), "content_path": os.path.join(save, name), "progress": 1, "state": "stalledUP",
+         "completion_on": time.time() - 86400, "save_path": save, "name": name, "category": "tv-sonarr"}
+    return t, [{"name": f"{name}/{f}", "priority": 1, "size": 5000} for f in files], paths
+
+
+def t_free_early(aw, ver):
+    if not hasattr(aw, "frees_space"):
+        return check(ver, "free packs early: removed early, eviction skips files that free nothing", False,
+                     "not in this version")
+    saved = aw.FREE_PACKS_EARLY
+    imported = {"records": [{"eventType": "downloadFolderImported", "date": iso(time.time() - 3600)}]}
+
+    def cleanup(name, early, files, linked, lose, runs=2):
+        """Run cleanup `runs` times on one torrent; before the last run, delete the library copies of `lose`."""
+        aw.FREE_PACKS_EARLY = early
+        vol = os.path.join(WORK, ver, "fe-" + name) + "/"
+        t, tfiles, paths = make_torrent(vol, "Pack", files, linked)
+        A = apis(aw, sonarr={("GET", "/history"): imported}, radarr={("GET", "/history"): imported},
+                 qbit={("GET", "/torrents/files"): tfiles, ("POST", "/torrents/delete"): None})
+        st, outs = {}, []
+        for i in range(runs):
+            if i == runs - 1:
+                for f in lose:
+                    os.remove(paths[f])
+            d = {"queue": [], "rqueue": [], "_torrents": [dict(t)], "series": [], "movies": []}
+            _, err, out = run_quiet(aw.cleanup_downloads, A, d, st, vol, False, "alice", {"tv-sonarr"})
+            outs.append(f"{err!r} {out}")
+        deleted = any(c[1] == "/torrents/delete" for c in A["qbit"].calls)
+        return deleted, st, "\n".join(outs)
+    try:
+        eps = ["e1.mkv", "e2.mkv", "e3.mkv"]
+        d1, st1, o1 = cleanup("on", True, eps, eps, ["e1.mkv"])
+        d2, _, o2 = cleanup("off", False, eps, eps, ["e1.mkv"])
+        d3, _, o3 = cleanup("none-lost", True, eps, eps, [])
+        check(ver, "free packs early: a pack goes once one of its episodes leaves the library; not when it's off",
+              d1 and "stop seeding" in o1 and not d2 and not d3, f"on: {d1} {o1}\noff: {d2} {o2}\nnone lost: {d3} {o3}")
+        d4, st4, o4 = cleanup("extra", True, ["movie.mkv", "extra.mkv"], ["movie.mkv"], [], runs=3)
+        check(ver, "free packs early: a video that was never in the library (an extra) doesn't make it go",
+              not d4 and list(st4.get("linked_seen", {}).values()) == [["Pack/movie.mkv"]], f"{d4} {st4}\n{o4}")
+
+        # eviction: show A has E1-E8 on disk (2 GB each), E6-E8 hardlinked from a seeding pack, E5
+        # from a single-episode torrent; show B is new and needs room
+        def evict(name, early):
+            aw.FREE_PACKS_EARLY = early
+            vol = os.path.join(WORK, ver, "fe-w" + name) + "/"
+            pack, pfiles, ppaths = make_torrent(vol, "APack", ["e6.mkv", "e7.mkv", "e8.mkv"],
+                                                ["e6.mkv", "e7.mkv", "e8.mkv"], "Series/A")
+            single, sfiles, spaths = make_torrent(vol, "AE5", ["e5.mkv"], ["e5.mkv"], "Series/A")
+            lib = {**ppaths, **spaths}
+            now = time.time()
+            eps = {10: [], 11: []}
+            for n in range(1, 9):
+                path = lib.get(f"e{n}.mkv") or vol + f"Series/A/e{n}.mkv"
+                if not os.path.exists(path):
+                    with open(path, "w") as fh:
+                        fh.write("x" * 5000)
+                eps[10].append({"id": 100 + n, "seasonNumber": 1, "episodeNumber": n, "monitored": True,
+                                "hasFile": True, "airDateUtc": iso(now - 400 * 86400),
+                                "episodeFile": {"id": 900 + n, "path": path, "size": 2e9}})
+            os.makedirs(vol + "Series/B", exist_ok=True)
+            for n in range(1, 7):
+                eps[11].append({"id": 200 + n, "seasonNumber": 1, "episodeNumber": n, "monitored": True,
+                                "hasFile": False, "airDateUtc": iso(now - 400 * 86400)})
+            series = [{"id": sid, "tags": [1], "path": vol + "Series/" + t, "title": t, "runtime": 50,
+                       "qualityProfileId": 9, "tvdbId": sid, "monitored": True, "seasons": []}
+                      for sid, t in ((10, "A"), (11, "B"))]
+            d = {"series": series, "tags": {"alice": 1}, "rtags": {}, "queue": [], "rqueue": [], "movies": [],
+                 "requests": [], "roots": [{"path": vol + "Series", "freeSpace": 4e9}], "played": {"alice": []},
+                 "tv_requests": {}, "_eps": eps, "_torrents": [pack, single], "deleted": [], "deleted_until": iso(now)}
+            st = {"searched": {}, "deferred": [], "arr_categories": ["tv-sonarr"]}
+            by_hash = {pack["hash"]: pfiles, single["hash"]: sfiles}
+            routes = {("PUT", "/episode/monitor"): None, ("POST", "/command"): None, ("GET", "/history"): imported}
+            routes.update({("DELETE", f"/episodefile/{900 + n}"): None for n in range(1, 9)})
+            A = apis(aw, sonarr=routes, radarr={("GET", "/history"): imported},
+                     qbit={("GET", "/torrents/files"): lambda p, b, f: by_hash[p["hash"]],
+                           ("POST", "/torrents/delete"): None})
+            cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+            _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), [], None)
+            return err, sorted(int(c[1].rsplit("/", 1)[1]) - 900 for c in A["sonarr"].calls if c[0] == "DELETE"), out
+        e1, del_off, o1 = evict("off", False)
+        e2, del_on, o2 = evict("on", True)
+        # off: E6-E8 free nothing (the pack seeds on): planned as taken, never deleted; E5's torrent
+        # goes with it. On: the pack goes once one of them leaves the library
+        check(ver, "free packs early: files whose deletion frees nothing are kept and planned as taken (off)",
+              e1 is None and del_off == [5] and e2 is None and del_on == [5, 6, 7, 8],
+              f"off: {e1!r} deleted A E{del_off}\n{o1}\non: {e2!r} deleted A E{del_on}\n{o2}")
+        # qBittorrent unreachable: which files a torrent holds can't be told, so the window stops
+        vol = os.path.join(WORK, ver, "fe-down") + "/"
+        _, _, lib = make_torrent(vol, "P", ["e1.mkv"], ["e1.mkv"])
+        A = apis(aw)
+        d = {"_torrents": None, "queue": [], "rqueue": []}
+        _, err, _ = run_quiet(aw.frees_space, A, d, {}, vol, {"tv-sonarr"}, lib["e1.mkv"])
+        check(ver, "free packs early: qBittorrent unreachable while a library file has another link: an outage",
+              isinstance(err, aw.Outage), f"{err!r}")
+
+        path = os.path.join(WORK, ver + "-free-early.toml")
+        with open(path, "w") as f:
+            f.write('[users.a]\nvolume = "/Volumes/A"\ndownloads = "/Volumes/A/Downloads"\njellyfin_user = "a"\n'
+                    'seerr_id = 1\n[seerr]\nsettings = "s.json"\n[window]\nfree_packs_early = "yes"\n')
+        bad = run_quiet(aw.real_load_config, path)[1]
+        check(ver, "free packs early: [window] free_packs_early must be true or false",
+              isinstance(bad, aw.ConfigError) and "free_packs_early must be true or false" in str(bad), f"{bad!r}")
+    finally:
+        aw.FREE_PACKS_EARLY = saved
+
+
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")
