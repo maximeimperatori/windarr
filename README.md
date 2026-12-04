@@ -167,7 +167,10 @@ space, which is set up in the apps themselves:
 4. **Seerr.** Add override rules that give each user's requests their root folder, quality
    profile and tag. Admins skip override rules, so give each person a normal (non-admin) Seerr
    account. Turn off "Enable Automatic Search" for Sonarr in Seerr, because windarr does the
-   searching.
+   searching. For Radarr it's your choice. With it off, windarr searches for a requested movie
+   once there's room for it after every show's next episodes, usually within minutes. With it
+   on, Radarr grabs the movie right away, and windarr makes room around the download. It never
+   cancels one, so a big movie on a nearly full volume can leave too little space.
 5. **Deleting watched files.** Set up Media Cleaner (or similar) to delete what each user has
    watched in their space.
 6. **The settings below.** Turn on what the list below asks for. Some are off by default:
