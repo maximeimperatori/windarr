@@ -132,6 +132,59 @@ def undo_rewatch_monitoring(A, d, s, req_seasons):
         util.log(f"  unmonitored {len(ids)} already-watched episodes of {s['title']} again")
 
 
+def monitor_later_seasons(A, d, st, dry):
+    """A Seerr request for every season out at the time also covers seasons premiering later
+    (requested_seasons), but Seerr monitors only the seasons it lists: one already announced then
+    stays unmonitored, and the window never fetches it. Monitor such a season of a show on a user's
+    volume while it hasn't premiered (nothing in it can have been watched yet): no files, no episode
+    monitored, none deferred or paused, and the show not dropped by its user. The window then holds
+    no space for it until its episodes come within future_days."""
+    if A.get("sonarr") is None:
+        return
+    now = time.time()
+    kept = util.kept_ids(st)
+    dropped = st.get("dropped", {})
+    for s in d["series"]:
+        owner = util.owner_of(s.get("path"))
+        if owner not in settings.USERS or not s.get("monitored") \
+                or s.get("status") not in ("continuing", "upcoming") \
+                or (dropped.get(str(s["id"])) or {}).get("user") == owner:
+            continue
+        cands = [x["seasonNumber"] for x in s.get("seasons", []) if x["seasonNumber"] > 0 and not x["monitored"]
+                 and not (x.get("statistics") or {}).get("episodeFileCount")]
+        if not cands or not season_requests(d, s, owner):
+            continue
+        eps = apps.episodes(A, d, s["id"])
+        req = requested_seasons(d, s, eps, owner) or set()
+        on = {}
+        for n in cands:
+            se = [e for e in eps if e["seasonNumber"] == n]
+            if n not in req or not se or any(e["monitored"] or e["hasFile"] or e["id"] in kept for e in se):
+                continue
+            if any(a and a.timestamp() <= now for a in (util.parse_ts(e.get("airDateUtc")) for e in se)):
+                continue                           # premiered: an unmonitored episode may be watched
+            on[n] = se
+        if not on:
+            continue
+        util.log(f"monitor season(s) {', '.join(f'S{n}' for n in sorted(on))} of {s['title']} ({owner}'s): "
+            f"not out yet, and {owner}'s Seerr request covers seasons that come later", dry)
+        if dry:
+            continue
+        full = A["sonarr"].get(f"/series/{s['id']}")
+        for x in full["seasons"]:
+            if x["seasonNumber"] in on:
+                x["monitored"] = True
+        A["sonarr"].call("PUT", f"/series/{s['id']}", body=full)
+        ids = [e["id"] for se in on.values() for e in se]
+        A["sonarr"].call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": True})
+        for x in s.get("seasons", []):
+            if x["seasonNumber"] in on:
+                x["monitored"] = True              # later steps read the run's data
+        for se in on.values():
+            for e in se:
+                e["monitored"] = True
+
+
 def fix_season_flags(A, d, st, dry):
     """Seerr's Sonarr sync shows a season as "processing" whenever Sonarr has it monitored with no
     files, but Sonarr leaves a season monitored after its episodes were watched (and unmonitored).

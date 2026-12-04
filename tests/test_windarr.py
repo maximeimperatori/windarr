@@ -1020,7 +1020,8 @@ def t_one_app(aw, ver):
         check(ver, "one app: Radarr only: a user with only a Radarr tag gets a window", err is None and report,
               f"err={err!r} report={report}\n{out}")
         for fn, args in (("handle_requests", (A, d, {}, False, False)), ("tidy_seerr_deleted", (A, dict(d, _seerr_media=[]), False)),
-                         ("prune_empty", (A, d, {}, False)), ("fix_season_flags", (A, d, {}, False))):
+                         ("prune_empty", (A, d, {}, False)), ("fix_season_flags", (A, d, {}, False)),
+                         ("monitor_later_seasons", (A, d, {}, False))):
             _, err, out = run_quiet(getattr(aw, fn), *args)
             check(ver, f"one app: Radarr only: {fn} doesn't need Sonarr", err is None, f"err={err!r}\n{out}")
     # Radarr only: the setup check looks at Radarr alone (no Sonarr settings, no Seerr Sonarr search)
@@ -3701,8 +3702,63 @@ def t_transmission(aw, ver):
           and isinstance(errs[2][0], aw.ConfigError) and "port" in str(errs[2][0]), f"{errs}")
 
 
+def t_later_seasons(aw, ver):
+    """A request for every season out covers a season announced but not out yet: it gets monitored."""
+    if not hasattr(aw, "monitor_later_seasons"):
+        check(ver, "later seasons: monitored once covered by a request", False, "no monitor_later_seasons")
+        return
+    now = time.time()
+
+    def ep(i, season, mon, days, has=False):
+        return {"id": i, "seasonNumber": season, "episodeNumber": i, "monitored": mon, "hasFile": has,
+                "airDateUtc": iso(now + days * 86400) if days is not None else None}
+
+    def case(eps, reqs, status="continuing", st=None, path="/Volumes/Alice/Series/X", dry=False):
+        seasons = sorted({e["seasonNumber"] for e in eps})
+        show = {"id": 70, "tvdbId": 700, "title": "X", "path": path, "monitored": True, "status": status,
+                "seasons": [{"seasonNumber": n, "monitored": any(e["monitored"] for e in eps if e["seasonNumber"] == n),
+                             "statistics": {"episodeFileCount": sum(e["hasFile"] for e in eps if e["seasonNumber"] == n)}}
+                            for n in seasons]}
+        d = {"series": [show], "_eps": {70: eps}, "tv_requests": {700: reqs}}
+        A = apis(aw, sonarr={("GET", "/series/70"): lambda p, b, f: json.loads(json.dumps(show)),
+                             ("PUT", "/series/70"): None, ("PUT", "/episode/monitor"): None})
+        _, err, out = run_quiet(aw.monitor_later_seasons, A, d, st or {}, dry)
+        put = [c[3] for c in A["sonarr"].calls if c[:2] == ("PUT", "/series/70")]
+        mon = [c[3] for c in A["sonarr"].calls if c[:2] == ("PUT", "/episode/monitor")]
+        on = sorted(x["seasonNumber"] for x in put[0]["seasons"] if x["monitored"]) if put else None
+        return err, on, (mon[0]["episodeIds"] if mon else None), out
+
+    t0 = aw.parse_ts(iso(now - 4 * 86400))
+    aired = [ep(1, 1, False, -30, True), ep(2, 1, False, -20)]
+    # S1 requested while S2 (and an undated S3) were announced: both monitored, episodes too
+    err, on, ids, out = case(aired + [ep(3, 2, False, 90), ep(4, 2, False, None), ep(5, 3, False, None)],
+                             [("alice", t0, {1}, "alice")])
+    check(ver, "later seasons: announced seasons a request covers get monitored (season and episodes)",
+          err is None and on == [2, 3] and ids == [3, 4, 5] and "monitor season(s) S2, S3" in out,
+          f"err={err!r} on={on} ids={ids}\n{out}")
+    # a request for only some of the seasons out covers no later ones
+    err, on, ids, _ = case([ep(1, 1, False, -300), ep(2, 2, False, -30), ep(3, 3, False, 90)],
+                           [("alice", t0, {1}, "alice")])
+    check(ver, "later seasons: a request for some of the aired seasons doesn't cover later ones",
+          err is None and on is None, f"err={err!r} on={on}")
+    # premiered already (one episode aired): left alone, it may have been watched
+    err, on, _, _ = case(aired + [ep(3, 2, False, -1), ep(4, 2, False, 6)], [("alice", t0, {1}, "alice")])
+    check(ver, "later seasons: a season that started airing is left alone", err is None and on is None,
+          f"err={err!r} on={on}")
+    # deferred episode, dropped show, someone else's request, no user's volume, ended show, dry run
+    for name, kw in (("a deferred episode", {"st": {"deferred": [3]}}),
+                     ("a show its user dropped", {"st": {"dropped": {"70": {"user": "alice"}}}}),
+                     ("someone else's request", {"reqs": [("bob", t0, {1}, "bob")]}),
+                     ("no user's volume", {"path": "/Volumes/Other/X"}),
+                     ("an ended show", {"status": "ended"}),
+                     ("a dry run", {"dry": True})):
+        reqs = kw.pop("reqs", [("alice", t0, {1}, "alice")])
+        err, on, _, _ = case(aired + [ep(3, 2, False, 90)], reqs, **kw)
+        check(ver, f"later seasons: nothing monitored for {name}", err is None and on is None, f"err={err!r} on={on}")
+
+
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")

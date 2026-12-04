@@ -91,6 +91,9 @@ requested, as long as they fit. As you watch, the next episodes come in.
     (see [Download clients](#download-clients)).
   - It removes titles that stayed empty for a week from Sonarr/Radarr, and clears them in Seerr.
   - It keeps each title's tag in line with whose space the title is in.
+  - When a Seerr request covered every season out at the time, it monitors the seasons that
+    were already announced but not out yet. Seerr leaves those unmonitored, so they'd never be
+    fetched.
   - When someone requests a title that's in another user's library and has nothing on disk,
     it moves the title to them.
   - Also for titles in no user's space: it searches new Seerr TV requests (Seerr's own search is
