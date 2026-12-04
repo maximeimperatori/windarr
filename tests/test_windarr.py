@@ -1071,7 +1071,8 @@ def t_config(aw, ver):
         _, err, _ = run_quiet(load_config, example)
         check(ver, "config: config.example.toml loads", err is None and sorted(aw.USERS) == ["alice", "bob"]
               and aw.USERS["alice"]["volume"] == "/Volumes/Alice/" and aw.AHEAD == 3 and aw.MARGIN == 5e9
-              and aw.PRUNE_AFTER == 7 * 86400 and aw.EST_PER_MIN_DEFAULT == 60e6 and aw.FUTURE_DAYS == 7,
+              and aw.PRUNE_AFTER == 7 * 86400 and aw.EST_PER_MIN_DEFAULT == 60e6 and aw.FUTURE_DAYS == 7
+              and aw.LATER_SEASONS is False,
               f"err={err!r} users={aw.USERS}")
         path = os.path.join(WORK, ver + "-config.toml")
         with open(path, "w") as f:
@@ -3713,7 +3714,7 @@ def t_later_seasons(aw, ver):
         return {"id": i, "seasonNumber": season, "episodeNumber": i, "monitored": mon, "hasFile": has,
                 "airDateUtc": iso(now + days * 86400) if days is not None else None}
 
-    def case(eps, reqs, status="continuing", st=None, path="/Volumes/Alice/Series/X", dry=False):
+    def case(eps, reqs, status="continuing", st=None, path="/Volumes/Alice/Series/X", dry=False, on_=True):
         seasons = sorted({e["seasonNumber"] for e in eps})
         show = {"id": 70, "tvdbId": 700, "title": "X", "path": path, "monitored": True, "status": status,
                 "seasons": [{"seasonNumber": n, "monitored": any(e["monitored"] for e in eps if e["seasonNumber"] == n),
@@ -3722,7 +3723,11 @@ def t_later_seasons(aw, ver):
         d = {"series": [show], "_eps": {70: eps}, "tv_requests": {700: reqs}}
         A = apis(aw, sonarr={("GET", "/series/70"): lambda p, b, f: json.loads(json.dumps(show)),
                              ("PUT", "/series/70"): None, ("PUT", "/episode/monitor"): None})
-        _, err, out = run_quiet(aw.monitor_later_seasons, A, d, st or {}, dry)
+        saved, aw.LATER_SEASONS = aw.LATER_SEASONS, on_
+        try:
+            _, err, out = run_quiet(aw.monitor_later_seasons, A, d, st or {}, dry)
+        finally:
+            aw.LATER_SEASONS = saved
         put = [c[3] for c in A["sonarr"].calls if c[:2] == ("PUT", "/series/70")]
         mon = [c[3] for c in A["sonarr"].calls if c[:2] == ("PUT", "/episode/monitor")]
         on = sorted(x["seasonNumber"] for x in put[0]["seasons"] if x["monitored"]) if put else None
@@ -3751,7 +3756,8 @@ def t_later_seasons(aw, ver):
                      ("someone else's request", {"reqs": [("bob", t0, {1}, "bob")]}),
                      ("no user's volume", {"path": "/Volumes/Other/X"}),
                      ("an ended show", {"status": "ended"}),
-                     ("a dry run", {"dry": True})):
+                     ("a dry run", {"dry": True}),
+                     ("the setting off (the default)", {"on_": False})):
         reqs = kw.pop("reqs", [("alice", t0, {1}, "alice")])
         err, on, _, _ = case(aired + [ep(3, 2, False, 90)], reqs, **kw)
         check(ver, f"later seasons: nothing monitored for {name}", err is None and on is None, f"err={err!r} on={on}")

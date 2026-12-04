@@ -26,6 +26,10 @@ seerr_id = 3
 [seerr]
 settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Radarr addresses and the API keys
 # url = "http://localhost:5055"
+# monitor_announced_seasons = false   # true: a request for every season out also gets the seasons already
+                                      # announced then (Seerr monitors only the seasons it lists), each
+                                      # monitored while it isn't out yet. Later seasons Sonarr adds get
+                                      # monitored anyway
 
 # [jellyfin]                    # (Emby too)
 # url = "http://localhost:8096"

@@ -138,8 +138,9 @@ def monitor_later_seasons(A, d, st, dry):
     stays unmonitored, and the window never fetches it. Monitor such a season of a show on a user's
     volume while it hasn't premiered (nothing in it can have been watched yet): no files, no episode
     monitored, none deferred or paused, and the show not dropped by its user. The window then holds
-    no space for it until its episodes come within future_days."""
-    if A.get("sonarr") is None:
+    no space for it until its episodes come within future_days. Off unless [seerr]
+    monitor_announced_seasons is on: it monitors what Seerr chose not to."""
+    if not settings.LATER_SEASONS or A.get("sonarr") is None:
         return
     now = time.time()
     kept = util.kept_ids(st)

@@ -51,6 +51,9 @@ WHOLE_SEASON_ALERT = 14 * 86400  # push once when a whole season has waited this
 FREE_PACKS_EARLY = True        # a finished torrent goes (stops seeding) as soon as one of its videos leaves the
                                # library, not once all of them have: the rest keep their bytes through their
                                # library hardlinks, and each frees its space when it goes ([window] free_packs_early)
+LATER_SEASONS = False          # monitor a season announced when a Seerr request for every season out then was
+                               # made, while it isn't out yet; Seerr leaves it unmonitored ([seerr]
+                               # monitor_announced_seasons)
 BLOCK_FAKES = False            # a queued torrent holding an executable, or no video at all, is removed and
                                # blocklisted as soon as its file list is known ([downloads] block_fakes)
 FAKE_EXT = (".exe", ".lnk", ".scr", ".bat", ".cmd", ".com", ".msi", ".pif", ".vbs", ".js", ".jar", ".ps1",
@@ -66,7 +69,7 @@ SKIP_TAG = "no-window"
 CONFIG_DEFAULTS = {k: globals()[k] for k in (
     "SEERR_URL", "JELLYFIN_URL", "QBIT_URL", "TRANSMISSION_URL", "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD",
     "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER", "PACK_AFTER", "WHOLE_SEASON_PACKS", "WHOLE_SEASON_ALERT",
-    "FREE_PACKS_EARLY", "BLOCK_FAKES", "FAKE_EXT", "STALL", "EST_PER_MIN_DEFAULT")}
+    "FREE_PACKS_EARLY", "LATER_SEASONS", "BLOCK_FAKES", "FAKE_EXT", "STALL", "EST_PER_MIN_DEFAULT")}
 TOO_BIG = 1.5                  # a dropped release this much above a series' usual episode size is blocklisted
 KEEP_SLACK = 2e9               # of that margin, episodes already on disk, queued or searched may
                                # use this much before being dropped (stops flip-flopping when a
@@ -230,7 +233,7 @@ def load_config(path):
         values = [u[key].casefold() if isinstance(u[key], str) else u[key] for u in new_users.values()]
         if len(set(values)) != len(values):
             raise ConfigError(f"{path}: two users have the same {key}")
-    seerr = section("seerr", ("url", "settings"), ("settings",))
+    seerr = section("seerr", ("url", "settings", "monitor_announced_seasons"), ("settings",))
     jf = section("jellyfin", ("url",))
     # plugins' settings: [clients.<name>] and [notifiers.<name>]. The built-in ones' (each class's
     # config_keys) are checked and read here; the others go to their plugin, which checks them
@@ -287,6 +290,7 @@ def load_config(path):
     new = {"USERS": new_users,
            "SEERR_URL": text(seerr, "seerr", "url", D["SEERR_URL"]).rstrip("/"),
            "SEERR_SETTINGS": text(seerr, "seerr", "settings", as_path=True),
+           "LATER_SEASONS": flag(seerr, "seerr", "monitor_announced_seasons", D["LATER_SEASONS"]),
            "JELLYFIN_URL": text(jf, "jellyfin", "url", D["JELLYFIN_URL"]).rstrip("/"),
            "QBIT_URL": text(qb, "clients.QBittorrent", "url", D["QBIT_URL"]).rstrip("/"),
            "QBIT_USERNAME": text(qb, "clients.QBittorrent", "username"),
