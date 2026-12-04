@@ -116,6 +116,8 @@ def owner_waiting(A, d, st, it, is_tv, owner, req_seasons):
     if not is_tv:
         snap = st.get("mon_movies")
         return True if snap is None else it["id"] in snap
+    if it.get("status") in ("continuing", "upcoming") and followed_after(d, it, owner) is not None:
+        return True                    # (follows it: whatever Sonarr's new-season setting)
     eps = apps.episodes(A, d, it["id"])
     if it.get("status") in ("continuing", "upcoming") and it.get("monitorNewItems") == "all" \
             and wants_new_seasons(d, it, eps, owner):
@@ -142,18 +144,49 @@ def undo_rewatch_monitoring(A, d, s, req_seasons):
         util.log(f"  unmonitored {len(ids)} already-watched episodes of {s['title']} again")
 
 
+def episode_history(A, d, sid):
+    """Sonarr's history of series `sid` (every event), fetched once per run: episode id -> records."""
+    cache = d.setdefault("_hist", {})
+    if sid not in cache:
+        by_ep = {}
+        for h in A["sonarr"].get("/history/series", seriesId=sid) or []:
+            by_ep.setdefault(h.get("episodeId"), []).append(h)
+        cache[sid] = by_ep
+    return cache[sid]
+
+
+def skipped(d, s):
+    """Tagged no-window: left to Sonarr."""
+    skip = (d.get("tags") or {}).get(settings.SKIP_TAG)
+    return skip is not None and skip in (s.get("tags") or [])
+
+
+def load_following(d, st):
+    """d["following"] for this run: the saved follows (follow_caught_up), before any step reads them
+    (check_shared mustn't move a followed show; requested_seasons counts its later seasons)."""
+    d["following"] = dict(st.get("following", {})) if settings.FOLLOW_SEASONS else {}
+
+
 def follow_caught_up(A, d, st, dry):
     """Like Sonarr's "monitor new seasons", for a show requested season by season: once its user is
     caught up, they follow it, and every later season counts as requested (requested_seasons),
     seasons Sonarr adds later too. Caught up: their requests include the newest season that has
-    aired, and every aired episode of their requested seasons is done: played, or gone with
-    nothing still wanted of it (no file, unmonitored, not deferred, paused or queued). Following
-    stops when the show leaves their space or they drop it. Off unless [seerr] follow_new_seasons
-    is on. Sets d["following"] for this run (also in a dry run, without keeping it)."""
-    d["following"] = {}
-    if not settings.FOLLOW_SEASONS or A.get("sonarr") is None:
+    aired, and every aired episode of their requested seasons was played (on disk, or deleted
+    after playing it: a deleted file only counts if Jellyfin had it played) with nothing still
+    wanted of it (not monitored without a file, deferred, paused or queued). Downloaded or deleted
+    is not watched. Following stops when the show leaves their space or they drop it. Off unless
+    [seerr] follow_new_seasons is on (then the saved follows are forgotten). Updates d["following"]
+    (load_following) in place, so a failure partway keeps the saved follows; kept unless a dry run."""
+    if not settings.FOLLOW_SEASONS:
+        d["following"] = {}
+        if not dry:
+            st.pop("following", None)  # (turned on again later: nothing stale comes back)
         return
-    following = dict(st.get("following", {}))
+    if A.get("sonarr") is None:
+        return
+    if "following" not in d:
+        load_following(d, st)
+    following = d["following"]
     dropped = st.get("dropped", {})
     kept = util.kept_ids(st)
     queued = {q.get("episodeId") for q in d.get("queue", [])}
@@ -168,7 +201,7 @@ def follow_caught_up(A, d, st, dry):
             following.pop(key)
             cur = None
         if cur or gave_up or owner not in settings.USERS or s.get("status") not in ("continuing", "upcoming") \
-                or not season_requests(d, s, owner):
+                or skipped(d, s) or not season_requests(d, s, owner):
             continue                   # (no request at all: Sonarr's monitoring rules already apply)
         eps = apps.episodes(A, d, s["id"])
         req = requested_seasons(d, s, eps, owner) or set()
@@ -176,36 +209,40 @@ def follow_caught_up(A, d, st, dry):
                  and util.parse_ts(e["airDateUtc"]).timestamp() <= now]
         if not aired or max(e["seasonNumber"] for e in aired) not in req:
             continue
+        mine = [e for e in aired if e["seasonNumber"] in req]
+        if any(e["id"] in queued or e["id"] in kept or (e["monitored"] and not apps.ep_on_disk(e)) for e in mine):
+            continue                   # still wanted
         played = set(d.get("played", {}).get(owner, [])) | set(st.get("played_seen", {}).get(owner, {}))
 
-        def done(e):
-            if e["id"] in queued or e["id"] in kept:
-                return False
-            if apps.ep_on_disk(e):
-                return util.nfc(e["episodeFile"].get("path")) in played
-            return not e["monitored"]
+        def was_played(e):
+            paths = [(e.get("episodeFile") or {}).get("path")] if e.get("hasFile") else []
+            if not apps.ep_on_disk(e):  # deleted: the paths its files had (Sonarr's deletion records)
+                paths += [h.get("sourceTitle") for h in episode_history(A, d, s["id"]).get(e["id"], [])
+                          if h.get("eventType") in ("episodeFileDeleted", 5)]
+            return any(p and util.nfc(p) in played for p in paths)
 
-        mine = [e for e in aired if e["seasonNumber"] in req]
-        if not all(done(e) for e in mine):
+        if not all(was_played(e) for e in mine):
             continue
         newest = max(e["seasonNumber"] for e in aired)
         following[key] = {"user": owner, "after": newest, "title": s["title"], "ts": int(now)}
         util.log(f"{owner}: caught up with {s['title']} (S{newest} is the newest out): following it, "
                  f"later seasons get fetched like requested ones", dry)
-    d["following"] = following
     if not dry:
-        st["following"] = following
+        st["following"] = dict(following)
 
 
 def monitor_later_seasons(A, d, st, dry):
     """A Seerr request for every season out at the time also covers seasons premiering later
     (requested_seasons), but Seerr monitors only the seasons it lists: one already announced then
     stays unmonitored, and the window never fetches it. Monitor such a season of a show on a user's
-    volume while it hasn't premiered (nothing in it can have been watched yet): no files, no episode
-    monitored, none deferred or paused, and the show not dropped by its user. Seasons of a show
-    its user follows (follow_caught_up) too. The window then holds no space for one until its
-    episodes come within future_days. Off unless [seerr] follow_new_seasons is on: it monitors
-    what Seerr chose not to."""
+    volume while it hasn't premiered (nothing in it can have been watched yet): no files, none
+    deferred or paused, and the show not dropped by its user nor tagged no-window. For a show its
+    user follows (follow_caught_up), a season after the one they caught up with also once it has
+    premiered (Sonarr may add a season only when it's out), if none of its episodes was ever in
+    Sonarr's history (grabbed, imported, deleted). The window then holds no space for a season
+    until its episodes come within future_days. Off unless [seerr] follow_new_seasons is on: it
+    monitors what Seerr chose not to. Episodes first, then the season's flag, so a failure in
+    between leaves something the next run finishes."""
     if not settings.FOLLOW_SEASONS or A.get("sonarr") is None:
         return
     now = time.time()
@@ -213,7 +250,7 @@ def monitor_later_seasons(A, d, st, dry):
     dropped = st.get("dropped", {})
     for s in d["series"]:
         owner = util.owner_of(s.get("path"))
-        if owner not in settings.USERS or not s.get("monitored") \
+        if owner not in settings.USERS or not s.get("monitored") or skipped(d, s) \
                 or s.get("status") not in ("continuing", "upcoming") \
                 or (dropped.get(str(s["id"])) or {}).get("user") == owner:
             continue
@@ -223,35 +260,40 @@ def monitor_later_seasons(A, d, st, dry):
             continue
         eps = apps.episodes(A, d, s["id"])
         req = requested_seasons(d, s, eps, owner) or set()
+        after = followed_after(d, s, owner)
         on = {}
         for n in cands:
             se = [e for e in eps if e["seasonNumber"] == n]
-            if n not in req or not se or any(e["monitored"] or e["hasFile"] or e["id"] in kept for e in se):
+            if n not in req or not se or any(e["hasFile"] or e["id"] in kept for e in se):
                 continue
+            if any(e["monitored"] for e in se) and not all(e["monitored"] for e in se):
+                continue                           # partly monitored: the window's doing
             if any(a and a.timestamp() <= now for a in (util.parse_ts(e.get("airDateUtc")) for e in se)):
-                continue                           # premiered: an unmonitored episode may be watched
+                # premiered: an unmonitored episode may have been watched; not if it never was here
+                hist = episode_history(A, d, s["id"]) if after is not None and n > after else None
+                if hist is None or any(hist.get(e["id"]) for e in se):
+                    continue
             on[n] = se
         if not on:
             continue
-        why = "they follow the show" if followed_after(d, s, owner) is not None else \
-            "their Seerr request covers seasons that come later"
+        why = "they follow the show" if after is not None else "their Seerr request covers seasons that come later"
         util.log(f"monitor season(s) {', '.join(f'S{n}' for n in sorted(on))} of {s['title']} ({owner}'s): "
-            f"not out yet, and {why}", dry)
+            f"{why}", dry)
         if dry:
             continue
+        ids = [e["id"] for se in on.values() for e in se]
+        A["sonarr"].call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": True})
+        for se in on.values():
+            for e in se:
+                e["monitored"] = True              # later steps read the run's data
         full = A["sonarr"].get(f"/series/{s['id']}")
         for x in full["seasons"]:
             if x["seasonNumber"] in on:
                 x["monitored"] = True
         A["sonarr"].call("PUT", f"/series/{s['id']}", body=full)
-        ids = [e["id"] for se in on.values() for e in se]
-        A["sonarr"].call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": True})
         for x in s.get("seasons", []):
             if x["seasonNumber"] in on:
-                x["monitored"] = True              # later steps read the run's data
-        for se in on.values():
-            for e in se:
-                e["monitored"] = True
+                x["monitored"] = True
 
 
 def fix_season_flags(A, d, st, dry):
@@ -491,8 +533,8 @@ def prune_empty(A, d, st, dry):
     """Remove empty leftovers on the users' volumes from Radarr/Sonarr once they've stayed empty
     for PRUNE_AFTER: movies that are unmonitored with no file, and shows with
     no files, no monitored episodes (specials aside) and nothing we deferred, unless they're still
-    running and set to monitor new seasons. Files aren't touched (there are none) and no import
-    exclusion is added, so they can be requested again."""
+    running and set to monitor new seasons, or followed by their user. Files aren't touched (there
+    are none) and no import exclusion is added, so they can be requested again."""
     if settings.PRUNE_AFTER <= 0:
         return                         # [prune] after_days = 0: never
     seen_since = st.setdefault("prune_seen", {})
@@ -507,8 +549,10 @@ def prune_empty(A, d, st, dry):
     for s in d["series"]:
         if util.owner_of(s.get("path")) not in settings.USERS or util.has_files(s, True) or s["id"] in queued_s:
             continue
-        if s.get("status") in ("continuing", "upcoming") and s.get("monitorNewItems") == "all":
-            continue
+        if s.get("status") in ("continuing", "upcoming") and (s.get("monitorNewItems") == "all" or (
+                settings.FOLLOW_SEASONS and (st.get("following", {}).get(str(s["id"])) or {}).get("user")
+                == util.owner_of(s.get("path")))):
+            continue                   # (waits for new seasons: Sonarr's setting, or its user follows it)
         eps = apps.episodes(A, d, s["id"])
         # a monitored special doesn't count: the windows leave specials to Sonarr, and one nobody
         # ever finds would keep the show forever (e.g. a request that included season 0)

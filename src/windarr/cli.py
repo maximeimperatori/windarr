@@ -244,6 +244,7 @@ def run(args, st):
             failure = failure or e
             return None
 
+    titles.load_following(d, st)                 # (before check_shared: a followed show stays)
     step(titles.check_shared, A, d, st, args.dry_run)   # it may move titles to their requester
     moved = d.get("_moved", False)               # also when it failed after moving something
     step(titles.handle_requests, A, d, st, args.dry_run, baseline)

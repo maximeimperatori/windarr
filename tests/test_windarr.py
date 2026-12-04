@@ -3779,32 +3779,47 @@ def t_follow(aw, ver):
                 "episodeFile": {"path": path, "size": 1} if path else None,
                 "airDateUtc": iso(now + days * 86400) if days is not None else None}
 
+    def gone(i):
+        return {"episodeId": i, "eventType": "episodeFileDeleted", "sourceTitle": f"/Volumes/Alice/Series/X/e{i}.mkv"}
+
     t0 = aw.parse_ts(iso(now - 100 * 86400))
     base = [ep(1, 1, -900), ep(2, 2, -500), ep(3, 3, -200), ep(4, 3, -190)]
+    watched = [gone(3)["sourceTitle"], gone(4)["sourceTitle"]]       # S3 (requested) played, then deleted
 
-    def case(eps, reqs=None, st=None, played=(), queue=(), on=True, dry=False, path="/Volumes/Alice/Series/X"):
-        show = {"id": 80, "tvdbId": 800, "title": "X", "path": path, "monitored": True, "status": "continuing"}
+    def case(eps, reqs=None, st=None, played=None, queue=(), on=True, dry=False, path="/Volumes/Alice/Series/X",
+             hist=(3, 4), tags=(), d_extra=None):
+        show = {"id": 80, "tvdbId": 800, "title": "X", "path": path, "monitored": True, "status": "continuing",
+                "tags": list(tags)}
         d = {"series": [show], "_eps": {80: eps}, "queue": [{"episodeId": i} for i in queue],
              "tv_requests": {800: reqs if reqs is not None else [("alice", t0, {3}, "alice")]},
-             "played": {"alice": list(played)}}
+             "played": {"alice": list(watched if played is None else played)}, "tags": {"no-window": 9}}
+        d.update(d_extra or {})
         st = st if st is not None else {}
+        A = apis(aw, sonarr={("GET", "/history/series"): [gone(i) for i in hist]})
         saved, aw.FOLLOW_SEASONS = aw.FOLLOW_SEASONS, on
         try:
-            _, err, out = run_quiet(aw.follow_caught_up, apis(aw), d, st, dry)
+            _, err, out = run_quiet(aw.follow_caught_up, A, d, st, dry)
         finally:
             aw.FOLLOW_SEASONS = saved
         return err, d, st, out
 
-    # S3 requested (the newest out), all of it watched and gone: followed; S4 counts as requested
+    # S3 requested (the newest out), all of it played and deleted: followed; S4 counts as requested
     err, d, st, out = case(base + [ep(5, 4, 60)])
     req = aw.requested_seasons(d, d["series"][0], d["_eps"][80], "alice")
     check(ver, "follow: caught up with the newest season out: following, later seasons requested",
           err is None and st.get("following", {}).get("80", {}).get("after") == 3 and req == {3, 4}
           and "caught up with X" in out, f"err={err!r} st={st} req={req}\n{out}")
+    # deleted but never played: not caught up (downloaded or deleted is not watched)
+    err, _, st, _ = case(base, played=watched[:1])
+    check(ver, "follow: a deleted episode nobody played: not caught up", err is None and not st.get("following"),
+          f"err={err!r} st={st}")
+    err, _, st, _ = case(base, hist=(3,))
+    check(ver, "follow: a gone episode with no deletion record: not caught up", err is None and not st.get("following"),
+          f"err={err!r} st={st}")
     # an aired episode still on disk, not played: not caught up; played: caught up
     eps = base[:3] + [ep(4, 3, -190, path=onfile)]
-    err, _, st, _ = case(eps)
-    err2, _, st2, _ = case(eps, played=[onfile])
+    err, _, st, _ = case(eps, hist=(3,))
+    err2, _, st2, _ = case(eps, hist=(3,), played=watched[:1] + [onfile])
     check(ver, "follow: an unplayed file left: not caught up; once played: caught up",
           err is None and not st.get("following") and err2 is None and "80" in st2.get("following", {}),
           f"err={err!r} {err2!r} st={st} st2={st2}")
@@ -3815,17 +3830,32 @@ def t_follow(aw, ver):
         err, _, st, _ = case(eps, **kw)
         check(ver, f"follow: an aired episode still {name}: not caught up", err is None and not st.get("following"),
               f"err={err!r} st={st}")
-    # the newest season out not requested: not followed
+    # the newest season out not requested; tagged no-window: not followed
     err, _, st, _ = case(base, reqs=[("alice", t0, {2}, "alice")])
-    check(ver, "follow: newest season out not requested: not followed", err is None and not st.get("following"),
-          f"err={err!r} st={st}")
-    # off (the default), a dry run (this run only), someone else's space
-    err, d, st, _ = case(base, on=False)
-    check(ver, "follow: off by default: nothing followed", err is None and not st and d["following"] == {},
-          f"err={err!r} st={st}")
+    err2, _, st2, _ = case(base, tags=(9,))
+    check(ver, "follow: newest season out not requested, or no-window: not followed",
+          err is None and not st.get("following") and err2 is None and not st2.get("following"), f"err={err!r} {err2!r}")
+    # off (the default): nothing followed, and saved follows are forgotten
+    err, d, st, _ = case(base, on=False, st={"following": {"80": {"user": "alice", "after": 3}}})
+    check(ver, "follow: off by default: nothing followed, saved follows forgotten",
+          err is None and "following" not in st and d["following"] == {}, f"err={err!r} st={st}")
     err, d, st, _ = case(base, dry=True)
     check(ver, "follow: dry run: this run follows, nothing kept", err is None and "80" in d["following"] and not st,
           f"err={err!r} st={st} d={d['following']}")
+    # a failure partway keeps the saved follows for this run (load_following before any step)
+    saved_f = {"81": {"user": "alice", "after": 2}}
+    st = {"following": dict(saved_f)}
+    d = {"series": [{"id": 80, "tvdbId": 800, "title": "X", "path": "/Volumes/Alice/Series/X", "status": "continuing"}],
+         "queue": [], "tv_requests": {800: [("alice", t0, {3}, "alice")]}, "played": {}}
+    A = apis(aw)                                     # no /episode route: apps.episodes fails
+    saved, aw.FOLLOW_SEASONS = aw.FOLLOW_SEASONS, True
+    try:
+        aw.load_following(d, st)
+        _, err, _ = run_quiet(aw.follow_caught_up, A, d, st, False)
+    finally:
+        aw.FOLLOW_SEASONS = saved
+    check(ver, "follow: a failure partway keeps the saved follows", err is not None and d["following"] == saved_f
+          and st["following"] == saved_f, f"err={err!r} d={d.get('following')} st={st}")
     # following stops when the user drops the show, or it leaves their space
     for name, kw in (("dropped", {"st": {"following": {"80": {"user": "alice", "after": 3}},
                                          "dropped": {"80": {"user": "alice"}}}}),
@@ -3834,26 +3864,60 @@ def t_follow(aw, ver):
         err, d, st, out = case(base, reqs=[], **kw)
         check(ver, f"follow: stops when {name}", err is None and st["following"] == {} and "no longer following" in out,
               f"err={err!r} st={st}\n{out}")
-    # an announced season of a followed show gets monitored
-    if hasattr(aw, "monitor_later_seasons"):
-        eps = base + [ep(5, 4, 60)]
+
+    # announced (or, never here, premiered) seasons of a followed show get monitored
+    def monitor(eps, hist=(), mon3=True):
         show = {"id": 80, "tvdbId": 800, "title": "X", "path": "/Volumes/Alice/Series/X", "monitored": True,
-                "status": "continuing", "seasons": [{"seasonNumber": n, "monitored": n == 3,
-                                                      "statistics": {"episodeFileCount": 0}} for n in (1, 2, 3, 4)]}
+                "status": "continuing", "tags": [],
+                "seasons": [{"seasonNumber": n, "monitored": n == 3 and mon3, "statistics": {"episodeFileCount": 0}}
+                            for n in sorted({e["seasonNumber"] for e in eps})]}
         d = {"series": [show], "_eps": {80: eps}, "tv_requests": {800: [("alice", t0, {3}, "alice")]},
              "following": {"80": {"user": "alice", "after": 3}}}
         A = apis(aw, sonarr={("GET", "/series/80"): lambda p, b, f: json.loads(json.dumps(show)),
-                             ("PUT", "/series/80"): None, ("PUT", "/episode/monitor"): None})
+                             ("PUT", "/series/80"): None, ("PUT", "/episode/monitor"): None,
+                             ("GET", "/history/series"): [{"episodeId": i, "eventType": "grabbed"} for i in hist]})
         saved, aw.FOLLOW_SEASONS = aw.FOLLOW_SEASONS, True
         try:
             _, err, out = run_quiet(aw.monitor_later_seasons, A, d, {}, False)
         finally:
             aw.FOLLOW_SEASONS = saved
-        mon = [c[3] for c in A["sonarr"].calls if c[:2] == ("PUT", "/episode/monitor")]
-        check(ver, "follow: a followed show's announced season gets monitored",
-              err is None and mon and mon[0]["episodeIds"] == [5] and "they follow the show" in out,
-              f"err={err!r} calls={A['sonarr'].calls}\n{out}")
+        puts = [c[1] for c in A["sonarr"].calls if c[0] == "PUT"]
+        mon = [c[3]["episodeIds"] for c in A["sonarr"].calls if c[:2] == ("PUT", "/episode/monitor")]
+        return err, puts, mon, out
 
+    err, puts, mon, out = monitor(base + [ep(5, 4, 60)])
+    check(ver, "follow: a followed show's announced season gets monitored, episodes before the season flag",
+          err is None and mon == [[5]] and puts == ["/episode/monitor", "/series/80"] and "they follow the show" in out,
+          f"err={err!r} puts={puts} mon={mon}\n{out}")
+    err, puts, mon, _ = monitor(base + [ep(5, 4, -3), ep(6, 4, -3)])
+    err2, puts2, _, _ = monitor(base + [ep(5, 4, -3), ep(6, 4, -3)], hist=(6,))
+    check(ver, "follow: a premiered season of a followed show: monitored if never here, not if it was",
+          err is None and mon == [[5, 6]] and err2 is None and not puts2, f"err={err!r} {err2!r} mon={mon} puts2={puts2}")
+    # episodes monitored, season flag still off (the season PUT failed last run): finished now
+    err, puts, mon, _ = monitor(base + [ep(5, 4, 60, mon=True)])
+    check(ver, "follow: episodes monitored but the season flag off: the flag is set",
+          err is None and "/series/80" in puts, f"err={err!r} puts={puts}")
+
+    # prune_empty and check_shared leave a followed show alone
+    if hasattr(aw, "prune_empty"):
+        show = {"id": 80, "tvdbId": 800, "title": "X", "year": 2020, "path": "/Volumes/Alice/Series/X", "tags": [1],
+                "statistics": {"episodeFileCount": 0}, "status": "continuing", "monitorNewItems": "none"}
+        d = {"series": [show], "movies": [], "queue": [], "rqueue": [], "_eps": {80: base}}
+        st = {"prune_seen": {"series:80": now - aw.PRUNE_AFTER - 60}, "following": {"80": {"user": "alice", "after": 3}}}
+        A = apis(aw, sonarr={("DELETE", "/series/80"): None},
+                 seerr={("GET", "/media"): {"results": [], "pageInfo": {"results": 0}}})
+        saved, aw.FOLLOW_SEASONS = aw.FOLLOW_SEASONS, True
+        try:
+            _, err, _ = run_quiet(aw.prune_empty, A, d, st, False)
+        finally:
+            aw.FOLLOW_SEASONS = saved
+        check(ver, "follow: prune leaves a followed show (monitorNewItems none)",
+              err is None and not any(c[0] == "DELETE" for c in A["sonarr"].calls), f"err={err!r} {A['sonarr'].calls}")
+    show = {"id": 80, "tvdbId": 800, "status": "continuing", "monitorNewItems": "none"}
+    d = {"_eps": {80: base}, "following": {"80": {"user": "alice", "after": 3}}, "tv_requests": {}}
+    _, err, _ = run_quiet(aw.owner_waiting, apis(aw), d, {}, show, True, "alice", {3})
+    w = aw.owner_waiting(apis(aw), d, {}, show, True, "alice", {3}) if err is None else None
+    check(ver, "follow: a followed show's owner is waiting (it isn't moved)", w is True, f"err={err!r} w={w}")
 
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
 TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow)
