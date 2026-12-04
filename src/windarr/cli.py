@@ -248,6 +248,7 @@ def run(args, st):
     moved = d.get("_moved", False)               # also when it failed after moving something
     step(titles.handle_requests, A, d, st, args.dry_run, baseline)
     step(titles.prune_empty, A, d, st, args.dry_run)
+    step(titles.follow_caught_up, A, d, st, args.dry_run)
     step(titles.monitor_later_seasons, A, d, st, args.dry_run)
     step(titles.fix_season_flags, A, d, st, args.dry_run)
     step(titles.tidy_seerr_deleted, A, d, args.dry_run)
@@ -307,6 +308,7 @@ def run(args, st):
         st["deleted_done"] = {k: v for k, v in st.get("deleted_done", {}).items()
                               if now - v < settings.DELETED_MAX_BACK + 86400}
         st["dropped"] = {k: v for k, v in st.get("dropped", {}).items() if int(k) in series_ids}
+        st["following"] = {k: v for k, v in st.get("following", {}).items() if int(k) in series_ids}
         st["whole_seasons"] = {k: v for k, v in st.get("whole_seasons", {}).items()
                                if int(k.split(":")[0]) in series_ids}
         st["forgiven"] = {k: v for k, v in st.get("forgiven", {}).items() if now - v < 7 * 86400}

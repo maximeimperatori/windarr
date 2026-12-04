@@ -91,9 +91,13 @@ requested, as long as they fit. As you watch, the next episodes come in.
     (see [Download clients](#download-clients)).
   - It removes titles that stayed empty for a week from Sonarr/Radarr, and clears them in Seerr.
   - It keeps each title's tag in line with whose space the title is in.
-  - With `monitor_announced_seasons = true` under `[seerr]`: when a Seerr request covered every
-    season out at the time, it monitors the seasons that were already announced but not out yet.
-    Seerr leaves those unmonitored, so they'd never be fetched.
+  - With `follow_new_seasons = true` under `[seerr]`, new seasons keep coming the way Sonarr's
+    "monitor new seasons" would have them. When a Seerr request covered every season out at the
+    time, it monitors the seasons already announced then, which Seerr leaves unmonitored. And
+    once someone who requested a show season by season is caught up (they requested the newest
+    season out and watched everything aired in their seasons), they follow it: every later
+    season counts as requested, including ones not announced yet. Following stops if they drop
+    the show.
   - When someone requests a title that's in another user's library and has nothing on disk,
     it moves the title to them.
   - Also for titles in no user's space: it searches new Seerr TV requests (Seerr's own search is

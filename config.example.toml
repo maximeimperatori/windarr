@@ -26,10 +26,11 @@ seerr_id = 3
 [seerr]
 settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Radarr addresses and the API keys
 # url = "http://localhost:5055"
-# monitor_announced_seasons = false   # true: a request for every season out also gets the seasons already
-                                      # announced then (Seerr monitors only the seasons it lists), each
-                                      # monitored while it isn't out yet. Later seasons Sonarr adds get
-                                      # monitored anyway
+# follow_new_seasons = false   # true: new seasons are fetched like Sonarr's "monitor new seasons" would,
+                               # beyond what Seerr monitors. A request for every season out also gets the
+                               # seasons already announced then (Seerr leaves those unmonitored). A show
+                               # requested season by season is followed once its user is caught up (the
+                               # newest season out requested, everything aired in their seasons watched)
 
 # [jellyfin]                    # (Emby too)
 # url = "http://localhost:8096"

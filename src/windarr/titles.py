@@ -10,7 +10,8 @@ def requested_seasons(d, s, eps, user):
     behalf (Seerr stored a folder in their space with it); None when there are none (then Sonarr's
     monitoring rules). Someone else's request for a show in this user's library doesn't count.
     A request that covered every season out at the time also covers seasons premiering later;
-    one for specific seasons covers only those."""
+    one for specific seasons covers only those, until the user is caught up with the show
+    (follow_caught_up: then every later season too)."""
     mine = season_requests(d, s, user)
     if not mine:
         return None
@@ -20,16 +21,25 @@ def requested_seasons(d, s, eps, user):
         wanted |= seasons
         if covers_later(created, seasons, premiere):
             wanted |= {n for n, a in premiere.items() if a is None or a > created}
+    after = followed_after(d, s, user)
+    if after is not None:
+        wanted |= {n for n in premiere if n > after}
     return wanted
+
+
+def followed_after(d, s, user):
+    """The season after which `user` follows show `s` (follow_caught_up), else None."""
+    f = (d.get("following") or {}).get(str(s.get("id")))
+    return f["after"] if f and f.get("user") == user else None
 
 
 def wants_new_seasons(d, s, eps, user):
     """Would `user`'s window fetch a season of show `s` that hasn't premiered yet? Yes when there's
     no Seerr request for it (Sonarr's monitoring rules apply), or one covered every season out at
-    the time (requested_seasons)."""
+    the time (requested_seasons), or the user follows the show (follow_caught_up)."""
     mine = season_requests(d, s, user)
     premiere = premieres(eps)
-    return not mine or any(covers_later(created, seasons, premiere) for _, created, seasons, _ in mine)
+    return not mine or followed_after(d, s, user) is not None or any(covers_later(created, seasons, premiere) for _, created, seasons, _ in mine)
 
 
 def season_requests(d, s, user):
@@ -132,15 +142,71 @@ def undo_rewatch_monitoring(A, d, s, req_seasons):
         util.log(f"  unmonitored {len(ids)} already-watched episodes of {s['title']} again")
 
 
+def follow_caught_up(A, d, st, dry):
+    """Like Sonarr's "monitor new seasons", for a show requested season by season: once its user is
+    caught up, they follow it, and every later season counts as requested (requested_seasons),
+    seasons Sonarr adds later too. Caught up: their requests include the newest season that has
+    aired, and every aired episode of their requested seasons is done: played, or gone with
+    nothing still wanted of it (no file, unmonitored, not deferred, paused or queued). Following
+    stops when the show leaves their space or they drop it. Off unless [seerr] follow_new_seasons
+    is on. Sets d["following"] for this run (also in a dry run, without keeping it)."""
+    d["following"] = {}
+    if not settings.FOLLOW_SEASONS or A.get("sonarr") is None:
+        return
+    following = dict(st.get("following", {}))
+    dropped = st.get("dropped", {})
+    kept = util.kept_ids(st)
+    queued = {q.get("episodeId") for q in d.get("queue", [])}
+    now = time.time()
+    for s in d["series"]:
+        key, owner = str(s["id"]), util.owner_of(s.get("path"))
+        gave_up = (dropped.get(key) or {}).get("user") == owner
+        cur = following.get(key)
+        if cur and (cur["user"] != owner or gave_up):
+            util.log(f"no longer following {s['title']} for {cur['user']}: "
+                     f"{'dropped' if gave_up else 'not in their space anymore'}", dry)
+            following.pop(key)
+            cur = None
+        if cur or gave_up or owner not in settings.USERS or s.get("status") not in ("continuing", "upcoming") \
+                or not season_requests(d, s, owner):
+            continue                   # (no request at all: Sonarr's monitoring rules already apply)
+        eps = apps.episodes(A, d, s["id"])
+        req = requested_seasons(d, s, eps, owner) or set()
+        aired = [e for e in eps if e["seasonNumber"] > 0 and e.get("airDateUtc")
+                 and util.parse_ts(e["airDateUtc"]).timestamp() <= now]
+        if not aired or max(e["seasonNumber"] for e in aired) not in req:
+            continue
+        played = set(d.get("played", {}).get(owner, [])) | set(st.get("played_seen", {}).get(owner, {}))
+
+        def done(e):
+            if e["id"] in queued or e["id"] in kept:
+                return False
+            if apps.ep_on_disk(e):
+                return util.nfc(e["episodeFile"].get("path")) in played
+            return not e["monitored"]
+
+        mine = [e for e in aired if e["seasonNumber"] in req]
+        if not all(done(e) for e in mine):
+            continue
+        newest = max(e["seasonNumber"] for e in aired)
+        following[key] = {"user": owner, "after": newest, "title": s["title"], "ts": int(now)}
+        util.log(f"{owner}: caught up with {s['title']} (S{newest} is the newest out): following it, "
+                 f"later seasons get fetched like requested ones", dry)
+    d["following"] = following
+    if not dry:
+        st["following"] = following
+
+
 def monitor_later_seasons(A, d, st, dry):
     """A Seerr request for every season out at the time also covers seasons premiering later
     (requested_seasons), but Seerr monitors only the seasons it lists: one already announced then
     stays unmonitored, and the window never fetches it. Monitor such a season of a show on a user's
     volume while it hasn't premiered (nothing in it can have been watched yet): no files, no episode
-    monitored, none deferred or paused, and the show not dropped by its user. The window then holds
-    no space for it until its episodes come within future_days. Off unless [seerr]
-    monitor_announced_seasons is on: it monitors what Seerr chose not to."""
-    if not settings.LATER_SEASONS or A.get("sonarr") is None:
+    monitored, none deferred or paused, and the show not dropped by its user. Seasons of a show
+    its user follows (follow_caught_up) too. The window then holds no space for one until its
+    episodes come within future_days. Off unless [seerr] follow_new_seasons is on: it monitors
+    what Seerr chose not to."""
+    if not settings.FOLLOW_SEASONS or A.get("sonarr") is None:
         return
     now = time.time()
     kept = util.kept_ids(st)
@@ -167,8 +233,10 @@ def monitor_later_seasons(A, d, st, dry):
             on[n] = se
         if not on:
             continue
+        why = "they follow the show" if followed_after(d, s, owner) is not None else \
+            "their Seerr request covers seasons that come later"
         util.log(f"monitor season(s) {', '.join(f'S{n}' for n in sorted(on))} of {s['title']} ({owner}'s): "
-            f"not out yet, and {owner}'s Seerr request covers seasons that come later", dry)
+            f"not out yet, and {why}", dry)
         if dry:
             continue
         full = A["sonarr"].get(f"/series/{s['id']}")
