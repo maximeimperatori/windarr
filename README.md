@@ -18,8 +18,9 @@ requested, as long as they fit. As you watch, the next episodes come in.
 
 - **A window per user.** Every show keeps its next 3 hours of unwatched episodes ready, on disk
   or downloading: 9 episodes of a 20-minute anime, 4 of a 45-minute drama, 3 of an hour-long
-  one (`ahead_hours`; `ahead` sets a fixed number of episodes instead). Each show gets its next episode before any show gets two, so a new request can't
-  push out a show someone is in the middle of. The next season joins once those hours reach
+  one (`ahead_hours`; `ahead` sets a fixed number of episodes instead). Room goes by viewing time: each show gets
+  its next hour before any show gets two, so a new request can't push out a show someone is in
+  the middle of. The next season joins once those hours reach
   past the current one. Nothing past the window is downloaded, so free space stays free.
 - **Monitoring is the switch.** windarr monitors episodes once they're in the window, and
   searches for each one once when it enters. It unmonitors the rest and remembers them. They
@@ -54,7 +55,7 @@ requested, as long as they fit. As you watch, the next episodes come in.
   Something else has to, such as the [Media Cleaner](https://github.com/shemanaev/jellyfin-plugin-media-cleaner)
   plugin for Jellyfin, or the space never comes back.
 - **What it does delete.** To make room for a show's next episodes or a requested movie, it
-  deletes unwatched episode files past the window, furthest out first, at most 10 a run, through
+  deletes unwatched episode files past the window, furthest out in viewing time first, at most 10 a run, through
   Sonarr. It never deletes one whose space wouldn't come back, because a seeding torrent still
   holds the same file. It removes queued downloads that fall outside the window, with their
   files. With qBittorrent or Transmission, it removes finished torrents once their library copy

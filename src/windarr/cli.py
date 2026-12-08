@@ -12,10 +12,12 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
   - every series keeps its next 3 hours of unwatched episodes ready (window.ahead_hours:
     an episode counts while the runtime before it, from Sonarr, is under that, so 9 of
     20 minutes or 3 of an hour; window.ahead sets a fixed count instead; on disk or
-    downloading), filled in rounds across the user's series (the next episode of
-    every series first, then the one after, ...), never past the end of the
-    season of the next unwatched episode (the next season joins once those 3
-    hours reach past the current one, or 2 or fewer unwatched episodes are left); a series stops at the first episode that
+    downloading), filled across the user's series by viewing time (whatever comes
+    soonest in its show first: a 20-minute show's 4th episode, 1 hour in, goes with
+    an hour-long show's 2nd; with window.ahead, in rounds of one episode each), never
+    past the end of the season of the next unwatched episode (the next season joins
+    once those 3 hours reach past the current one, or 2 or fewer unwatched episodes
+    are left); a series stops at the first episode that
     doesn't fit. Nothing past those 3 hours is fetched, so free space stays free;
   - seasons Sonarr monitors that were never requested in Seerr (new seasons, via
     monitorNewItems) are unmonitored and not fetched; series with no Seerr
@@ -27,7 +29,7 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     episodes past the next 3 hours that are already on disk or downloading stay while
     they fit. Files on disk that come after a gap are deleted only when the space
     is needed for the next 3 hours of a series or a requested movie, furthest
-    ahead first. A file whose deletion would free nothing (a seeding torrent still
+    ahead in viewing time first. A file whose deletion would free nothing (a seeding torrent still
     holds its bytes through a hardlink, see free_packs_early below) is never
     deleted, and the room it takes is planned as taken;
   - requested movies: once a movie is out (Radarr isAvailable), a

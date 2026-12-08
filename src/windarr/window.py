@@ -102,6 +102,13 @@ def next_up(items):
     return out
 
 
+def order(it, i):
+    """Where an item stands in the window's order (allocate fills, keeps and deletes by it): its
+    show's runtime before it in minutes ("pos"), so 3 hours ahead in one show weighs like 3 hours
+    in another; with a fixed count (AHEAD) its episode index. Ties: the show's place in the round."""
+    return it["pos"], i
+
+
 def ahead_text():
     """How the window's front is described in messages: "3 episodes" or "3 hours"."""
     if settings.AHEAD:
@@ -112,20 +119,19 @@ def ahead_text():
 def room_at(plans, wanted, capacity, p_idx, first_rank, exclude, units=()):
     """Space a download can have at a series' place in the window (plan p_idx, from rank
     first_rank on): capacity minus what allocate() puts first. Pinned files and grabbed whole
-    seasons always. A download inside its show's front (next AHEAD_HOURS): the front items of
-    earlier ranks, and same-rank ones of series before it in the round. A download past its
-    show's front ("late"): every show's front (fronts differ in length), the movies and waiting
-    whole seasons, and past the fronts, what's kept of earlier ranks (same-rank: series before
-    it). Items in `exclude` (what the download itself replaces) don't count."""
+    seasons always. A download inside its show's front (next AHEAD_HOURS): the front items that
+    come sooner in order(). A download past its show's front ("late"): every show's front (fronts
+    differ in length), the movies and waiting whole seasons, and past the fronts, what's kept
+    that comes sooner. Items in `exclude` (what the download itself replaces) don't count."""
     items = plans[p_idx]["items"]
     late = first_rank >= len(items) or not items[first_rank]["ahead"]
+    here = order(items[first_rank], p_idx) if first_rank < len(items) else (float("inf"), p_idx)
     before = 0
     for i, q in enumerate(plans):
         for it in q["items"]:
             if not it["in"] or it["e"]["id"] in exclude or it.get("unit"):
                 continue
-            r = it["rank"]
-            sooner = r < first_rank or (r == first_rank and i < p_idx)
+            sooner = order(it, i) < here
             if it.get("pinned") or (it["ahead"] and (late or sooner)) or (late and sooner):
                 before += it["size"]
     movies = sum(w["size"] for w in wanted if w["in"]) if late else 0
@@ -144,7 +150,7 @@ def room_without(ctx, capacity, items):
     ctx["allocate"](capacity)
     for it, sz in saved:
         it["size"] = sz
-    p_idx, first = min(items, key=lambda x: (x[1]["rank"], x[0]))
+    p_idx, first = min(items, key=lambda x: order(x[1], x[0]))
     return room_at(ctx["plans"], ctx["wanted"], capacity, p_idx, first["rank"],
                    {it["e"]["id"] for _, it in items}, ctx.get("units", ())), first
 
@@ -749,8 +755,11 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
             seen.add(e["id"])
         if items:
             front = {id(it) for it in next_up(items)}
+            run = 0
             for it in items:
                 it["ahead"] = id(it) in front   # among the show's next AHEAD_HOURS (or AHEAD)
+                it["pos"] = it["rank"] if settings.AHEAD else run   # (order())
+                run += it["mins"]
             s0 = items[0]["e"]["seasonNumber"]
             left = sum(1 for it in items if it["e"]["seasonNumber"] == s0)
             later = [it["e"]["seasonNumber"] for it in items if it["e"]["seasonNumber"] > s0]
@@ -870,8 +879,8 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
     # movies, then what's past them but already on disk or downloading. Nothing else past the next
     # AHEAD_HOURS is fetched. (AHEAD, when set, counts episodes instead: next_up)
     msearched = st.setdefault("movie_searched", {})
-    longest = max((len(p["items"]) for p in plans), default=0)
-    front = max((sum(1 for it in p["items"] if it["ahead"]) for p in plans), default=0)
+    # every item in the order allocate() takes them (order(): minutes ahead, then the round)
+    in_order = sorted(((i, it) for i, p in enumerate(plans) for it in p["items"]), key=lambda x: order(x[1], x[0]))
 
     def allocate(cap):
         total, open_ = 0, [True] * len(plans)
@@ -895,32 +904,28 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
             if u["committed"]:
                 take(u)
 
-        def fill_tv(ranks):
+        def fill_tv():
             nonlocal total
-            for r in ranks:
-                for i, p in enumerate(plans):
-                    if not open_[i] or r >= len(p["items"]):
-                        continue
-                    it = p["items"][r]
-                    if not it["ahead"]:
-                        continue                           # past the show's next AHEAD_HOURS
-                    if it.get("unit"):
-                        # a grabbed whole season is in already (its episodes count as the show's next
-                        # ones); one waiting for its pack comes after the movies, and the show waits
-                        if not it["in"]:
-                            open_[i] = False
-                        continue
-                    if it.get("pinned"):
-                        continue
-                    committed = it["kind"] != "missing" or str(it["e"]["id"]) in st.get("searched", {})
-                    limit = cap + (settings.KEEP_SLACK if committed else 0)
-                    if not it["dl"] or total + it["size"] > limit:
+            for i, it in in_order:
+                if not open_[i] or not it["ahead"]:
+                    continue                           # closed, or past the show's next AHEAD_HOURS
+                if it.get("unit"):
+                    # a grabbed whole season is in already (its episodes count as the show's next
+                    # ones); one waiting for its pack comes after the movies, and the show waits
+                    if not it["in"]:
                         open_[i] = False
-                        continue
-                    it["in"] = True
-                    total += it["size"]
+                    continue
+                if it.get("pinned"):
+                    continue
+                committed = it["kind"] != "missing" or str(it["e"]["id"]) in st.get("searched", {})
+                limit = cap + (settings.KEEP_SLACK if committed else 0)
+                if not it["dl"] or total + it["size"] > limit:
+                    open_[i] = False
+                    continue
+                it["in"] = True
+                total += it["size"]
 
-        fill_tv(range(front))
+        fill_tv()
         for w in wanted:   # a movie already downloading always keeps its place
             committed = w["kind"] == "queued" or str(w["m"]["id"]) in st.get("movie_reserved", [])
             if w["kind"] == "queued" or total + w["size"] <= cap + (settings.KEEP_SLACK if committed else 0):
@@ -938,12 +943,10 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
         # space stays free. "kept": in only through this step (past the window's fill)
         def keep(kind, cap):
             nonlocal total
-            for r in range(longest):
-                for p in plans:
-                    it = p["items"][r] if r < len(p["items"]) else None
-                    if it and it["kind"] == kind and not it["in"] and total + it["size"] <= cap + settings.KEEP_SLACK:
-                        it["in"] = it["kept"] = True
-                        total += it["size"]
+            for _, it in in_order:
+                if it["kind"] == kind and not it["in"] and total + it["size"] <= cap + settings.KEEP_SLACK:
+                    it["in"] = it["kept"] = True
+                    total += it["size"]
         keep("present", cap)
         keep("queued", cap - sum(it["fsize"] for p in plans for it in p["items"]
                                  if it["kind"] == "present" and not it["in"]))
@@ -1015,7 +1018,8 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
     for p, it in outside:
         by_file.setdefault(it["file"]["id"], []).append((p, it))
     evict, evict_files = [], set()
-    for p, it in sorted(outside, key=lambda x: -x[1]["rank"]):
+    p_of = {id(p): i for i, p in enumerate(plans)}
+    for p, it in sorted(outside, key=lambda x: order(x[1], p_of[id(x[0])]), reverse=True):
         fid = it["file"]["id"]
         if need <= 0 or len(evict_files) >= settings.MAX_EVICT_PER_RUN:
             break

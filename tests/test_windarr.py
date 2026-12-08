@@ -3970,15 +3970,52 @@ def t_ahead_hours(aw, ver):
               err is None and kept == [101, 102, 103], f"err={err!r} kept={kept}\n{out}")
 
         # room for a download when the shows' fronts differ in length (room_at)
-        def item(eid, rank, size, ahead, on=True):
-            return {"e": {"id": eid}, "rank": rank, "size": size, "ahead": ahead, "in": on}
+        def item(eid, rank, size, ahead, on=True, mins=20):
+            return {"e": {"id": eid}, "rank": rank, "pos": rank * mins, "size": size, "ahead": ahead, "in": on}
         anime = {"items": [item(300 + r, r, 0.5e9, True) for r in range(9)]}           # 9 short episodes
-        long_ = {"items": [item(400, 0, 4e9, True)] + [item(400 + r, r, 3e9, False, on=False) for r in range(1, 4)]}
+        long_ = {"items": [item(400, 0, 4e9, True, mins=200)]
+                 + [item(400 + r, r, 3e9, False, on=False, mins=200) for r in range(1, 4)]}
         movie = [{"size": 2e9, "in": True}]
         room = aw.room_at([anime, long_], movie, 20e9, 1, 1, {401, 402, 403})
         check(ver, "ahead_hours: a download past its show's front comes after every show's whole front and the movies",
               room == 20e9 - 4.5e9 - 4e9 - 2e9, f"room={room / 1e9}")
-        long_kept = {"items": [item(400, 0, 4e9, True)] + [item(400 + r, r, 3e9, False) for r in range(1, 4)]}
+        long_kept = {"items": [item(400, 0, 4e9, True, mins=200)]
+                     + [item(400 + r, r, 3e9, False, mins=200) for r in range(1, 4)]}
+
+        # short of room: what's furthest ahead in viewing time goes first, and shows get room by
+        # minutes ahead (20-min A has E1-E3 + E4-E6 on disk; 60-min B has E2-E3 on disk, E1 missing)
+        def tight(name, free):
+            vol = os.path.join(WORK, ver, name) + "/"
+            now = time.time()
+            eps = {10: [], 11: []}
+            for sid, t, n_eps, on_disk in ((10, "A", 6, range(1, 7)), (11, "B", 3, (2, 3))):
+                for n in range(1, n_eps + 1):
+                    e = {"id": sid * 10 + n, "seasonNumber": 1, "episodeNumber": n, "monitored": True,
+                         "hasFile": False, "airDateUtc": iso(now - 400 * 86400)}
+                    os.makedirs(vol + f"Series/{t}", exist_ok=True)
+                    if n in on_disk:
+                        path = vol + f"Series/{t}/e{n}.mkv"
+                        open(path, "w").close()
+                        e.update(hasFile=True, episodeFile={"id": 900 + sid * 10 + n, "path": path, "size": 1e9})
+                    eps[sid].append(e)
+            d = {"series": [{"id": sid, "tags": [1], "path": vol + "Series/" + t, "title": t, "runtime": rt,
+                             "qualityProfileId": 9, "tvdbId": sid, "monitored": True, "seasons": []}
+                            for sid, t, rt in ((10, "A", 20), (11, "B", 60))],
+                 "tags": {"alice": 1}, "rtags": {}, "queue": [], "rqueue": [], "movies": [], "requests": [],
+                 "roots": [{"path": vol + "Series", "freeSpace": free}], "played": {"alice": []},
+                 "tv_requests": {}, "_eps": eps, "_torrents": [], "deleted": [], "deleted_until": iso(now)}
+            routes = {("PUT", "/episode/monitor"): None, ("POST", "/command"): None}
+            routes.update({("DELETE", f"/episodefile/{900 + i}"): None for i in range(100, 120)})
+            A = apis(aw, sonarr=routes)
+            cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3, "margin": 5e9}
+            _, err, out = run_quiet(aw.window, A, d, {"searched": {}, "deferred": []}, False, "alice", cfg,
+                                    set(), [], None)
+            return err, sorted(int(c[1].rsplit("/", 1)[1]) - 900 for c in A["sonarr"].calls if c[0] == "DELETE"), out
+        aw.AHEAD, aw.AHEAD_HOURS = None, 1.0
+        err, deleted, out = tight("htight", 3.5e9)
+        check(ver, "ahead_hours: short of room, the file furthest ahead in viewing time is deleted first",
+              err is None and deleted == [113], f"err={err!r} deleted={deleted}\n{out}")
+        aw.AHEAD_HOURS = 3.0
         room = aw.room_at([anime, long_kept], movie, 20e9, 0, 4, {304, 305, 306, 307, 308})
         check(ver, "ahead_hours: a download inside its front doesn't count another show's episodes kept past its front",
               room == 20e9 - 2e9 - 4e9, f"room={room / 1e9}")
