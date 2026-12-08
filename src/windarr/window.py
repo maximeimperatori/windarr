@@ -125,7 +125,11 @@ def room_at(plans, wanted, capacity, p_idx, first_rank, exclude, units=()):
     that comes sooner. Items in `exclude` (what the download itself replaces) don't count."""
     items = plans[p_idx]["items"]
     late = first_rank >= len(items) or not items[first_rank]["ahead"]
-    here = order(items[first_rank], p_idx) if first_rank < len(items) else (float("inf"), p_idx)
+    if first_rank < len(items):
+        here = order(items[first_rank], p_idx)
+    else:   # just past the show's last item
+        last = items[-1] if items else {"pos": -1, "mins": 1}
+        here = (last["pos"] + (1 if settings.AHEAD else last["mins"]), p_idx)
     before = 0
     for i, q in enumerate(plans):
         for it in q["items"]:
@@ -875,8 +879,8 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
     present = sum(it["fsize"] for p in plans for it in p["items"])
     capacity = free + present + inflight - cfg.get("margin", settings.MARGIN) - other
 
-    # Order: the next AHEAD_HOURS of episodes of every series (in rounds by episode), then requested
-    # movies, then what's past them but already on disk or downloading. Nothing else past the next
+    # Order: the next AHEAD_HOURS of episodes of every series (by viewing time, order(); rounds of
+    # one episode each with AHEAD), then requested movies, then what's past them but already on disk or downloading. Nothing else past the next
     # AHEAD_HOURS is fetched. (AHEAD, when set, counts episodes instead: next_up)
     msearched = st.setdefault("movie_searched", {})
     # every item in the order allocate() takes them (order(): minutes ahead, then the round)
@@ -936,7 +940,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
             slack = settings.KEEP_SLACK if u["rec"].get("reserved") else 0
             if not u["committed"] and total + u["size"] <= cap + slack:
                 take(u)
-        # past those, what's on disk stays (in rounds, while it fits): deletions after a gap only
+        # past those, what's on disk stays (by viewing time, order(), while it fits): deletions after a gap only
         # make room for the next AHEAD_HOURS of every series and for movies. Then downloads
         # already running past them (also a grab by hand from a later season) stay in the room
         # that's left without deleting anything. Nothing else past the next AHEAD_HOURS is fetched: free
