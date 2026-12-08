@@ -3951,6 +3951,38 @@ def t_ahead_hours(aw, ver):
         err, kept, out = ahead("hnone", 0, ep_runtime=0)
         check(ver, "ahead_hours: no runtime anywhere counts 45 minutes",
               err is None and kept == list(range(101, 105)), f"err={err!r} kept={kept}\n{out}")
+        # the next season joins once the 3 hours reach past this one (4 left > next_season_at 2)
+        def seasons(name):
+            vol, d, st = window_setup(aw, ver, name, 500e9, [], [], [(100 + i, i, True) for i in range(1, 5)])
+            d["series"][0]["runtime"] = 20
+            d["_eps"][10] += [{"id": 200 + i, "seasonNumber": 2, "episodeNumber": i, "monitored": True,
+                               "hasFile": False, "airDateUtc": iso(time.time() - 300 * 86400)} for i in range(1, 7)]
+            A = apis(aw, sonarr={("PUT", "/episode/monitor"): None, ("POST", "/command"): None})
+            cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+            _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), [], None)
+            return err, sorted((set(range(101, 105)) | set(range(201, 207))) - set(st.get("deferred", []))), out
+        err, kept, out = seasons("hseason")
+        check(ver, "ahead_hours: the next season joins once the hours reach past the current one",
+              err is None and kept == [101, 102, 103, 104, 201, 202, 203, 204, 205], f"err={err!r} kept={kept}\n{out}")
+        aw.AHEAD = 3
+        err, kept, out = seasons("hseason3")
+        check(ver, "ahead_hours: with ahead = 3 the next season still waits for 2 left",
+              err is None and kept == [101, 102, 103], f"err={err!r} kept={kept}\n{out}")
+
+        # room for a download when the shows' fronts differ in length (room_at)
+        def item(eid, rank, size, ahead, on=True):
+            return {"e": {"id": eid}, "rank": rank, "size": size, "ahead": ahead, "in": on}
+        anime = {"items": [item(300 + r, r, 0.5e9, True) for r in range(9)]}           # 9 short episodes
+        long_ = {"items": [item(400, 0, 4e9, True)] + [item(400 + r, r, 3e9, False, on=False) for r in range(1, 4)]}
+        movie = [{"size": 2e9, "in": True}]
+        room = aw.room_at([anime, long_], movie, 20e9, 1, 1, {401, 402, 403})
+        check(ver, "ahead_hours: a download past its show's front comes after every show's whole front and the movies",
+              room == 20e9 - 4.5e9 - 4e9 - 2e9, f"room={room / 1e9}")
+        long_kept = {"items": [item(400, 0, 4e9, True)] + [item(400 + r, r, 3e9, False) for r in range(1, 4)]}
+        room = aw.room_at([anime, long_kept], movie, 20e9, 0, 4, {304, 305, 306, 307, 308})
+        check(ver, "ahead_hours: a download inside its front doesn't count another show's episodes kept past its front",
+              room == 20e9 - 2e9 - 4e9, f"room={room / 1e9}")
+
         aw.AHEAD = 2
         err, kept, out = ahead("hcount", 20)
         check(ver, "ahead_hours: [window] ahead still sets a fixed count of episodes",
@@ -3967,13 +3999,13 @@ def t_ahead_hours(aw, ver):
         base = ('[users.x]\nvolume = "/Volumes/X"\ndownloads = "/Volumes/X/Downloads"\njellyfin_user = "x"\nseerr_id = 4\n'
                 '[seerr]\nsettings = "~/s.json"\n' + ntfy_section(aw) + 'url = "https://ntfy.sh/t"\n[window]\n')
         for body, ok, want in (("ahead_hours = 1.5\n", True, (None, 1.5)), ("ahead = 4\n", True, (4, 3.0)),
-                               ("ahead = 4\nahead_hours = 2\n", False, None)):
+                               ("ahead = 4\nahead_hours = 2\n", False, None), ("ahead_hours = 0\n", False, None)):
             with open(path, "w") as f:
                 f.write(base + body)
             _, err, _ = run_quiet(aw.real_load_config, path)
             got = (aw.AHEAD, aw.AHEAD_HOURS)
             check(ver, f"ahead_hours: config {body.strip()!r} {'loads' if ok else 'is refused'}",
-                  (err is None and got == want) if ok else (err is not None and "not both" in str(err)),
+                  (err is None and got == want) if ok else (err is not None and ("not both" in str(err) or "above 0" in str(err))),
                   f"err={err!r} got={got}")
     finally:
         for k, v in keep.items():

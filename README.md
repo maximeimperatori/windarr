@@ -19,8 +19,8 @@ requested, as long as they fit. As you watch, the next episodes come in.
 - **A window per user.** Every show keeps its next 3 hours of unwatched episodes ready, on disk
   or downloading: 9 episodes of a 20-minute anime, 4 of a 45-minute drama, 3 of an hour-long
   one (`ahead_hours`; `ahead` sets a fixed number of episodes instead). Each show gets its next episode before any show gets two, so a new request can't
-  push out a show someone is in the middle of. The next season joins once the current one is
-  nearly done. Nothing past the window is downloaded, so free space stays free.
+  push out a show someone is in the middle of. The next season joins once those hours reach
+  past the current one. Nothing past the window is downloaded, so free space stays free.
 - **Monitoring is the switch.** windarr monitors episodes once they're in the window, and
   searches for each one once when it enters. It unmonitors the rest and remembers them. They
   come back as you watch.

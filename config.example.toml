@@ -83,6 +83,7 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
                                   # them is fetched
 # ahead = 3                       # instead of ahead_hours: a fixed number of episodes per show
 # next_season_at = 2              # the next season joins once this many unwatched are left in the current one
+                                  # (or sooner: once a show's next ahead_hours reach past it)
 # margin_gb = 5                   # free space kept in every user's space (a user's margin_gb overrides it)
 # future_days = 7                 # an unaired episode holds space once it airs within this many days
 # season_pack_after_days = 3      # an episode in the window still not found this many days after its

@@ -14,8 +14,8 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     20 minutes or 3 of an hour; window.ahead sets a fixed count instead; on disk or
     downloading), filled in rounds across the user's series (the next episode of
     every series first, then the one after, ...), never past the end of the
-    season of the next unwatched episode (the next season joins once 2 or fewer
-    unwatched episodes are left); a series stops at the first episode that
+    season of the next unwatched episode (the next season joins once those 3
+    hours reach past the current one, or 2 or fewer unwatched episodes are left); a series stops at the first episode that
     doesn't fit. Nothing past those 3 hours is fetched, so free space stays free;
   - seasons Sonarr monitors that were never requested in Seerr (new seasons, via
     monitorNewItems) are unmonitored and not fetched; series with no Seerr

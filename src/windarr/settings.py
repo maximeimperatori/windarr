@@ -43,7 +43,8 @@ AHEAD_HOURS = 3.0              # every series keeps its next this many hours of 
                                # 9 of 20 minutes, 3 of an hour; at least one); they go before movies, and
                                # nothing past them is fetched ([window] ahead_hours)
 AHEAD = None                   # set: a fixed count of episodes instead of AHEAD_HOURS ([window] ahead)
-NEXT_SEASON_AT = 2             # start on the next season when this many unwatched are left
+NEXT_SEASON_AT = 2             # start on the next season when this many unwatched are left (or sooner:
+                               # once the show's next AHEAD_HOURS reach past the current season)
 FUTURE_DAYS = 7                # unaired episodes hold space only once they air within this many days
 PRUNE_AFTER = 7 * 86400        # empty entries are removed from Radarr/Sonarr after this (0: never)
 PACK_AFTER = 3 * 86400         # an episode in the window still not found this long after its search:
@@ -274,6 +275,8 @@ def load_config(path):
                           f"every release would be a fake")
     if "ahead" in win and "ahead_hours" in win:
         raise ConfigError(f"{path}: [window] set ahead (episodes) or ahead_hours, not both")
+    if num(win, "window", "ahead_hours", 1) <= 0:
+        raise ConfigError(f"{path}: [window] ahead_hours must be a number above 0")
     prune = section("prune", ("after_days",))
     sizes = section("size_estimates", ("default_mb_per_min", "profiles"))
     if ntfy.get("url") == "":

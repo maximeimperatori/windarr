@@ -105,27 +105,29 @@ def next_up(items):
 def ahead_text():
     """How the window's front is described in messages: "3 episodes" or "3 hours"."""
     if settings.AHEAD:
-        return f"{settings.AHEAD} episodes"
-    return f"{settings.AHEAD_HOURS:g} hours"
+        return f"{settings.AHEAD} episode{'s' if settings.AHEAD != 1 else ''}"
+    return f"{settings.AHEAD_HOURS:g} hour{'s' if settings.AHEAD_HOURS != 1 else ''}"
 
 
 def room_at(plans, wanted, capacity, p_idx, first_rank, exclude, units=()):
     """Space a download can have at a series' place in the window (plan p_idx, from rank
-    first_rank on): capacity minus what allocate() puts first: earlier ranks, same-rank items of
-    series before it in the round, pinned files and grabbed whole seasons, the next AHEAD_HOURS of every
-    show and the movies and waiting whole seasons in the window. Items in `exclude` (what the
-    download itself replaces) don't count."""
+    first_rank on): capacity minus what allocate() puts first. Pinned files and grabbed whole
+    seasons always. A download inside its show's front (next AHEAD_HOURS): the front items of
+    earlier ranks, and same-rank ones of series before it in the round. A download past its
+    show's front ("late"): every show's front (fronts differ in length), the movies and waiting
+    whole seasons, and past the fronts, what's kept of earlier ranks (same-rank: series before
+    it). Items in `exclude` (what the download itself replaces) don't count."""
+    items = plans[p_idx]["items"]
+    late = first_rank >= len(items) or not items[first_rank]["ahead"]
     before = 0
     for i, q in enumerate(plans):
         for it in q["items"]:
             if not it["in"] or it["e"]["id"] in exclude or it.get("unit"):
                 continue
             r = it["rank"]
-            earlier = r < first_rank or (r == first_rank and i < p_idx) or it.get("pinned")
-            if earlier:
+            sooner = r < first_rank or (r == first_rank and i < p_idx)
+            if it.get("pinned") or (it["ahead"] and (late or sooner)) or (late and sooner):
                 before += it["size"]
-    items = plans[p_idx]["items"]
-    late = first_rank >= len(items) or not items[first_rank]["ahead"]
     movies = sum(w["size"] for w in wanted if w["in"]) if late else 0
     whole = sum(u["size"] for u in units if u["in"] and (u["committed"] or late))
     return capacity - before - movies - whole
@@ -752,7 +754,10 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
             s0 = items[0]["e"]["seasonNumber"]
             left = sum(1 for it in items if it["e"]["seasonNumber"] == s0)
             later = [it["e"]["seasonNumber"] for it in items if it["e"]["seasonNumber"] > s0]
-            seasons = [s0] + ([later[0]] if later and left <= settings.NEXT_SEASON_AT else [])
+            # the next season joins once the front reaches past this one (the show's next
+            # AHEAD_HOURS need it), or at NEXT_SEASON_AT left at the latest
+            reach = any(it["ahead"] and it["e"]["seasonNumber"] > s0 for it in items)
+            seasons = [s0] + ([later[0]] if later and (reach or left <= settings.NEXT_SEASON_AT) else [])
             for it in items:
                 it["dl"] = it["kind"] == "present" or it["e"]["seasonNumber"] in seasons
             season_eps = {}
