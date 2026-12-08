@@ -1,4 +1,4 @@
-"""windarr: download each user's TV in order, a few episodes ahead, within the room in their own space.
+"""windarr: download each user's TV in order, a few hours ahead, within the room in their own space.
 
 Meant to run every minute (from launchd, a systemd timer or cron, through notify-on-fail), on macOS
 or Linux. Each user has their own volume (an APFS volume with a quota, a disk, ...) or folder (with
@@ -9,22 +9,24 @@ below need Sonarr, the movie parts Radarr.
 
 For each Sonarr series tagged with a user's tag and stored in that user's space, it lines up the
 unwatched episodes of the seasons requested in Seerr, in order, and keeps a window:
-  - every series keeps its next 3 unwatched episodes ready (window.ahead; on disk or
+  - every series keeps its next 3 hours of unwatched episodes ready (window.ahead_hours:
+    an episode counts while the runtime before it, from Sonarr, is under that, so 9 of
+    20 minutes or 3 of an hour; window.ahead sets a fixed count instead; on disk or
     downloading), filled in rounds across the user's series (the next episode of
     every series first, then the one after, ...), never past the end of the
     season of the next unwatched episode (the next season joins once 2 or fewer
     unwatched episodes are left); a series stops at the first episode that
-    doesn't fit. Nothing past those 3 is fetched, so free space stays free;
+    doesn't fit. Nothing past those 3 hours is fetched, so free space stays free;
   - seasons Sonarr monitors that were never requested in Seerr (new seasons, via
     monitorNewItems) are unmonitored and not fetched; series with no Seerr
     request at all follow Sonarr's monitoring;
   - episodes in the window are monitored, and searched once when they enter it;
   - episodes outside it are unmonitored and remembered as deferred (state file),
     and queued downloads for them are removed (no blocklist);
-  - the next 3 episodes of every series get space first, then requested movies;
-    episodes past the next 3 that are already on disk or downloading stay while
+  - the next 3 hours of every series get space first, then requested movies;
+    episodes past the next 3 hours that are already on disk or downloading stay while
     they fit. Files on disk that come after a gap are deleted only when the space
-    is needed for the next 3 episodes of a series or a requested movie, furthest
+    is needed for the next 3 hours of a series or a requested movie, furthest
     ahead first. A file whose deletion would free nothing (a seeding torrent still
     holds its bytes through a hardlink, see free_packs_early below) is never
     deleted, and the room it takes is planned as taken;
@@ -41,9 +43,9 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     (Sonarr interactive search, after every user's window). With window.whole_season_packs
     (on by default) the season becomes one item, planned like a requested movie: the size of
     the pack Sonarr ranks highest among those that fit the user's whole space is reserved after
-    every show's next 3 and the requested movies, the window makes room, and the pack is
+    every show's next 3 hours and the requested movies, the window makes room, and the pack is
     grabbed once the space is really free. Once on disk, nothing of the season is deleted to
-    make room: it stays until watched. While it waits, its first 3 missing episodes stay
+    make room: it stays until watched. While it waits, its first 3 hours of missing episodes stay
     monitored (never searched), and one that turns up as a single release (RSS) turns the
     season back to episode by episode. A push when no pack is usable, when none fits the whole
     space, and when it has waited 14 days (window.whole_season_alert_days). Off: a pack is

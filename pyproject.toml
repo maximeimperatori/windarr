@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "windarr"
-description = "Keeps every user's TV a few episodes ahead in Sonarr, and their requested movies in Radarr, within their own space: a volume or a capped folder"
+description = "Keeps every user's TV a few hours ahead in Sonarr, and their requested movies in Radarr, within their own space: a volume or a capped folder"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

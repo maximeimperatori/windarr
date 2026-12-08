@@ -38,8 +38,11 @@ SHARED_VOLUME = None           # push when this volume's free space drops below 
 LOW_SPACE_ALERT = 50e9
 LOW_SPACE_CLEAR = 60e9         # ...and again only after it went back above this
 MARGIN = 5e9                   # bytes kept free on a user's volume (a user's "margin" overrides it)
-AHEAD = 3                      # every series keeps its next this-many unwatched episodes ready
-                               # (they go before movies); nothing past them is fetched
+AHEAD_HOURS = 3.0              # every series keeps its next this many hours of unwatched episodes ready
+                               # (an episode is among them while the runtime before it is under this, so
+                               # 9 of 20 minutes, 3 of an hour; at least one); they go before movies, and
+                               # nothing past them is fetched ([window] ahead_hours)
+AHEAD = None                   # set: a fixed count of episodes instead of AHEAD_HOURS ([window] ahead)
 NEXT_SEASON_AT = 2             # start on the next season when this many unwatched are left
 FUTURE_DAYS = 7                # unaired episodes hold space only once they air within this many days
 PRUNE_AFTER = 7 * 86400        # empty entries are removed from Radarr/Sonarr after this (0: never)
@@ -68,7 +71,7 @@ SKIP_TAG = "no-window"
 # load_config's defaults: the values above, as they were before any config was read
 CONFIG_DEFAULTS = {k: globals()[k] for k in (
     "SEERR_URL", "JELLYFIN_URL", "QBIT_URL", "TRANSMISSION_URL", "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD",
-    "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER", "PACK_AFTER", "WHOLE_SEASON_PACKS", "WHOLE_SEASON_ALERT",
+    "AHEAD_HOURS", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER", "PACK_AFTER", "WHOLE_SEASON_PACKS", "WHOLE_SEASON_ALERT",
     "FREE_PACKS_EARLY", "FOLLOW_SEASONS", "BLOCK_FAKES", "FAKE_EXT", "STALL", "EST_PER_MIN_DEFAULT")}
 TOO_BIG = 1.5                  # a dropped release this much above a series' usual episode size is blocklisted
 KEEP_SLACK = 2e9               # of that margin, episodes already on disk, queued or searched may
@@ -257,7 +260,7 @@ def load_config(path):
     for name, sec in (("QBittorrent", qb), ("Transmission", tr)):
         if ("username" in sec) != ("password" in sec):
             raise ConfigError(f"{path}: [clients.{name}] username and password go together")
-    win = section("window", ("ahead", "next_season_at", "margin_gb", "future_days", "season_pack_after_days",
+    win = section("window", ("ahead", "ahead_hours", "next_season_at", "margin_gb", "future_days", "season_pack_after_days",
                              "whole_season_packs", "whole_season_alert_days", "free_packs_early"))
     dsec = section("downloads", ("block_fakes", "fake_extensions", "stall_hours"))
     fake_ext = dsec.get("fake_extensions", D["FAKE_EXT"])
@@ -269,6 +272,8 @@ def load_config(path):
     if video:
         raise ConfigError(f"{path}: [downloads] fake_extensions can't hold a video extension ({', '.join(video)}): "
                           f"every release would be a fake")
+    if "ahead" in win and "ahead_hours" in win:
+        raise ConfigError(f"{path}: [window] set ahead (episodes) or ahead_hours, not both")
     prune = section("prune", ("after_days",))
     sizes = section("size_estimates", ("default_mb_per_min", "profiles"))
     if ntfy.get("url") == "":
@@ -305,7 +310,8 @@ def load_config(path):
            "SHARED_VOLUME": volume(shared["path"], "[shared_volume] path") if shared else None,
            "LOW_SPACE_ALERT": alert, "LOW_SPACE_CLEAR": clear,
            "MARGIN": num(win, "window", "margin_gb", D["MARGIN"], 1e9),
-           "AHEAD": int(num(win, "window", "ahead", D["AHEAD"], minimum=1)),
+           "AHEAD": int(num(win, "window", "ahead", 0, minimum=1)) if "ahead" in win else None,
+           "AHEAD_HOURS": num(win, "window", "ahead_hours", D["AHEAD_HOURS"]),
            "NEXT_SEASON_AT": int(num(win, "window", "next_season_at", D["NEXT_SEASON_AT"])),
            "FUTURE_DAYS": num(win, "window", "future_days", D["FUTURE_DAYS"]),
            "PACK_AFTER": num(win, "window", "season_pack_after_days", D["PACK_AFTER"], 86400),

@@ -1063,14 +1063,15 @@ def t_config(aw, ver):
         return check(ver, "config: settings come from a config file", False, "no load_config")
     load_config = aw.real_load_config
     names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "SAB_INI", "NTFY_URL", "SHARED_VOLUME",
-             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
+             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "AHEAD_HOURS", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
              "EST_PER_MIN", "EST_PER_MIN_DEFAULT")
     saved = {k: getattr(aw, k) for k in names}
     try:
         example = os.path.join(REPO, "config.example.toml")
         _, err, _ = run_quiet(load_config, example)
         check(ver, "config: config.example.toml loads", err is None and sorted(aw.USERS) == ["alice", "bob"]
-              and aw.USERS["alice"]["volume"] == "/Volumes/Alice/" and aw.AHEAD == 3 and aw.MARGIN == 5e9
+              and aw.USERS["alice"]["volume"] == "/Volumes/Alice/" and aw.AHEAD is None and aw.AHEAD_HOURS == 3
+              and aw.MARGIN == 5e9
               and aw.PRUNE_AFTER == 7 * 86400 and aw.EST_PER_MIN_DEFAULT == 60e6 and aw.FUTURE_DAYS == 7
               and aw.FOLLOW_SEASONS is False,
               f"err={err!r} users={aw.USERS}")
@@ -1103,7 +1104,7 @@ def t_review5(aw, ver):
         return check(ver, "review 5: config file", False, "no load_config")
     load_config = aw.real_load_config
     names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "SAB_INI", "NTFY_URL", "SHARED_VOLUME",
-             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
+             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "AHEAD_HOURS", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
              "EST_PER_MIN", "EST_PER_MIN_DEFAULT", "STATE_PATH", "load_state", "save_state", "run", "load_config")
     saved = {k: getattr(aw, k) for k in names}
     path = os.path.join(WORK, ver + "-review5.toml")
@@ -1203,7 +1204,7 @@ def t_review6(aw, ver):
         return check(ver, "review 6: config and root folders", False, "not in this version")
     load_config = aw.real_load_config
     names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "SAB_INI", "NTFY_URL", "SHARED_VOLUME",
-             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
+             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "AHEAD_HOURS", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
              "EST_PER_MIN", "EST_PER_MIN_DEFAULT", "STATE_PATH", "load_state", "save_state", "run", "load_config")
     saved = {k: getattr(aw, k) for k in names}
     path = os.path.join(WORK, ver + "-review6.toml")
@@ -1318,7 +1319,7 @@ def t_review6(aw, ver):
     # review 7: Jellyfin user names ignore case; defaults don't leak from an earlier load
     load_config = aw.real_load_config
     names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "SAB_INI", "NTFY_URL", "SHARED_VOLUME",
-             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
+             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "AHEAD_HOURS", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
              "EST_PER_MIN", "EST_PER_MIN_DEFAULT")
     saved = {k: getattr(aw, k) for k in names}
     path = os.path.join(WORK, ver + "-review7.toml")
@@ -1337,7 +1338,8 @@ def t_review6(aw, ver):
                     '[shared_volume]\npath = "/Volumes/A"\n')
         _, e2, _ = run_quiet(load_config, path)
         check(ver, "review 7: a later load uses the built-in defaults, not the earlier config's",
-              e1 is None and e2 is None and aw.LOW_SPACE_ALERT == 50e9 and aw.LOW_SPACE_CLEAR == 60e9 and aw.AHEAD == 3,
+              e1 is None and e2 is None and aw.LOW_SPACE_ALERT == 50e9 and aw.LOW_SPACE_CLEAR == 60e9
+              and aw.AHEAD is None and aw.AHEAD_HOURS == 3,
               f"e1={e1!r} e2={e2!r} alert={aw.LOW_SPACE_ALERT} ahead={aw.AHEAD}")
     finally:
         for k, v in saved.items():
@@ -1351,7 +1353,7 @@ def t_clients(aw, ver):
     # config: one or more download folders, on the user's volume
     load_config = aw.real_load_config
     names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "SAB_INI", "NTFY_URL", "SHARED_VOLUME",
-             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
+             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "AHEAD_HOURS", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
              "EST_PER_MIN", "EST_PER_MIN_DEFAULT")
     saved = {k: getattr(aw, k) for k in names}
     path = os.path.join(WORK, ver + "-clients.toml")
@@ -1794,7 +1796,7 @@ def t_plugins(aw, ver):
         def entry_points(group):
             return eps if group == "windarr.clients" else []
     names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "SAB_INI", "NTFY_URL", "SHARED_VOLUME",
-             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
+             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "AHEAD_HOURS", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
              "EST_PER_MIN", "EST_PER_MIN_DEFAULT", "CLIENT_OPTIONS", "log", "notify")
     saved = {k: getattr(aw, k) for k in names}
     real_metadata, mod.metadata = mod.metadata, Metadata
@@ -1877,7 +1879,7 @@ def t_folders(aw, ver):
     if not hasattr(aw, "folder_bytes"):
         return check(ver, "folders: a folder with a size cap instead of a volume", False, "not in this version")
     names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "SAB_INI", "NTFY_URL", "SHARED_VOLUME",
-             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
+             "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "AHEAD_HOURS", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER",
              "EST_PER_MIN", "EST_PER_MIN_DEFAULT", "CLIENT_OPTIONS")
     saved = {k: getattr(aw, k) for k in names}
     path = os.path.join(WORK, ver + "-folders.toml")
@@ -3399,7 +3401,7 @@ def t_bad(aw, ver):
         if hasattr(aw, "real_load_config"):
             names = ("USERS", "SEERR_URL", "SEERR_SETTINGS", "JELLYFIN_URL", "QBIT_URL", "QBIT_USERNAME",
                      "QBIT_PASSWORD", "SAB_INI", "CLIENT_OPTIONS", "NOTIFIER_OPTIONS", "NTFY_URL", "SHARED_VOLUME",
-                     "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "NEXT_SEASON_AT", "FUTURE_DAYS",
+                     "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD", "AHEAD_HOURS", "NEXT_SEASON_AT", "FUTURE_DAYS",
                      "PACK_AFTER", "WHOLE_SEASON_PACKS", "WHOLE_SEASON_ALERT", "FREE_PACKS_EARLY", "BLOCK_FAKES",
                      "FAKE_EXT", "STALL", "PRUNE_AFTER", "EST_PER_MIN", "EST_PER_MIN_DEFAULT")
             keep = {k: getattr(aw, k) for k in names}
@@ -3920,7 +3922,65 @@ def t_follow(aw, ver):
     check(ver, "follow: a followed show's owner is waiting (it isn't moved)", w is True, f"err={err!r} w={w}")
 
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow)
+
+# ------------------------------------------------------------------ ahead_hours (2026-12-08)
+def t_ahead_hours(aw, ver):
+    if not hasattr(aw, "AHEAD_HOURS"):
+        return check(ver, "ahead_hours: the window keeps hours, not episodes", False, "no AHEAD_HOURS")
+    saved = aw.AHEAD, aw.AHEAD_HOURS
+    aw.AHEAD, aw.AHEAD_HOURS = None, 3.0
+    try:
+        def ahead(name, series_runtime, ep_runtime=None, n=12):
+            vol, d, st = window_setup(aw, ver, name, 500e9, [], [], [(100 + i, i, True) for i in range(1, n + 1)])
+            d["series"][0]["runtime"] = series_runtime
+            for e in d["_eps"][10]:
+                if ep_runtime is not None:
+                    e["runtime"] = ep_runtime
+            A = apis(aw, sonarr={("PUT", "/episode/monitor"): None, ("POST", "/command"): None})
+            cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
+            _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), [], None)
+            kept = sorted(set(range(101, 101 + n)) - set(st.get("deferred", [])))
+            return err, kept, out
+        for runtime, want in ((20, 9), (60, 3), (45, 4), (24, 8), (200, 1)):
+            err, kept, out = ahead(f"h{runtime}", runtime)
+            check(ver, f"ahead_hours: 3 hours of {runtime}-minute episodes is the next {want}",
+                  err is None and kept == list(range(101, 101 + want)), f"err={err!r} kept={kept}\n{out}")
+        err, kept, out = ahead("hep", 50, ep_runtime=30)
+        check(ver, "ahead_hours: an episode's own runtime goes before the series'",
+              err is None and kept == list(range(101, 107)), f"err={err!r} kept={kept}\n{out}")
+        err, kept, out = ahead("hnone", 0, ep_runtime=0)
+        check(ver, "ahead_hours: no runtime anywhere counts 45 minutes",
+              err is None and kept == list(range(101, 105)), f"err={err!r} kept={kept}\n{out}")
+        aw.AHEAD = 2
+        err, kept, out = ahead("hcount", 20)
+        check(ver, "ahead_hours: [window] ahead still sets a fixed count of episodes",
+              err is None and kept == [101, 102], f"err={err!r} kept={kept}\n{out}")
+    finally:
+        aw.AHEAD, aw.AHEAD_HOURS = saved
+
+    if not hasattr(aw, "real_load_config"):
+        return
+    names = ("USERS", "AHEAD", "AHEAD_HOURS", "SEERR_SETTINGS", "NTFY_URL")
+    keep = {k: getattr(aw, k) for k in names}
+    try:
+        path = os.path.join(WORK, ver + "-ahead.toml")
+        base = ('[users.x]\nvolume = "/Volumes/X"\ndownloads = "/Volumes/X/Downloads"\njellyfin_user = "x"\nseerr_id = 4\n'
+                '[seerr]\nsettings = "~/s.json"\n' + ntfy_section(aw) + 'url = "https://ntfy.sh/t"\n[window]\n')
+        for body, ok, want in (("ahead_hours = 1.5\n", True, (None, 1.5)), ("ahead = 4\n", True, (4, 3.0)),
+                               ("ahead = 4\nahead_hours = 2\n", False, None)):
+            with open(path, "w") as f:
+                f.write(base + body)
+            _, err, _ = run_quiet(aw.real_load_config, path)
+            got = (aw.AHEAD, aw.AHEAD_HOURS)
+            check(ver, f"ahead_hours: config {body.strip()!r} {'loads' if ok else 'is refused'}",
+                  (err is None and got == want) if ok else (err is not None and "not both" in str(err)),
+                  f"err={err!r} got={got}")
+    finally:
+        for k, v in keep.items():
+            setattr(aw, k, v)
+
+
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")
@@ -3936,6 +3996,7 @@ try:
                     "carol": {"volume": "/Volumes/Media/", "downloads": ("/Volumes/Media/Downloads/",),
                               "jellyfin_user": "carol", "seerr_id": 1, "margin": 60e9}}
         aw.SHARED_VOLUME = "/Volumes/Media/"
+        aw.AHEAD = 3   # the window scenarios count 3 episodes ahead (t_ahead_hours tests the default, hours)
         aw.EST_PER_MIN = {7: 250e6, 10: 130e6}
         aw.real_notify = aw.notify              # (t_notifiers tests the real one)
         aw.notify = lambda title, body, urgent=False: None    # tests that check pushes replace it

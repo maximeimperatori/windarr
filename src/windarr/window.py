@@ -82,10 +82,37 @@ def pack_ping(packs, key, pk, msg, dry):
         packs[key]["pinged"] = True
 
 
+def ep_minutes(e, s):
+    """An episode's runtime in minutes: Sonarr's for the episode, else the series', else 45."""
+    return e.get("runtime") or s.get("runtime") or 45
+
+
+def next_up(items):
+    """The leading items that make up a series' next AHEAD_HOURS of viewing (an item counts while
+    the runtime before it is under the budget, so at least one), or its next AHEAD items when a
+    fixed count is set. Each item carries its runtime in it["mins"]."""
+    if settings.AHEAD:
+        return items[:settings.AHEAD]
+    out, used = [], 0
+    for it in items:
+        if out and used >= settings.AHEAD_HOURS * 60:
+            break
+        out.append(it)
+        used += it["mins"]
+    return out
+
+
+def ahead_text():
+    """How the window's front is described in messages: "3 episodes" or "3 hours"."""
+    if settings.AHEAD:
+        return f"{settings.AHEAD} episodes"
+    return f"{settings.AHEAD_HOURS:g} hours"
+
+
 def room_at(plans, wanted, capacity, p_idx, first_rank, exclude, units=()):
     """Space a download can have at a series' place in the window (plan p_idx, from rank
     first_rank on): capacity minus what allocate() puts first: earlier ranks, same-rank items of
-    series before it in the round, pinned files and grabbed whole seasons, the next AHEAD of every
+    series before it in the round, pinned files and grabbed whole seasons, the next AHEAD_HOURS of every
     show and the movies and waiting whole seasons in the window. Items in `exclude` (what the
     download itself replaces) don't count."""
     before = 0
@@ -97,7 +124,8 @@ def room_at(plans, wanted, capacity, p_idx, first_rank, exclude, units=()):
             earlier = r < first_rank or (r == first_rank and i < p_idx) or it.get("pinned")
             if earlier:
                 before += it["size"]
-    late = first_rank >= settings.AHEAD
+    items = plans[p_idx]["items"]
+    late = first_rank >= len(items) or not items[first_rank]["ahead"]
     movies = sum(w["size"] for w in wanted if w["in"]) if late else 0
     whole = sum(u["size"] for u in units if u["in"] and (u["committed"] or late))
     return capacity - before - movies - whole
@@ -149,11 +177,11 @@ def migrate_whole(st):
 
 
 def make_unit(key, p, items, size, rec, committed, fetch, missing):
-    """A whole season as allocate() plans it, its items marked it["unit"]; the first AHEAD of
+    """A whole season as allocate() plans it, its items marked it["unit"]; the first AHEAD_HOURS of
     `missing` (still to come with its pack) marked "unit_watch"."""
     for it in items:
         it["unit"] = key
-    for it in sorted(missing, key=lambda it: it["e"]["episodeNumber"])[:settings.AHEAD]:
+    for it in next_up(sorted(missing, key=lambda it: it["e"]["episodeNumber"])):
         it["unit_watch"] = True
     return {"key": key, "n": int(key.split(":")[1]), "p": p, "items": items, "size": size, "committed": committed,
             "rec": rec, "fetch": fetch, "in": False}
@@ -163,7 +191,7 @@ def whole_units(st, plans, by_dl, my_sids, dry, label):
     """The whole seasons (whole_season_packs) among this user's plans, as units for allocate(),
     their items marked it["unit"]. A season waiting for its pack covers its missing episodes and
     costs the pack's size (what's on disk or downloading of it is planned as usual); its first
-    AHEAD missing episodes are marked "unit_watch": they stay monitored, so a single release that
+    AHEAD_HOURS of missing episodes are marked "unit_watch": they stay monitored, so a single release that
     turns up is still grabbed by RSS. A download covering all it still needs is its pack. Once its
     pack is grabbed, the season covers what's on disk and downloading of it, always in the window
     and never deleted, until it's watched; an episode the pack lacked goes back to the usual
@@ -266,7 +294,7 @@ def whole_alerts(st, dry, label, ctx):
         if u["committed"] or rec.get("alerted") or waited < settings.WHOLE_SEASON_ALERT:
             continue
         why = ("there's room for it, but no usable season pack fits that room right now" if u.get("planned_in") else
-               f"it comes after every show's next {settings.AHEAD} episodes and the requested movies, and there "
+               f"it comes after every show's next {ahead_text()} and the requested movies, and there "
                f"hasn't been room for it")
         msgs.append(f"{label}'s {u['p']['s']['title']} S{u['n']} has waited {waited / 86400:.0f} days for its season "
                     f"pack ({rec['size'] / 1e9:.1f} GB): {why}.")
@@ -328,7 +356,7 @@ def season_packs(A, st, dry, label, ctx):
     are still followed.
     With whole seasons (whole_active): the season becomes one item (whole_units), with the size
     of the pack Sonarr ranks highest among those that fit the user's whole space. It's planned
-    after every show's next AHEAD episodes and the movies, grabbed right away if it fits there and
+    after every show's next AHEAD_HOURS and the movies, grabbed right away if it fits there and
     the space is free, else once it is (whole_grab), and kept whole once on disk. A push when no
     usable pack exists or none fits the whole space, and when it has waited WHOLE_SEASON_ALERT.
     Without them: grab one whole through Sonarr if it fits at the stuck episodes' place in the
@@ -435,7 +463,7 @@ def whole_start(S, st, dry, label, ctx, key, p, its, rel, ok, pk):
     """Season `key` of plan p can't be found as single episodes (its stuck episodes `its`): make it
     a whole season, sized after the pack Sonarr ranks highest among the usable ones that fit the
     user's whole space, and grab that pack right away if the season fits in the window planned
-    with it (after every show's next AHEAD and the movies) and the space is free. No usable pack,
+    with it (after every show's next AHEAD_HOURS and the movies) and the space is free. No usable pack,
     or none that fits the whole space: one push per season, looked up again every PACK_RETRY."""
     packs, whole, now = st["packs"], st.setdefault("whole_seasons", {}), time.time()
     sid, n = (int(x) for x in key.split(":"))
@@ -468,7 +496,7 @@ def whole_start(S, st, dry, label, ctx, key, p, its, rel, ok, pk):
         return
     util.log(f"{label}: {title} S{n} has no single-episode releases: it comes as one season pack "
         f"({pick['size'] / 1e9:.1f} GB, {pick['title'][:70]}), once there's room for it after every show's next "
-        f"{settings.AHEAD} episodes and the requested movies", dry)
+        f"{ahead_text()} and the requested movies", dry)
     packs[key] = {"ts": now, "result": "whole", "pinged": pk.get("pinged")}
 
 
@@ -715,9 +743,12 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
             items.append({"e": e, "kind": kind, "size": size, "fsize": fsize, "q": qn[0] if qn else None, "file": f,
                           "aired": bool(air and air <= now),
                           "recent": bool(air and (now - air).total_seconds() < settings.RECENT_AIR),
-                          "rank": len(items), "in": False})
+                          "rank": len(items), "in": False, "mins": ep_minutes(e, s)})
             seen.add(e["id"])
         if items:
+            front = {id(it) for it in next_up(items)}
+            for it in items:
+                it["ahead"] = id(it) in front   # among the show's next AHEAD_HOURS (or AHEAD)
             s0 = items[0]["e"]["seasonNumber"]
             left = sum(1 for it in items if it["e"]["seasonNumber"] == s0)
             later = [it["e"]["seasonNumber"] for it in items if it["e"]["seasonNumber"] > s0]
@@ -830,10 +861,12 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
     present = sum(it["fsize"] for p in plans for it in p["items"])
     capacity = free + present + inflight - cfg.get("margin", settings.MARGIN) - other
 
-    # Order: the next AHEAD episodes of every series (in rounds), then requested movies, then what's
-    # past them but already on disk or downloading. Nothing else past the next AHEAD is fetched
+    # Order: the next AHEAD_HOURS of episodes of every series (in rounds by episode), then requested
+    # movies, then what's past them but already on disk or downloading. Nothing else past the next
+    # AHEAD_HOURS is fetched. (AHEAD, when set, counts episodes instead: next_up)
     msearched = st.setdefault("movie_searched", {})
     longest = max((len(p["items"]) for p in plans), default=0)
+    front = max((sum(1 for it in p["items"] if it["ahead"]) for p in plans), default=0)
 
     def allocate(cap):
         total, open_ = 0, [True] * len(plans)
@@ -841,7 +874,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
             for it in p["items"]:
                 it["in"] = it["kept"] = False
                 if it.get("pinned") and not it.get("unit"):   # (its room is taken whatever the plan: first)
-                    it["in"], it["kept"] = True, it["rank"] >= settings.AHEAD
+                    it["in"], it["kept"] = True, not it["ahead"]
                     total += it["size"]
         for w in wanted:
             w["in"] = False
@@ -851,7 +884,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
             u["in"] = True
             total += u["size"]
             for it in u["items"]:
-                it["in"], it["kept"] = True, it["rank"] >= settings.AHEAD
+                it["in"], it["kept"] = True, not it["ahead"]
         for u in units:   # a grabbed whole season (downloading or on disk): its room is taken, first
             u["in"] = False
             if u["committed"]:
@@ -864,6 +897,8 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
                     if not open_[i] or r >= len(p["items"]):
                         continue
                     it = p["items"][r]
+                    if not it["ahead"]:
+                        continue                           # past the show's next AHEAD_HOURS
                     if it.get("unit"):
                         # a grabbed whole season is in already (its episodes count as the show's next
                         # ones); one waiting for its pack comes after the movies, and the show waits
@@ -880,7 +915,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
                     it["in"] = True
                     total += it["size"]
 
-        fill_tv(range(min(settings.AHEAD, longest)))
+        fill_tv(range(front))
         for w in wanted:   # a movie already downloading always keeps its place
             committed = w["kind"] == "queued" or str(w["m"]["id"]) in st.get("movie_reserved", [])
             if w["kind"] == "queued" or total + w["size"] <= cap + (settings.KEEP_SLACK if committed else 0):
@@ -892,9 +927,9 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
             if not u["committed"] and total + u["size"] <= cap + slack:
                 take(u)
         # past those, what's on disk stays (in rounds, while it fits): deletions after a gap only
-        # make room for the next AHEAD episodes of every series and for movies. Then downloads
+        # make room for the next AHEAD_HOURS of every series and for movies. Then downloads
         # already running past them (also a grab by hand from a later season) stay in the room
-        # that's left without deleting anything. Nothing else past the next AHEAD is fetched: free
+        # that's left without deleting anything. Nothing else past the next AHEAD_HOURS is fetched: free
         # space stays free. "kept": in only through this step (past the window's fill)
         def keep(kind, cap):
             nonlocal total
@@ -1003,7 +1038,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
             if it["in"] and not it["kept"]:
                 if eid in paused:
                     acts["resume"].append((p, it))
-            else:   # outside the window, or only kept there (past the next AHEAD): stays on disk
+            else:   # outside the window, or only kept there (past the next AHEAD_HOURS): stays on disk
                 if it["q"] and downloads.dl_key(it["q"]) not in final_kept:
                     acts["dequeue"].append((p, it))    # an upgrade for an episode outside the window
                 if eid in evict_ids:

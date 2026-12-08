@@ -16,15 +16,16 @@ requested, as long as they fit. As you watch, the next episodes come in.
 
 ## How it works
 
-- **A window per user.** Every show keeps its next 3 unwatched episodes ready, on disk or
-  downloading. Each show gets its next episode before any show gets two, so a new request can't
+- **A window per user.** Every show keeps its next 3 hours of unwatched episodes ready, on disk
+  or downloading: 9 episodes of a 20-minute anime, 4 of a 45-minute drama, 3 of an hour-long
+  one (`ahead_hours`; `ahead` sets a fixed number of episodes instead). Each show gets its next episode before any show gets two, so a new request can't
   push out a show someone is in the middle of. The next season joins once the current one is
   nearly done. Nothing past the window is downloaded, so free space stays free.
 - **Monitoring is the switch.** windarr monitors episodes once they're in the window, and
   searches for each one once when it enters. It unmonitors the rest and remembers them. They
   come back as you watch.
 - **Season packs.** When a whole season is in the window, aired and missing (with the default
-  `ahead = 3`, a season of up to 3 episodes), windarr asks Sonarr for a season search, so Sonarr
+  `ahead_hours = 3`, a season of up to 3 hours), windarr asks Sonarr for a season search, so Sonarr
   can pick a pack if your profiles prefer one. When an episode still isn't found
   3 days after its search (common for anime that only comes out as season batches), windarr
   looks for a season pack that Sonarr would accept. That season then becomes one item, like a
@@ -35,7 +36,7 @@ requested, as long as they fit. As you watch, the next episodes come in.
   - Once the room is really free, windarr grabs that pack.
   - Once it's on disk, the whole season stays until it's watched. None of it is deleted to make
     room.
-  - While it waits, its next 3 episodes stay monitored. If single episodes turn up after all,
+  - While it waits, its next 3 hours of episodes stay monitored. If single episodes turn up after all,
     Sonarr grabs them, and the season goes back to episode by episode.
   - You get a push if no pack is usable, if none fits in the user's space at all, or if the
     season has waited 14 days (`whole_season_alert_days`).
