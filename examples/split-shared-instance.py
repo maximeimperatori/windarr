@@ -13,15 +13,16 @@ new instance is told about each title at the path where it already is, and finds
       [--volume PATH]                                 instead of reading it from the config
       [--state ~/.local/state/windarr/state.json]    windarr's state (0.6's, not migrated yet)
       [--apply]                                       without it: a dry run that only reads, and prints the plan
+      [--leave-records]                               leave behind USER's records of series outside their space
       [--timeout SECONDS]                             how long to wait for one title's scan (default 600)
 
 Either pair (Sonarr or Radarr) may be left out.
 
 First, checks that change nothing if one fails: USER's volume or folder is there and isn't empty
-(is its drive mounted?); every instance answers; old and new are two instances of the same app;
+(is its drive mounted?), and a volume from the config is a mount point; every instance answers; old and new are two instances of the same app;
 windarr isn't running (it takes windarr's lock, <state>.lock, and holds it to the end); the state
 file is there and is windarr 0.6's, not migrated yet (windarr --migrate-state drops the records
-this needs: restore the state.json.before-migrate it saved); every title sits under one of the new
+this needs: restore the newest state.json.before-migrate* it saved that isn't migrated); every title sits under one of the new
 instance's root folders, and its quality profile (and Sonarr v3 language profile) exists there by
 name. Warnings, which don't stop it: the old instance has import lists (or, Radarr, monitored
 collections) that could add a removed title back; a quality profile of the same name allows other
@@ -32,16 +33,19 @@ instance has files of it.
 
 Then, one title after the other (with --apply; a dry run says what it would do):
   1. the old instance rescans it, so what it knows matches the disk (with "Unmonitor Deleted" on,
-     a file gone unmonitors its episode or movie); the title is read again after that;
+     a file gone unmonitors its episode or movie); the title is read again after that. Never a
+     refresh there: in the old instance, a refresh that adds a monitored episode makes it search;
   2. the new instance gets it at the same path (an existing copy at another path: refused; one at
-     the same path is used, set unmonitored first), with the same quality profile and tags by name
-     (a missing tag is made, no-window included), the series or movie itself unmonitored and no
-     search; it waits for the new instance's refresh, then rescans it there (GET /command until
-     they're done);
+     the same path is used, set unmonitored first, and refreshed when it has no episodes), with the
+     same quality profile and tags by name (a missing tag is made, no-window included), the series
+     or movie itself unmonitored and no search; it waits for the new instance's refresh, then
+     rescans it there (GET /command until they're done);
   3. the files are compared: the same episodes (season and episode number) have a file in both,
      or the movie has its file in both; and no episode that matters (monitored, with a file, held
      back by windarr, in its dropped record) is missing in the new one (a refresh that made
-     nothing);
+     nothing, or an old episode list out of date). Either refuses it: Refresh & Scan it in both
+     instances, then run this again (if the old one then fetches a new episode, wait for that
+     download: a title with something queued is refused);
   4. the monitoring is copied while the title itself stays unmonitored: the season flags, then
      each episode by season and episode number. Only what the old instance knows: a season or
      episode only the new one knows keeps what the new one gives it (a new season is monitored
@@ -53,9 +57,13 @@ Then, one title after the other (with --apply; a dry run says what it would do):
      of it as it was: state.json.before-split). Held-back episodes stay unmonitored in both
      instances: windarr 0.7 keeps holding them;
   6. the old instance's queue is looked at once more: something there now stops this title here;
-  7. the new copy gets the series' or movie's own monitored flag (as the old one has it now);
+  7. the new copy gets the series' or movie's own monitored flag (as the old one has it now). If
+     that answers an error, the copy is read back, and put back to unmonitored when it took effect;
   8. it's removed from the old instance, never with its files (deleteFiles=false), and without an
-     import list exclusion. If that fails, the copy's own flag is put back to unmonitored.
+     import list exclusion. If that answers an error, the title is read back (up to three times):
+     gone, it moved all the same; still there, the copy's own flag is put back to unmonitored;
+     can't tell, the copy is left as it is and the title isn't done: look in the old instance (still
+     there: run this again; gone: nothing more is needed).
 A step that fails leaves the title in the old instance, says which step, what to do and what state
 the copy is in (unmonitored, unless putting its flag back failed too: then it says so), and the run
 goes on; the script exits 1. Run again, it picks up where it stopped: a copy already in the new
@@ -63,10 +71,17 @@ instance at the same path is used. An instance that stops answering, Ctrl-C, SIG
 it; what was done so far is kept, and the state is always written before a title leaves the old
 instance.
 
+At the end, windarr's records of USER's series still at the state's top level (following,
+dropped) are looked at: one of this run's titles is said with it; one for a series the old Sonarr
+doesn't have is a note (windarr --migrate-state drops it); one for a series the old Sonarr has
+outside USER's space leaves the run not done (give --volume as Sonarr spells the path, or, when
+the show isn't USER's any more, --leave-records: then it's a note too); with no Sonarr given, any
+such record leaves it not done. A dry run says the same, and exits 1 when something would be left.
+
 When a run ends with nothing left: run it for the next user. Only when every user's run ended with
-nothing left: in Seerr run the "Sonarr Scan" and "Radarr Scan" jobs (Settings > Jobs & Cache), then
-windarr --migrate-state KEEPER (the user who keeps the old instances). Not before: it drops the
-other users' records still in the state.
+nothing left: go on with the README's migration steps (in Seerr the "Sonarr Scan" and "Radarr Scan"
+jobs, the config, then windarr --migrate-state KEEPER, the user who keeps the old instances). Not
+before: it drops the other users' records still in the state.
 
 Standard library only, Python 3.11 or newer; it doesn't import windarr."""
 
@@ -173,11 +188,13 @@ class Arr:
         cmd = self.call("POST", "/command", body=body)
         end = time.time() + timeout
         while True:
-            status = (self.get(f"/command/{cmd['id']}") or {}).get("status")
+            now = self.get(f"/command/{cmd['id']}") or {}
+            status = now.get("status")
             if status == "completed":
                 return
-            if status in ("failed", "aborted", "cancelled", "orphaned"):
-                raise AppError(f"{self.name}: {body['name']} ended {status}")
+            if status in ("failed", "aborted", "cancelled", "orphaned"):   # (with its own why, as it says it)
+                why = "; ".join(str(now[k])[:300] for k in ("message", "exception") if now.get(k))
+                raise AppError(f"{self.name}: {body['name']} ended {status}" + (f": {why}" if why else ""))
             if time.time() > end:
                 raise AppError(f"{self.name}: {body['name']} still running after {timeout} s")
             time.sleep(POLL)
@@ -222,13 +239,30 @@ def read_state(path, user):
     if not isinstance(st, dict) or (st and not any(k in st for k in LEGACY_KEYS + ("users",))):
         raise Refused(f"{path} doesn't look like windarr's state (no records of 0.6's, no 'users')")
     if not any(k in st for k in LEGACY_KEYS) and set(st.get("users") or {}) - {user}:
-        copies = sorted((x for x in glob.glob(glob.escape(path) + ".before-migrate*") if not x.endswith(".tmp")),
+        copies = sorted((x for x in glob.glob(glob.escape(path) + ".before-migrate*") if unmigrated(x)),
                         key=os.path.getmtime)
-        where = copies[-1] if copies else f"{path}.before-migrate"
-        raise Refused(f"{path} was migrated already (windarr --migrate-state): the records this needs are gone. "
-                      f"Restore {where} (the newest copy windarr --migrate-state saved: it was taken after the users "
-                      f"already moved had their runs, so their records stay), then run this again")
+        if copies:
+            raise Refused(f"{path} was migrated already (windarr --migrate-state): the records this needs are gone. "
+                          f"Restore {copies[-1]} (the newest copy windarr saved that isn't migrated: it was taken "
+                          f"after the users already moved had their runs, so their records stay), then run this again")
+        raise Refused(f"{path} was migrated already (windarr --migrate-state): the records this needs are gone, and no "
+                      f"copy of it next to it ({os.path.basename(path)}.before-migrate*) is unmigrated. The backup "
+                      f"of the state from the README's step 2 is the one to restore; that means running this "
+                      f"script again for every user, from the start")
     return st
+
+
+def unmigrated(path):
+    """Is the file at `path` a state copy that isn't migrated (0.6's records at its top level)? Not
+    a temp file."""
+    if path.endswith(".tmp"):
+        return False
+    try:
+        with open(path) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return isinstance(st, dict) and any(k in st for k in LEGACY_KEYS)
 
 
 def write_state(path, st):
@@ -306,7 +340,10 @@ class Split:
         if self.old.folder == self.new.folder or self.old.url == self.new.url \
                 or (so.get("appData") and so.get("appData") == sn.get("appData")):
             raise Refused(f"the old and the new {self.old.app} are the same instance ({self.old.url})")
-        self.titles = [t for t in self.old.get(f"/{self.kind}") or [] if under(t.get("path"), self.vol)]
+        every = self.old.get(f"/{self.kind}") or []
+        self.listed = {t["id"]: t for t in every}          # (every title of the old instance, as it was)
+        self.titles = [t for t in every if under(t.get("path"), self.vol)]
+        self.ids = {t["id"] for t in self.titles}           # (this run's: planned, refused, failed or moved)
         self.roots = sorted({(r.get("path") or "").rstrip("/") + "/" for r in self.new.get("/rootfolder") or []},
                             key=len, reverse=True)
         missing = sorted({os.path.dirname(t["path"].rstrip("/")) for t in self.titles if self.root(t) is None})
@@ -439,13 +476,12 @@ class Split:
         step, copy = "1 (rescan in the old instance)", "there's no copy in the new one" if mine is None else \
             "its copy in the new one is as it was"
         try:
-            # (the old instance's own refresh, as it would do at its next one: the episode list as of today,
-            # like the new copy's; then a rescan, so what it knows matches the disk)
-            self.old.run_command({"name": "RefreshSeries" if self.tv else "RefreshMovie",
-                                  **({"seriesId": t["id"]} if self.tv else {"movieIds": [t["id"]]})}, self.timeout)
+            # (a rescan, so what it knows matches the disk; never a refresh here: in the old instance a
+            # refresh that adds a monitored episode makes it search for it, and the grab could land in its
+            # queue after step 6's look)
             self.old.run_command({"name": "RescanSeries" if self.tv else "RescanMovie", self.idkey: t["id"]},
                                  self.timeout)
-            t = self.old.get(f"/{self.kind}/{t['id']}")   # (as they left it: a file gone unmonitors it)
+            t = self.old.get(f"/{self.kind}/{t['id']}")   # (as the rescan left it: a file gone unmonitors it)
             step = "2 (the new instance)"
             if mine is None:
                 self.say(f"  add {what} to the new {self.new.app}: profile {self.profile_name(t)}, tags "
@@ -459,13 +495,15 @@ class Split:
                 if mine.get("monitored"):      # (unmonitored until it's checked: step 7)
                     self.set_flag(mine["id"], False)
                 copy = "its copy in the new one is unmonitored"
-                if self.tv and not self.episodes(self.new, mine["id"]):
+                if self.tv and not self.episodes(self.new, mine["id"]):   # (unmonitored by now: no search)
                     self.new.run_command({"name": "RefreshSeries", "seriesId": mine["id"]}, self.timeout)
             nid = mine["id"]
             self.new.run_command({"name": "RescanSeries" if self.tv else "RescanMovie", self.idkey: nid},
                                  self.timeout)
             step = "3 (its files and episodes)"
-            again = (f"Refresh & Scan it in the old {self.old.app} and in the new one, then run this again")
+            again = (f"Refresh & Scan it in the old {self.old.app} and in the new one, then run this again (if the "
+                     f"old {self.old.app} then fetches {'a new episode' if self.tv else 'it'}, wait for that download "
+                     f"first)")
             why = self.files_differ(t, nid)
             if why:
                 return self.fail(t, step, why, again, copy)
@@ -494,24 +532,28 @@ class Split:
             if t.get("monitored"):
                 try:
                     self.set_flag(nid, True)
-                except AppError:           # (what its flag is now, said as it is)
-                    copy = self.copy_flag(nid)
+                except AppError:           # (an error answer may have taken effect: put back, said as it ends)
+                    copy = self.flag_back(t, nid)
                     raise
                 copy = "its copy in the new one is MONITORED"
             step = "8 (removed from the old instance)"
             try:
                 self.remove(t)
             except AppError as e:
-                if self.gone(t):           # (an error answer, but it did go: moved)
+                left = self.gone(t)
+                if left:                   # (an error answer, but it did go: moved)
                     self.say(f"  ({self.old.app} answered an error removing it, but it's gone: moved)")
+                elif left is None:         # (can't tell: the copy stays as it is, the title not done)
+                    self.failed.append((t, str(e)))
+                    self.say(f"  NOT done: {self.kind} {t.get('title')}, at step {step}: {e}, and whether it left the "
+                             f"old {self.old.app} can't be told (reading it back failed too). {copy[0].upper()}"
+                             f"{copy[1:]}. Look in the old {self.old.app}: if it's still there, run this again (its "
+                             f"copy is unmonitored first, then it finishes); if it's gone, nothing more is needed "
+                             f"for this title")
+                    return None
                 else:                      # (not both monitored: the copy's flag goes back, if it can)
                     if t.get("monitored"):
-                        try:
-                            self.set_flag(nid, False)
-                            copy = "its copy in the new one is unmonitored again"
-                        except AppError:
-                            copy = self.copy_flag(nid) + f": unmonitor it there by hand ({self.new.app}, " \
-                                f"{t.get('title')}), or both fetch it"
+                        copy = self.flag_back(t, nid)
                     return self.fail(t, step, str(e), "run this again once that's sorted out", copy)
         except AppError as e:
             return self.fail(t, step, str(e), "run this again once that's sorted out", copy)
@@ -520,20 +562,37 @@ class Split:
         return nid
 
     def gone(self, t):
-        """Is title `t` gone from the old instance (404)?"""
-        try:
-            self.old.get(f"/{self.kind}/{t['id']}")
-        except AppError as e:
-            return e.status == 404 or "HTTP 404" in str(e)
-        return False
+        """Did title `t` leave the old instance? Read back up to three times, a moment apart: True (404),
+        False (it's there), None (can't tell: every read answered another error, or nothing)."""
+        for n in range(3):
+            if n:
+                time.sleep(POLL)
+            try:
+                self.old.get(f"/{self.kind}/{t['id']}")
+                return False
+            except AppError as e:
+                if e.status == 404 or "HTTP 404" in str(e):
+                    return True
+            except Unreachable:
+                pass
+        return None
 
-    def copy_flag(self, nid):
-        """What the new copy's own flag is, as the new instance says it."""
+    def flag_back(self, t, nid):
+        """The new copy's own flag put back to unmonitored, as far as it can be (after an error answer
+        that may have taken effect). Says what it ends as, and what to do when that failed too."""
         try:
             mon = (self.new.get(f"/{self.kind}/{nid}") or {}).get("monitored")
         except (AppError, Unreachable):
-            return "its copy in the new one is in a state that can't be read: look at its monitored flag there"
-        return "its copy in the new one is MONITORED" if mon else "its copy in the new one is unmonitored"
+            mon = None
+        if mon is False:
+            return "its copy in the new one is unmonitored"
+        try:
+            self.set_flag(nid, False)
+            return "its copy in the new one is unmonitored again"
+        except (AppError, Unreachable):
+            now = "MONITORED" if mon else "in a state that can't be read"
+            return (f"its copy in the new one is {now}: unmonitor it there by hand ({self.new.app}, {t.get('title')}), "
+                    f"or both fetch it")
 
     def set_flag(self, nid, value):
         """The new copy's own monitored flag (the series' or movie's)."""
@@ -692,6 +751,45 @@ def rekey_title(st, user, old_id, new_id, eps):
     return st, done
 
 
+def records_left(st, args, vol, split, say):
+    """windarr's records of USER's series still at the state's top level (following, dropped), sorted
+    by what the old Sonarr says of their series: one of this run's titles (its own line covers it);
+    not in the old Sonarr (a note: windarr --migrate-state drops it); in it, but not under USER's
+    space (left, unless --leave-records: a note). No Sonarr given: all of them are left. Says each;
+    returns how many are left."""
+    recs = {}
+    for key in ("following", "dropped"):
+        for k, v in (st.get(key) or {}).items():
+            if isinstance(v, dict) and v.get("user") == args.user:
+                recs.setdefault(k, v.get("title"))
+    if not recs:
+        return 0
+    if split is None:
+        names = sorted(str(n or f"series {k}") for k, n in recs.items())
+        say(f"NOT done: windarr has records of {args.user}'s series ({', '.join(names[:10])}"
+            f"{' ...' if len(names) > 10 else ''}), and no Sonarr was given: run this with --old-sonarr/--new-sonarr "
+            f"as well before windarr --migrate-state")
+        return 1
+    left = 0
+    for k, name in sorted(recs.items()):
+        sid = int(k) if str(k).isdigit() else None
+        if sid in split.ids:
+            continue                   # (said with its title, counted there)
+        t = split.listed.get(sid)
+        if t is None:
+            say(f"  note: windarr's record of {args.user}'s {name or f'series {k}'} is for a series the old Sonarr "
+                f"doesn't have (id {k}): its record stays behind; windarr --migrate-state drops it")
+        elif args.leave_records:
+            say(f"  note: windarr's record of {args.user}'s series {t.get('title')} ({t.get('path')}, not under "
+                f"{vol}) stays behind (--leave-records); windarr --migrate-state drops it")
+        else:
+            left += 1
+            say(f"  NOT moved: windarr has a record of {args.user}'s for series {t.get('title')}, at {t.get('path')}, "
+                f"not under {vol}: if that path is {args.user}'s space, give --volume as Sonarr has it; if the show "
+                f"isn't {args.user}'s any more, run again with --leave-records")
+    return left
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("user", metavar="USER")
@@ -706,6 +804,9 @@ def main(argv=None):
     ap.add_argument("--state", default=os.path.join(HOME, ".local/state/windarr/state.json"),
                     help="windarr's state (0.6's, not migrated yet; default ~/.local/state/windarr/state.json)")
     ap.add_argument("--apply", action="store_true", help="do it (without: a dry run that only reads)")
+    ap.add_argument("--leave-records", action="store_true",
+                    help="leave behind windarr's records of USER's for series the old Sonarr has outside USER's "
+                         "space (windarr --migrate-state drops them)")
     ap.add_argument("--timeout", type=float, default=600,
                     help="seconds to wait for one title's scan (default 600)")
     args = ap.parse_args(argv)
@@ -790,16 +891,11 @@ def main(argv=None):
             lock.close()
     left = sum(len(s.failed) + len(s.refused) for s in splits)
     moved = sum(len(s.moved) for s in splits)
-    # USER's records still at the state's top level: their shows weren't moved (or not found here)
-    waiting = sorted({str((v or {}).get("title") or f"series {k}") for key in ("following", "dropped")
-                      for k, v in (state["st"].get(key) or {}).items() if isinstance(v, dict) and v.get("user") == args.user})
-    if waiting:
-        say(f"windarr's records of {args.user}'s shows still wait in the state, their series not moved: "
-            f"{', '.join(waiting[:10])}{' ...' if len(waiting) > 10 else ''}. Were they found under {vol}? (A "
-            f"different spelling of the path, a link: give --volume as Sonarr has it.)")
-        left += len(waiting)
+    if not stopped:
+        left += records_left(state["st"], args, vol, next((s for s in splits if s.tv), None), say)
     if not args.apply:
-        say("dry run: nothing was changed (run with --apply to do it)")
+        say("dry run: nothing was changed (run with --apply to do it)"
+            + (f"; {left} would be left (see above)" if left else ""))
     elif stopped or left:
         say(f"NOT done: {moved} title(s) moved, " + (f"{left} left (see above)" if left else "stopped before the end")
             + ". Run this again once that's sorted out. Do NOT run windarr --migrate-state until a run of this "

@@ -408,8 +408,8 @@ Rolling back is possible (see the end), so do the steps in this order:
    - windarr's state file is read and updated (`--state FILE` for another one): the user's
      followed and dropped shows, and the episodes windarr was holding back for them, go to their
      part of the state. Those episodes stay unmonitored, and windarr keeps holding them.
-   - Each title is refreshed and rescanned in the old instance first, so its episode list is up
-     to date and what it knows matches the disk. The user's space has to be mounted.
+   - Each title is rescanned in the old instance first, so what it knows matches the disk. The
+     user's space has to be mounted.
    - A title is only removed from the old instance once the new one has files for the same
      episodes and the same monitoring. One that doesn't match, or that has a download in the old
      instance's queue, stays where it is and is listed, with what to do about it. Then run the
@@ -427,6 +427,11 @@ Rolling back is possible (see the end), so do the steps in this order:
    Go on to the next steps only when the script has ended with "nothing left" for every user who
    moves out. `windarr --migrate-state` in step 7 drops whatever records of theirs are still
    waiting for a title to move.
+
+   If it says a show's record is still waiting: the show is in the old Sonarr but not in the
+   user's space as you gave it. When the path it names is the user's space written differently,
+   run it again with `--volume` as Sonarr has it. When the show isn't theirs any more, run it
+   again with `--leave-records`.
 5. **Set up Seerr.** If you're on stock Seerr, switch to SeerrNG first: install it and bring your
    Seerr data over with its migration tool (see SeerrNG's own docs), keeping the old Seerr folder
    as it is. Then set it up as in [Set up the other apps](#set-up-the-other-apps): add the new
