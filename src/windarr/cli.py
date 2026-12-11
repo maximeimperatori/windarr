@@ -303,7 +303,7 @@ def run(args, st):
     # the first two hours (season_packs gives up on one after an hour); one for a series gone from
     # Sonarr is forgotten
     packs, sids, now = st.get("packs", {}), {s["id"] for s in d["series"]}, time.time()
-    if failure is None and not again and A.get("sonarr") is not None and sids:   # (a full, clean list)
+    if not again and A.get("sonarr") is not None and sids:   # (Sonarr's full list this run)
         for k in [k for k in packs if k.split(":")[0].isdigit() and int(k.split(":")[0]) not in sids]:
             packs.pop(k)               # (any record of a series gone from Sonarr)
     again |= any(pk.get("result") == "grabbed" and not pk.get("dl") and now - (pk.get("ts") or 0) < 7200
@@ -508,7 +508,8 @@ def main():
                 mod = os.path.splitext(os.path.relpath(os.path.realpath(here[-1].filename), pkg))[0] if here else ""
                 mod = mod.replace(os.sep, ".").removesuffix("__init__").rstrip(".")
                 where = f"{mod}.{here[-1].name}:{here[-1].lineno}" if here else "?"
-                sig, msg = f"{type(e).__name__} in {where}", "error:\n" + traceback.format_exc()
+                kind = "RuntimeError" if type(e) is util.ApiError else type(e).__name__   # (as before ApiError)
+                sig, msg = f"{kind} in {where}", "error:\n" + traceback.format_exc()
             if by_hand:                              # (always said; not remembered, so the scheduled job alerts it)
                 util.log(msg)
                 rc = 1
@@ -526,15 +527,19 @@ def main():
         settled = True                 # (stop() ignores the signals from here on)
     finally:
         if not settled:                # an early exit (a config problem by hand, a dry run's problem):
-            for sig, h in before_handlers.items():   # nothing to save, the handlers go back now
+            for sig in stops:          # nothing to save, the handlers go back now (ignored first: a
+                signal.signal(sig, signal.SIG_IGN)   # signal meanwhile can't raise half-way)
+            for sig, h in before_handlers.items():
                 signal.signal(sig, h if h is not None else signal.SIG_DFL)
     if util.UNSENT:                              # pushes no notifier got: last in the output (notify-on-fail
         util.log("not pushed (no notifier got them):")   # pushes its last 15 lines), and exit 1
         for title, body in util.UNSENT[-7:]:
             util.log(f"- {title}: {body.splitlines()[0][:150] if body else ''}")
         rc = 1
-    if not args.dry_run and json.dumps(st, sort_keys=True) != before:
-        state.save_state(st)
-    for sig, h in before_handlers.items():
-        signal.signal(sig, h if h is not None else signal.SIG_DFL)
+    try:
+        if not args.dry_run and json.dumps(st, sort_keys=True) != before:
+            state.save_state(st)
+    finally:
+        for sig, h in before_handlers.items():
+            signal.signal(sig, h if h is not None else signal.SIG_DFL)
     return rc

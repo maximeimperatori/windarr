@@ -678,14 +678,16 @@ def unblock_imports(A, d, st, vol, dry, label):
             msgs = [m for sm in q.get("statusMessages") or [] for m in sm.get("messages") or []]
             want_now = None
             if q.get("ghost"):
-                # finished, and the window wants it (monitored): Sonarr won't import it by itself
+                # finished, and still wanted: Sonarr won't import it by itself. What it brings in is
+                # what's still wanted of it (monitored, or deferred by the window: what
+                # add_ghost_downloads waits for), not what was watched and deleted
+                if q.get("sizeleft") or q.get("young"):
+                    continue
                 wanted = {r.get("episodeId") for r in recs if r.get("downloadId") == dl}
-                # what it brings in: what's still wanted of it (monitored, or deferred or paused by the
-                # window: what add_ghost_downloads waits for), not what was watched and deleted
-                kept = util.kept_ids(st)
+                deferred = set(st.get("deferred", []))
                 want_now = {e["id"] for e in apps.episodes(A, d, q["seriesId"])
-                            if e["id"] in wanted and (e["monitored"] or e["id"] in kept)}
-                if q.get("sizeleft") or q.get("young") or not want_now:
+                            if e["id"] in wanted and (e["monitored"] or e["id"] in deferred)}
+                if not want_now:
                     continue
             elif q.get("trackedDownloadState") not in ("importPending", "importBlocked") or not space_only(msgs):
                 continue

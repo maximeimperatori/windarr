@@ -382,7 +382,8 @@ def season_packs(A, st, dry, label, ctx):
     oversized_packs and never undone by it); the window's usual rules then drop the
     furthest-out episodes to fit it. Otherwise push once for that season, and look again every
     PACK_RETRY.
-    API errors raise (RuntimeError is logged by run(), an outage goes to main()'s outage handling)."""
+    API errors raise (util.ApiError is logged by run(), an outage goes to main()'s outage handling,
+    anything else is alerted)."""
     S = A.get("sonarr")
     if S is None:
         return
