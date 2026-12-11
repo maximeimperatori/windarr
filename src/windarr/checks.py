@@ -12,7 +12,9 @@ def check_setup(A, st, dry):
     away). Returns {key: one-line message}: empty when fine or not due. When it can't finish (an app
     unreachable or answering with an error): with no known problem, an outage is left to the steps
     that follow; otherwise (an outage while a problem is known, or any other error) it's raised: run()
-    stops on it, or alerts it after the run when nothing was wrong.
+    stops on it, or alerts it after the run when nothing was wrong. One user's instances unreachable
+    (check_user): their last result stands (st["setup_user_problems"]: which problems were theirs),
+    the others' is new, and the check is due again next run (st["setup_down"]).
     Per user, in their own Sonarr and Radarr (A["users"]): any download client those support will
     do, and every enabled one is the user's; a client with an adapter (CLIENTS) has its folders
     checked ahead of time against the user's space (misplaced_downloads looks at every download in
@@ -24,77 +26,37 @@ def check_setup(A, st, dry):
     there): the only torrents cleanup_downloads and resume_errored touch (downloads.arr_owned)."""
     now = time.time()
     last = st.get("setup_problems") or {}
-    if not dry and not last and now - st.get("setup_checked", 0) < settings.SETUP_CHECK_EVERY \
-            and all(k in st for k in ("arr_categories", "arr_directories", "clients_in_use", "torrent_clients_without_adapter",
-                                      "adapters_in_use")):
+    needed = ("arr_categories", "arr_directories", "clients_in_use", "torrent_clients_without_adapter", "adapters_in_use")
+    if not dry and not last and not st.get("setup_down") \
+            and now - st.get("setup_checked", 0) < settings.SETUP_CHECK_EVERY and all(k in st for k in needed):
         return {}
     problems, arr_cats, arr_dirs, used, torrents_used, unchecked = {}, set(), set(), set(), False, set()
     no_adapter = set()                 # "app:client name" of torrent clients without an adapter
     covered = []                       # (app, client, its category field) of torrent clients an adapter covers
     covering = {"torrent": set(), "usenet": set()}   # the adapters that cover a client in use
-    several = len(settings.USERS) > 1
     for adapter in A["clients"].values():
         adapter.begin_check()
+    # each user's instances: one that can't be reached keeps its last result (its problems, and what
+    # its clients added to the client data), and the check is due again next run; the others' count
+    keys_of, down = dict(st.get("setup_user_problems") or {}), []
     try:
         for label, cfg in settings.USERS.items():
-            mine = A["users"].get(label) or {}
-            for app, noun, catfield in (("sonarr", "Episodes", "tvCategory"), ("radarr", "Movies", "movieCategory")):
-                api = mine.get(app)
-                if api is None:
-                    continue
-                # (one user: keys and names as before instances were per user)
-                key, name = (f"{app}:{label}", f"{app.capitalize()} ({label})") if several else (app, app.capitalize())
-                mm = api.get("/config/mediamanagement")
-                if not mm.get("copyUsingHardlinks"):
-                    problems[f"{key}:hardlinks"] = (f"{name}: 'Use Hardlinks instead of Copy' is off (Settings > "
-                                                    f"Media Management): imports become copies")
-                if not mm.get(f"autoUnmonitorPreviouslyDownloaded{noun}"):
-                    problems[f"{key}:unmonitor"] = (f"{name}: 'Unmonitor Deleted {noun}' is off (Settings > Media "
-                                                    f"Management): watched ones get downloaded again")
-                if not api.get("/config/downloadclient").get("enableCompletedDownloadHandling"):
-                    problems[f"{key}:cdh"] = (f"{name}: 'Completed Download Handling' is off (Settings > Download "
-                                              f"Clients): nothing gets imported")
-                dl_clients = [c for c in api.get("/downloadclient") if c.get("enable")]
-                for c in dl_clients:
-                    used.add(c.get("implementation"))
-                    torrents_used |= c.get("protocol") == "torrent"
-                    adapter = A["clients"].get(c.get("implementation"))
-                    if adapter is not None and adapter.kind == c.get("protocol") and adapter.covers(c):
-                        covering[adapter.kind].add(c.get("implementation"))
-                        if adapter.kind == "torrent":
-                            covered.append((app, c, catfield))  # (if its adapter is the one used: below)
-                    elif c.get("protocol") == "torrent":
-                        no_adapter.add(f"{app}:{c.get('name')}")
-                vol = cfg["volume"]
-                roots = [r.get("path") or "" for r in api.get("/rootfolder")]
-                if not any(util.in_folders(r, [vol]) for r in roots):
-                    problems[f"{app}:{label}:root"] = f"{name}: no root folder in {vol}"
-                if not dl_clients:
-                    problems[f"{app}:{label}:client"] = (f"{name}: no enabled download client (Settings > "
-                                                         f"Download Clients)")
-                for c in dl_clients:           # (every client of the user's instance is theirs)
-                    fields = util.client_fields(c)
-                    # what an adapter's check needs, the same for Sonarr's and Radarr's entries
-                    entry = {"category": fields.get(catfield) or "",
-                             "directory": fields.get(catfield.replace("Category", "Directory")) or "",
-                             "fields": fields, "name": c.get("name") or c.get("implementation") or "?",
-                             "app": name}
-                    adapter = A["clients"].get(c.get("implementation"))
-                    if adapter is None or adapter.kind != c.get("protocol") or not adapter.covers(c):
-                        unchecked.add(entry["name"])   # (its folders can't be read here)
-                    elif callable(getattr(adapter, "check_client", None)):
-                        adapter.check_client(label, cfg, entry, problems)   # (the whole entry: in place of check)
-                    else:
-                        adapter.check(label, cfg, entry["category"], problems)
-            # Seerr mustn't search a request right away: the window fetches it in order
-            sid = mine.get("sonarr_id")
-            srv = next((x for x in A["cfg"].get("sonarr") or [] if x.get("id") == sid), None) \
-                if mine.get("sonarr") else None
-            if srv is not None and not srv.get("preventSearch"):
-                which = srv.get("name") or "Sonarr"
-                problems[f"seerr:search:{label}" if several else "seerr:search"] = (
-                    f"Seerr: 'Enable Automatic Search' is on for {which} (Settings > Services): requests get "
-                    f"searched all at once")
+            try:
+                r = check_user(A, label, cfg)
+            except util.Outage as e:
+                util.log(f"({label}: their setup can't be checked this run: {str(e)[:150]})", dry)
+                down.append(label)
+                problems.update({k: last[k] for k in keys_of.get(label, []) if k in last})
+                continue
+            keys_of[label] = sorted(r["problems"])
+            problems.update(r["problems"])
+            used |= r["used"]
+            torrents_used |= r["torrents_used"]
+            covered += r["covered"]
+            no_adapter |= r["no_adapter"]
+            unchecked |= r["unchecked"]
+            for kind in covering:
+                covering[kind] |= r["covering"][kind]
         for label, cfg in settings.USERS.items():
             try:
                 who = A["seerr"].get(f"/user/{cfg['seerr_id']}").get("jellyfinUsername")
@@ -113,6 +75,9 @@ def check_setup(A, st, dry):
     # torrent adapter's clients count as clients without one (their re-grabs are pushed instead)
     in_use = {kind: next((impl for impl, a in A["clients"].items() if a.kind == kind and impl in covering[kind]), None)
               for kind in ("torrent", "usenet")}
+    if down:                           # (what the unchecked users' clients added last time stays)
+        old = st.get("adapters_in_use") or {}
+        in_use = {kind: in_use[kind] or old.get(kind) for kind in in_use}
     for app, c, catfield in covered:
         if c.get("implementation") != in_use["torrent"]:
             no_adapter.add(f"{app}:{c.get('name')}")
@@ -130,6 +95,12 @@ def check_setup(A, st, dry):
     if unchecked and st.get("setup_unchecked") != sorted(unchecked):
         util.log(f"(download client(s) {', '.join(sorted(unchecked))}: their folders can't be checked here; make sure "
             f"each user's downloads land in their own space)", dry)
+    if down:
+        arr_cats |= set(st.get("arr_categories") or ())
+        arr_dirs |= set(st.get("arr_directories") or ())
+        used |= set(st.get("clients_in_use") or ())
+        torrents_used |= bool(st.get("torrents_in_use"))
+        no_adapter |= set(st.get("torrent_clients_without_adapter") or ())
     st["setup_unchecked"] = sorted(unchecked)
     st["arr_categories"] = sorted(arr_cats)   # (in a dry run too: its cleanup preview needs them)
     st["arr_directories"] = sorted(arr_dirs)
@@ -141,7 +112,76 @@ def check_setup(A, st, dry):
         st["setup_sab_unreadable"] = sab_unreadable
         st["setup_checked"] = now
         st["setup_problems"] = problems
+        st["setup_user_problems"] = {label: keys_of[label] for label in settings.USERS if label in keys_of}
+        st["setup_down"] = down        # (the check is due again next run while one is)
     return problems
+
+
+def check_user(A, label, cfg):
+    """One user's part of check_setup: the settings of their own Sonarr and Radarr, and their
+    download clients (every enabled one of their instances is theirs). Returns their problems and
+    what their clients add to the client data; an outage in their instances raises."""
+    several = len(settings.USERS) > 1
+    r = {"problems": {}, "used": set(), "torrents_used": False, "covered": [], "no_adapter": set(),
+         "unchecked": set(), "covering": {"torrent": set(), "usenet": set()}}
+    problems = r["problems"]
+    mine = A["users"].get(label) or {}
+    for app, noun, catfield in (("sonarr", "Episodes", "tvCategory"), ("radarr", "Movies", "movieCategory")):
+        api = mine.get(app)
+        if api is None:
+            continue
+        # (one user: keys and names as before instances were per user)
+        key, name = (f"{app}:{label}", f"{app.capitalize()} ({label})") if several else (app, app.capitalize())
+        mm = api.get("/config/mediamanagement")
+        if not mm.get("copyUsingHardlinks"):
+            problems[f"{key}:hardlinks"] = (f"{name}: 'Use Hardlinks instead of Copy' is off (Settings > "
+                                            f"Media Management): imports become copies")
+        if not mm.get(f"autoUnmonitorPreviouslyDownloaded{noun}"):
+            problems[f"{key}:unmonitor"] = (f"{name}: 'Unmonitor Deleted {noun}' is off (Settings > Media "
+                                            f"Management): watched ones get downloaded again")
+        if not api.get("/config/downloadclient").get("enableCompletedDownloadHandling"):
+            problems[f"{key}:cdh"] = (f"{name}: 'Completed Download Handling' is off (Settings > Download "
+                                      f"Clients): nothing gets imported")
+        dl_clients = [c for c in api.get("/downloadclient") if c.get("enable")]
+        for c in dl_clients:
+            r["used"].add(c.get("implementation"))
+            r["torrents_used"] |= c.get("protocol") == "torrent"
+            adapter = A["clients"].get(c.get("implementation"))
+            if adapter is not None and adapter.kind == c.get("protocol") and adapter.covers(c):
+                r["covering"][adapter.kind].add(c.get("implementation"))
+                if adapter.kind == "torrent":
+                    r["covered"].append((app, c, catfield))  # (if its adapter is the one used: check_setup)
+            elif c.get("protocol") == "torrent":
+                r["no_adapter"].add(f"{app}:{c.get('name')}")
+        vol = cfg["volume"]
+        roots = [x.get("path") or "" for x in api.get("/rootfolder")]
+        if not any(util.in_folders(x, [vol]) for x in roots):
+            problems[f"{app}:{label}:root"] = f"{name}: no root folder in {vol}"
+        if not dl_clients:
+            problems[f"{app}:{label}:client"] = (f"{name}: no enabled download client (Settings > "
+                                                 f"Download Clients)")
+        for c in dl_clients:           # (every client of the user's instance is theirs)
+            fields = util.client_fields(c)
+            # what an adapter's check needs, the same for Sonarr's and Radarr's entries
+            entry = {"category": fields.get(catfield) or "",
+                     "directory": fields.get(catfield.replace("Category", "Directory")) or "",
+                     "fields": fields, "name": c.get("name") or c.get("implementation") or "?", "app": name}
+            adapter = A["clients"].get(c.get("implementation"))
+            if adapter is None or adapter.kind != c.get("protocol") or not adapter.covers(c):
+                r["unchecked"].add(entry["name"])   # (its folders can't be read here)
+            elif callable(getattr(adapter, "check_client", None)):
+                adapter.check_client(label, cfg, entry, problems)   # (the whole entry: in place of check)
+            else:
+                adapter.check(label, cfg, entry["category"], problems)
+    # Seerr mustn't search a request right away: the window fetches it in order
+    sid = mine.get("sonarr_id")
+    srv = next((x for x in A["cfg"].get("sonarr") or [] if x.get("id") == sid), None) if mine.get("sonarr") else None
+    if srv is not None and not srv.get("preventSearch"):
+        which = srv.get("name") or "Sonarr"
+        problems[f"seerr:search:{label}" if several else "seerr:search"] = (
+            f"Seerr: 'Enable Automatic Search' is on for {which} (Settings > Services): requests get "
+            f"searched all at once")
+    return r
 
 
 def check_shared_space(d, st, dry):

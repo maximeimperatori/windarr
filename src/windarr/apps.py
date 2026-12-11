@@ -150,7 +150,7 @@ def gather_shared(A, st):
 
 # what a user's data takes from the shared data by reference, and gives back after their steps
 # (share_back): a step that drops entries reassigns these lists (deleted torrents, cleared media)
-SHARED = ("played", "played_seen", "arr_owners", "_torrents", "_tfiles", "_seerr_media")
+SHARED = ("played", "played_seen", "arr_owners", "_torrents", "_tfiles", "_seerr_media", "_stall_stuck", "_progress")
 
 
 def share(shared, d):
@@ -184,6 +184,26 @@ def owner_of_request(r, users):
     if who is None and len(settings.USERS) == 1:
         who = next(iter(settings.USERS))
     return who if who in users and users[who].get(app) else None
+
+
+def who_has(data, users):
+    """Who has a share in each title, across every user's gathered data (`data`: {user: their data}):
+    {("tv", tvdb id) | ("movie", tmdb id): {users}}, from the titles in their instances and the Seerr
+    requests that belong to them. The one look across users (titles.others_have): Seerr keeps one
+    media row per title for all of them. None when a user in `users` wasn't gathered (their
+    instance couldn't be read): anyone may have anything then."""
+    if set(users) - set(data):
+        return None
+    out = {}
+    for label, d in data.items():
+        keys = [("tv", s.get("tvdbId")) for s in d["series"]] + [("movie", m.get("tmdbId")) for m in d["movies"]]
+        for r in d["requests"]:
+            media = r.get("media") or {}
+            keys.append(("tv", media.get("tvdbId")) if r.get("type") == "tv" else ("movie", media.get("tmdbId")))
+        for key in keys:
+            if key[1]:
+                out.setdefault(key, set()).add(label)
+    return out
 
 
 def gather_user(A, shared, label):
@@ -239,9 +259,10 @@ def root_folders(S, R, label=None):
     return roots
 
 
-def fingerprint(shared, users):
-    """What a run's data looks like (the shared data, and each user's in `users`: {label: their
-    data}): unchanged, and a full run less than FULL_RUN_EVERY ago, the run stops after gathering."""
+def fingerprint(shared, users, down=()):
+    """What a run's data looks like (the shared data, each user's in `users`: {label: their data},
+    and the users whose instances couldn't be read, `down`): unchanged, and a full run less than
+    FULL_RUN_EVERY ago, the run stops after gathering."""
     def gb(x):
         return round((x or 0) / 1e9)
 
@@ -250,6 +271,7 @@ def fingerprint(shared, users):
         "torrents": shared.get("torrents_fp"),
         "requests": [[r["id"], r.get("status"), r.get("updatedAt")] for r in shared["requests"]],
         "users": {},
+        "down": sorted(down),
     }
     for label, d in sorted(users.items()):
         vol = settings.USERS[label]["volume"]

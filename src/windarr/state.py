@@ -58,12 +58,13 @@ def save_state(st):
 # about their own instances' downloads and history. Ids of two instances can be the same number, so
 # these never mix. Everything else is global (the setup check, the fingerprint, outages, Jellyfin
 # ids and played files, the shared volume's alert, lookup failures, the misplaced and stuck re-grab
-# pushes, which go by download id)
+# pushes, which go by download id, and the torrent client's progress clocks and "stuck" push: one
+# client for everyone)
 USER_KEYS = ("deferred", "paused_upgrades", "searched", "season_searched", "packs", "whole_seasons",
              "whole_migrated", "dropped", "forgiven", "following", "movie_lookup", "movie_searched",
              "movie_reserved", "prune_seen", "requests_done", "baseline_done", "ghosts", "ghosts_done",
              "deleted_since", "deleted_done", "blocked_since", "blocked_pushed", "fakes", "fakes_checked",
-             "fakes_alerted", "torrent_progress", "stall_stuck_alerted", "linked_seen", "rescanned", "resumed",
+             "fakes_alerted", "linked_seen", "rescanned", "resumed",
              "warned", "manual_import", "regrab_pinged", "folder_markers", "stuck_leftovers")
 DROPPED_KEYS = ("shared_seen", "mon_movies")   # (0.6's records of whose a shared title was: gone)
 

@@ -541,16 +541,18 @@ def _t_setup(aw, ver):
     def down(p, b, f):
         raise aw.Outage("qBittorrent unreachable")
     A["qbit"].routes[("GET", "/app/preferences")] = down
-    probs_out, err_out, _ = run_check(st)   # an app down while something is wrong: still wrong
+    probs_out, err_out, _ = run_check(st)   # the client down while something is wrong: still wrong (kept)
     A["qbit"].routes[("GET", "/app/preferences")] = real_prefs
-    st["setup_problems"] = {}
+    down_after = st.get("setup_down")   # (both users unchecked: due again next run)
+    st["setup_problems"], st["setup_down"] = {}, []
     probs3, _, _ = run_check(st)        # (fine and not due: not checked)
     want = {"sonarr:alice:hardlinks", "radarr:alice:hardlinks", "sonarr:bob:hardlinks", "radarr:bob:hardlinks",
             "seerr:search:alice", "seerr:search:bob"}
     check(ver, "setup: wrong settings found in both apps of every user's, rechecked every run while wrong",
            err is None and len(probs) == 8 and want <= set(probs) and probs2 == probs and probs3 == {}
-           and isinstance(err_out, aw.Outage) and "Sonarr (bob)" in probs["sonarr:bob:hardlinks"]
-           and all(len(m) <= 195 for m in probs.values()), f"err={err} problems={list(probs)} {probs3}")
+           and err_out is None and probs_out == probs and down_after == ["alice", "bob"]
+           and "Sonarr (bob)" in probs["sonarr:bob:hardlinks"]
+           and all(len(m) <= 195 for m in probs.values()), f"err={err} problems={list(probs)} {probs3} out={probs_out} {err_out!r}")
 
     # Seerr answering with an error isn't "user missing" (the check raises: last result stands); a 404 is
     cfg.update(hard=True, path="/Volumes/Alice/Downloads", search_off=True)
@@ -675,7 +677,7 @@ def t_prune(aw, ver):
         st = {"prune_seen": {"series:60": now - aw.PRUNE_AFTER - 60}, "deferred": [], "paused_upgrades": []}
         A = apis(aw, sonarr={("DELETE", "/series/60"): None},
                  seerr={("GET", "/media"): {"results": [], "pageInfo": {"results": 0}}})
-        _, err, _ = run_quiet(aw.prune_empty, A, d, st, False)
+        _, err, _ = run_quiet(aw.prune_empty, A, d, st, False, {})
         return err, any(c[:2] == ("DELETE", "/series/60") for c in A["sonarr"].calls)
 
     # an ended show, everything deleted, only the specials from the request still monitored
@@ -781,7 +783,7 @@ def t_users(aw, ver):
                           {"id": 33, "mediaType": "tv", "tvdbId": 23, "status": 7, "updatedAt": old}]}
     A = apis(aw, seerr={("POST", "/media/31/unknown"): None, ("DELETE", "/media/32"): None,
                         ("DELETE", "/media/33"): None})
-    _, err, out = run_quiet(aw.tidy_seerr_deleted, A, d, False)
+    _, err, out = run_quiet(aw.tidy_seerr_deleted, A, d, False, {})
     got = sorted((c[0], c[1]) for c in A["seerr"].calls)
     check(ver, "users: Seerr labels: reset on a user's volume, cleared elsewhere or once gone",
           err is None and got == [("DELETE", "/media/32"), ("DELETE", "/media/33"), ("POST", "/media/31/unknown")],
@@ -966,8 +968,8 @@ def t_one_app(aw, ver):
         _, err, out = run_quiet(aw.window, A, dict(d, _torrents=[]), {}, False, "alice", cfg, set(), report, None)
         check(ver, "one app: Radarr only: a user with only a Radarr tag gets a window", err is None and report,
               f"err={err!r} report={report}\n{out}")
-        for fn, args in (("handle_requests", (A, d, {}, False, False)), ("tidy_seerr_deleted", (A, dict(d, _seerr_media=[]), False)),
-                         ("prune_empty", (A, d, {}, False)), ("fix_season_flags", (A, d, {}, False)),
+        for fn, args in (("handle_requests", (A, d, {}, False, False)), ("tidy_seerr_deleted", (A, dict(d, _seerr_media=[]), False, {})),
+                         ("prune_empty", (A, d, {}, False, {})), ("fix_season_flags", (A, d, {}, False)),
                          ("monitor_later_seasons", (A, d, {}, False))):
             _, err, out = run_quiet(getattr(aw, fn), *args)
             check(ver, f"one app: Radarr only: {fn} doesn't need Sonarr", err is None, f"err={err!r}\n{out}")
@@ -1083,9 +1085,11 @@ def t_review5(aw, ver):
         return run_quiet(load_config, path)[1]
     try:
         err = try_config(user.format("a", "/Volumes/X", 1) + user.format("b", "/Volumes/X/", 2) + seerr)
-        check(ver, "review 5: two users on the same volume are refused", isinstance(err, aw.ConfigError), f"err={err!r}")
+        check(ver, "review 5: two users on the same volume are refused",
+              isinstance(err, aw.ConfigError) and "contain one another" in str(err), f"err={err!r}")
         err = try_config(user.format("a", "/Volumes/X", 1) + user.format("b", "/Volumes/Y", 1) + seerr)
-        check(ver, "review 5: two users with the same seerr_id are refused", isinstance(err, aw.ConfigError), f"err={err!r}")
+        check(ver, "review 5: two users with the same seerr_id are refused",
+              isinstance(err, aw.ConfigError) and "seerr_id" in str(err), f"err={err!r}")
         err = try_config(user.format("a", "/Volumes/X", 1) + seerr + '[shared_volume]\npath = "/Volumes/X"\nalert_below_gb = 80\n')
         check(ver, "review 5: a low-space push that would flap (clear below alert) is refused",
               isinstance(err, aw.ConfigError) and "clear_above_gb" in str(err), f"err={err!r}")
@@ -1176,7 +1180,7 @@ def t_review6(aw, ver):
              "EST_PER_MIN", "EST_PER_MIN_DEFAULT", "STATE_PATH", "load_state", "save_state", "run", "load_config")
     saved = {k: getattr(aw, k) for k in names}
     path = os.path.join(WORK, ver + "-review6.toml")
-    user = '[users.{0}]\nvolume = "{1}"\ndownloads = "{1}/Downloads"\njellyfin_user = "{2}"\nseerr_id = {3}\n'
+    user = '[users.{0}]\nvolume = "{1}"\ndownloads = "{1}/Downloads"\njellyfin_user = "{2}"\nseerr_id = {3}\nsonarr = "S{0}"\n'
     seerr = '[seerr]\nsettings = "s.json"\n'
 
     def try_config(text):
@@ -1187,15 +1191,16 @@ def t_review6(aw, ver):
         err = try_config(user.format("a", "/Volumes/Media", "a", 1) + user.format("b", "/Volumes/media", "b", 2) + seerr)
         if sys.platform == "darwin":
             check(ver, "review 6: volumes differing only in case are the same volume (macOS)",
-                  isinstance(err, aw.ConfigError), f"err={err!r}")
+                  isinstance(err, aw.ConfigError) and "contain one another" in str(err), f"err={err!r}")
         else:
             check(ver, "review 6: volumes differing only in case are two volumes (Linux)", err is None, f"err={err!r}")
         err = try_config(user.format("a", "/Volumes/A", "x", 1) + user.format("b", "/Volumes/B", "x", 2) + seerr)
-        check(ver, "review 6: two users with the same Jellyfin account are refused", isinstance(err, aw.ConfigError),
-              f"err={err!r}")
+        check(ver, "review 6: two users with the same Jellyfin account are refused",
+              isinstance(err, aw.ConfigError) and "jellyfin_user" in str(err), f"err={err!r}")
         before = dict(aw.USERS)
         err = try_config(user.format("z", "/Volumes/Z", "z", 9) + seerr + '[shared_volume]\npath = "/Volumes/Z"\nalert_below_gb = 80\n')
-        check(ver, "review 6: a refused config changes no setting", isinstance(err, aw.ConfigError) and aw.USERS == before,
+        check(ver, "review 6: a refused config changes no setting",
+              isinstance(err, aw.ConfigError) and "clear_above_gb" in str(err) and aw.USERS == before,
               f"err={err!r} users={aw.USERS}")
         nof = os.path.join(WORK, ver + "-nof6")
         with open(nof, "w") as f:
@@ -4099,7 +4104,7 @@ def t_follow(aw, ver):
                  seerr={("GET", "/media"): {"results": [], "pageInfo": {"results": 0}}})
         saved, aw.FOLLOW_SEASONS = aw.FOLLOW_SEASONS, True
         try:
-            _, err, _ = run_quiet(aw.prune_empty, A, d, st, False)
+            _, err, _ = run_quiet(aw.prune_empty, A, d, st, False, {})
         finally:
             aw.FOLLOW_SEASONS = saved
         check(ver, "follow: prune leaves a followed show (monitorNewItems none)",
@@ -4112,7 +4117,7 @@ def t_follow(aw, ver):
         st = {"prune_seen": {"series:81": now - aw.PRUNE_AFTER - 60}}
         A = apis(aw, sonarr={("DELETE", "/series/81"): None},
                  seerr={("GET", "/media"): {"results": [], "pageInfo": {"results": 0}}})
-        _, err, _ = run_quiet(aw.prune_empty, A, d, st, False)
+        _, err, _ = run_quiet(aw.prune_empty, A, d, st, False, {})
         check(ver, "prune leaves a running show whose request covers later seasons",
               err is None and not any(c[0] == "DELETE" for c in A["sonarr"].calls), f"err={err!r} {A['sonarr'].calls}")
 
@@ -4637,7 +4642,7 @@ def _t_instances(aw, ver, now, old):
     for v in vols.values():
         os.makedirs(v + "Series/X", exist_ok=True)
 
-    def instance(label, down=False):
+    def instance(label, down=False, queue=()):
         vol = vols[label]
         eps = [{"id": 100 + n + 3 * (s - 1), "seasonNumber": s, "episodeNumber": n, "monitored": True, "hasFile": False,
                 "airDateUtc": iso(now - 400 * 86400)} for s in (1, 2) for n in (1, 2, 3)]
@@ -4650,11 +4655,11 @@ def _t_instances(aw, ver, now, old):
                 raise aw.Outage(f"Sonarr ({label}) unreachable: ConnectionRefusedError")
             return series
         U = apis(aw, sonarr={("GET", "/series"): series_list, ("GET", "/tag"): [{"label": "no-window", "id": 9}],
-                             ("GET", "/queue"): {"records": []},
+                             ("GET", "/queue"): {"records": list(queue)},
                              ("GET", "/rootfolder"): [{"path": vol + "Series", "freeSpace": 100e9}],
                              ("GET", "/episode"): lambda p, b, f: json.loads(json.dumps(eps)),
                              ("GET", "/history/since"): [], ("PUT", "/episode/monitor"): None,
-                             ("POST", "/command"): None})
+                             ("POST", "/command"): None, ("DELETE", "/queue/77"): None})
         U["radarr"] = None             # (TV only)
         return U
     seasons = lambda *ns: [{"seasonNumber": n} for n in ns]
@@ -4662,12 +4667,14 @@ def _t_instances(aw, ver, now, old):
                 req(2, 2, 2, media={"tvdbId": 500}, status=2, seasons=seasons(1), createdAt=old, updatedAt=old),
                 req(3, 2, 3, media={"tvdbId": 500}, status=2, seasons=seasons(2), createdAt=old, updatedAt=old)]
 
-    def whole_run(down=(), unmounted=(), st=None):
-        own = {u: instance(u, down=u in down) for u in ("alice", "bob", "carol")}
+    def whole_run(down=(), unmounted=(), st=None, queues=None, qbit=None, tweak=None):
+        own = {u: instance(u, down=u in down, queue=(queues or {}).get(u, ())) for u in ("alice", "bob", "carol")}
         A = apis(aw, seerr={("GET", "/request"): {"results": requests, "pageInfo": {"results": len(requests)}},
                             ("GET", "/media"): {"results": [], "pageInfo": {"results": 0}}},
                  jf={("GET", "/Users"): [{"Name": u, "Id": u} for u in own]} |
-                    {("GET", f"/Users/{u}/Items"): {"Items": []} for u in own})
+                    {("GET", f"/Users/{u}/Items"): {"Items": []} for u in own}, qbit=qbit)
+        if tweak:
+            tweak(own, A)
         F = full(A, own)
         aw.make_apis, aw.check_setup = (lambda: F), (lambda A, st, dry: {})
         os.path.ismount = lambda p: not any(p.rstrip("/") == vols[u].rstrip("/") for u in unmounted)
@@ -4707,8 +4714,54 @@ def _t_instances(aw, ver, now, old):
     users = st.get("users", {})
     check(ver, "instances: one user's unreachable instance leaves the others running (the run reports the outage)",
           isinstance(err, aw.Outage) and "carol" in str(err) and season_searches(own, "alice") == [1]
-          and season_searches(own, "bob") == [1] and not users.get("carol") and "fp" not in st
+          and season_searches(own, "bob") == [1] and not users.get("carol")
           and users.get("alice", {}).get("baseline_done"), f"err={err!r} st={st}\n{out}")
+    # ... and while it stays down, the next runs stop after gathering (no full run every minute), still
+    # reporting the outage; once it's back, a full run
+    own2, st, err2, _ = whole_run(down=("carol",), st=st)
+    busy = [c[:2] for c in own2["alice"]["sonarr"].calls if c[0] != "GET" or c[1] == "/episode"]
+    own3, st, err3, _ = whole_run(st=st)
+    check(ver, "instances: while one user's instance stays down, the others aren't run in full every minute",
+          isinstance(err2, aw.Outage) and "carol" in str(err2) and not busy and err3 is None
+          and season_searches(own3, "carol") == [1], f"err2={err2!r} busy={busy} err3={err3!r}")
+    # an outage re-monitoring one user's stale episodes is theirs: the users after them still run
+    def stale_down(own, A):
+        def put(p, b, f):
+            if 999 in b["episodeIds"]:
+                raise aw.Outage("Sonarr (alice) unreachable: timed out")
+        own["alice"]["sonarr"].routes[("PUT", "/episode/monitor")] = put
+    own, st, err, out = whole_run(st={"users": {"alice": {"deferred": [999]}}}, tweak=stale_down)
+    check(ver, "instances: an outage re-monitoring one user's episodes leaves the users after them running",
+          isinstance(err, aw.Outage) and getattr(err, "windarr_user", None) == "alice"
+          and season_searches(own, "bob") == [1] and season_searches(own, "carol") == [1], f"err={err!r}\n{out}")
+    # a postponed window (a download removed: the next run plans with real numbers) still marks the
+    # user's requests as looked at
+    q = {"id": 77, "downloadId": "Q77", "seriesId": 10, "episodeId": 104, "size": 1e9, "sizeleft": 1e9, "title": "X.S02E01",
+         "protocol": "usenet", "trackedDownloadState": "downloading"}
+    own, st, err, out = whole_run(queues={"alice": [q]})
+    check(ver, "instances: a user's requests count as looked at when their window was postponed (baseline_done)",
+          err is None and any(c[:2] == ("DELETE", "/queue/77") for c in own["alice"]["sonarr"].calls)
+          and st["users"]["alice"].get("baseline_done") is True, f"err={err!r} st={st.get('users', {}).get('alice')}\n{out}")
+    # the torrent client is everyone's: its stall clocks are global, and "isn't downloading anything" is
+    # pushed once, not once per user
+    stalled = [{"hash": h, "name": h, "state": "stalledDL", "progress": 0.5, "amount_left": 5e8, "dlspeed": 0,
+                "upspeed": 0, "content_path": "/elsewhere/" + h, "save_path": "/elsewhere"} for h in ("h1", "h2")]
+    sent, saved_stall = [], aw.STALL
+    aw.notify = lambda title, body, urgent=False: sent.append(title)
+    aw.STALL = 1e-9                     # (a stall at once: the second run finds both stuck since the first)
+    try:
+        st = {"adapters_in_use": {"torrent": "QBittorrent", "usenet": None}}
+        for _ in range(2):
+            st.pop("fp", None)
+            own, st, err, out = whole_run(st=st, qbit={("GET", "/torrents/info"): stalled})
+    finally:
+        aw.notify = lambda title, body, urgent=False: None
+        aw.STALL = saved_stall
+    stuck = [t for t in sent if "isn't downloading anything" in t]
+    check(ver, "instances: the shared torrent client's stall clocks are global; its 'stuck' push goes out once",
+          err is None and len(stuck) == 1 and st.get("stall_stuck_alerted") is True
+          and set(st.get("torrent_progress", {})) == {"H1", "H2"},
+          f"err={err!r} sent={sent}\n{out}")
     own, st, err, out = whole_run(down=("carol",), unmounted=("bob",))
     users = st.get("users", {})
     check(ver, "instances: a real error in one user's window outranks another's outage; the rest still run",
@@ -4786,7 +4839,177 @@ def _t_instances(aw, ver, now, old):
           f"store={store} outs={outs}")
 
 
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review, t_blocked_imports, t_api_errors, t_instances)
+
+def t_seerr_rows(aw, ver):
+    """Seerr keeps one media row per title for every user: a user's hygiene leaves a row alone that
+    another user's instance holds or another user asked for (titles.others_have)."""
+    if not hasattr(aw, "user_state"):
+        return check(ver, "seerr rows: one row for every user's instance", False, "not in this version")
+    old = iso(time.time() - 30 * 86400)
+
+    def tidy(A, d, others):
+        fn = aw.tidy_seerr_deleted
+        return run_quiet(fn, A, d, False, others) if fn.__code__.co_argcount >= 4 else run_quiet(fn, A, d, False)
+    row = lambda i, kind, key, status=7: {"id": i, "mediaType": kind, ("tvdbId" if kind == "tv" else "tmdbId"): key,
+                                           "status": status, "updatedAt": old}
+    routes = {("DELETE", f"/media/{i}"): None for i in (61, 71, 81, 91, 92)}
+    routes.update({("POST", f"/media/{i}/unknown"): None for i in (61, 71, 81, 91)})
+    # alice's instance has none of these: 600 is in bob's, 700 only carol asked for, 800 nobody has
+    # (cleared once: bob's tidy after alice's, on the same run's list, doesn't clear it again)
+    others = {("tv", 600): {"bob"}, ("tv", 700): {"carol"}, ("movie", 900): {"bob"}}
+    media = [row(61, "tv", 600), row(71, "tv", 700), row(81, "tv", 800), row(91, "movie", 900)]
+    A = apis(aw, seerr=dict(routes))
+    d_alice = {"user": "alice", "series": [], "movies": [], "_seerr_media": media}
+    _, e1, _ = tidy(A, d_alice, others)
+    d_bob = {"user": "bob", "_seerr_media": d_alice["_seerr_media"],   # (apps.share: the run's one list)
+             "series": [{"id": 1, "tvdbId": 600, "title": "Y", "path": "/Volumes/Bob/Series/Y", "statistics": {}}],
+             "movies": [{"id": 2, "tmdbId": 900, "title": "M", "path": "/Volumes/Bob/Movies/M", "hasFile": False}]}
+    _, e2, _ = tidy(A, d_bob, others)
+    deletes = [c[1] for c in A["seerr"].calls if c[0] == "DELETE"]
+    resets = [c[1] for c in A["seerr"].calls if c[0] == "POST"]
+    check(ver, "seerr rows: a row another user's instance holds or asked for is left alone; a cleared one once",
+          e1 is None and e2 is None and deletes == ["/media/81"] and resets == ["/media/61/unknown", "/media/91/unknown"],
+          f"{e1!r} {e2!r} deletes={deletes} resets={resets}")
+    # a user with only a Radarr leaves TV rows alone (and only a Sonarr, movie rows)
+    A = apis(aw, seerr=dict(routes))
+    A["sonarr"] = None
+    _, e3, _ = tidy(A, {"user": "alice", "series": [], "movies": [], "_seerr_media": [row(81, "tv", 800)]}, {})
+    B = apis(aw, seerr=dict(routes))
+    B["radarr"] = None
+    _, e4, _ = tidy(B, {"user": "alice", "series": [], "movies": [], "_seerr_media": [row(92, "movie", 920)]}, {})
+    check(ver, "seerr rows: a user without Sonarr leaves TV rows alone, without Radarr movie rows",
+          e3 is None and e4 is None and not A["seerr"].calls and not B["seerr"].calls,
+          f"{e3!r} {e4!r} {A['seerr'].calls} {B['seerr'].calls}")
+    # a pruned title another user has too keeps its Seerr row (and every user's requests on it)
+    A = apis(aw, seerr=dict(routes))
+    d = {"user": "alice", "_seerr_media": [row(91, "movie", 900)]}
+    it = {"id": 5, "title": "M", "tmdbId": 900}
+    fn = aw.clear_seerr
+    _, e5, _ = run_quiet(fn, A, d, "radarr", it, False, *([others] if fn.__code__.co_argcount >= 6 else []))
+    check(ver, "seerr rows: pruning a title another user has too doesn't clear its Seerr row",
+          e5 is None and not A["seerr"].calls, f"{e5!r} {A['seerr'].calls}")
+    if hasattr(aw, "who_has"):
+        data = {"alice": {"series": [{"tvdbId": 500}], "movies": [], "requests": []},
+                "bob": {"series": [], "movies": [{"tmdbId": 900}],
+                        "requests": [{"type": "tv", "media": {"tvdbId": 700}}]}}
+        got = aw.who_has(data, ["alice", "bob"])
+        check(ver, "seerr rows: who has a share in which title (instances and requests); unknown while a user is down",
+              got == {("tv", 500): {"alice"}, ("movie", 900): {"bob"}, ("tv", 700): {"bob"}}
+              and aw.who_has(data, ["alice", "bob", "carol"]) is None, f"{got}")
+
+
+def t_setup_users(aw, ver):
+    """check_setup with one user's instance unreachable: the others' problems still count."""
+    if not hasattr(aw, "user_state"):
+        return check(ver, "setup users: per user", False, "not in this version")
+    mm = {"copyUsingHardlinks": False, "autoUnmonitorPreviouslyDownloadedEpisodes": True}
+    alice = apis(aw, sonarr={("GET", "/config/mediamanagement"): mm,
+                             ("GET", "/config/downloadclient"): {"enableCompletedDownloadHandling": True},
+                             ("GET", "/downloadclient"): [], ("GET", "/rootfolder"): [{"path": "/Volumes/Alice/Series"}]})
+    alice["radarr"] = None
+
+    def down(p, b, f):
+        raise aw.Outage("Sonarr (bob) unreachable: ConnectionRefusedError")
+    bob = apis(aw, sonarr={("GET", "/config/mediamanagement"): down})
+    bob["radarr"] = None
+    A = apis(aw, seerr={("GET", "/user/3"): {"jellyfinUsername": "alice"}, ("GET", "/user/2"): {"jellyfinUsername": "bob"}})
+    F = full(A, {"alice": alice, "bob": bob})
+    A["cfg"]["sonarr"] = [{"id": 1, "preventSearch": True}, {"id": 2, "preventSearch": True}]
+    st = {"setup_problems": {}, "arr_categories": ["old-cat"]}
+    with only_users(aw, "alice", "bob"):
+        probs, err, out = run_quiet(aw.check_setup, F, st, False)
+    check(ver, "setup users: one user's instance down doesn't hide the others' problems",
+          err is None and "sonarr:alice:hardlinks" in (probs or {}) and st.get("setup_down") == ["bob"]
+          and "old-cat" in st.get("arr_categories", []) and "setup_checked" in st,
+          f"err={err!r} probs={probs} st={st}\n{out}")
+
+
+def t_state_users(aw, ver):
+    """The state's per-user records and the config's users: renamed, removed, refused, released."""
+    if not hasattr(aw, "user_state"):
+        return check(ver, "state users: per user", False, "not in this version")
+    saved = {k: getattr(aw, k) for k in ("USERS", "make_apis", "STATE_PATH", "load_state", "save_state", "load_config")}
+    try:
+        _t_state_users(aw, ver)
+    finally:
+        for k, v in saved.items():
+            setattr(aw, k, v)
+
+
+def _t_state_users(aw, ver):
+    aw.USERS = {u: {"volume": f"/Volumes/{u}/", "downloads": (f"/Volumes/{u}/dl/",), "jellyfin_user": u, "seerr_id": i,
+                    "sonarr": u, "radarr": None} for u, i in (("alice", 1), ("bob", 2))}
+    store = {}
+    aw.STATE_PATH = os.path.join(WORK, ver + "-su-state", "state.json")
+    aw.load_state, aw.save_state = (lambda *a: json.loads(json.dumps(store))), (lambda st: store.clear() or store.update(st))
+    aw.load_config = lambda p: None
+
+    def main(*argv):
+        real = sys.argv
+        sys.argv = ["windarr", *argv]
+        try:
+            return run_quiet(aw.main)
+        except SystemExit as e:             # (an option this version doesn't have)
+            return e.code, e, ""
+        finally:
+            sys.argv = real
+
+    def reached():
+        raise LookupError("make_apis reached")
+    aw.make_apis = reached
+    # records of a user the config no longer has: a run stops (a setup problem naming them and the
+    # ways out); a dry run goes on
+    args = type("Args", (), {"release": False, "undrop": None, "dry_run": False, "verbose": False, "migrate_state": None})
+    st = {"users": {"dave": {"deferred": [1]}}}
+    _, e_run, _ = run_quiet(aw.run, args(), st)
+    dry = args()
+    dry.dry_run = True
+    _, e_dry, out_dry = run_quiet(aw.run, dry, {"users": {"dave": {"deferred": [1]}}})
+    check(ver, "state users: records of a user the config doesn't have stop a run (a setup problem); a dry run goes on",
+          isinstance(e_run, aw.SetupProblem) and "dave" in str(e_run) and "--forget-user" in str(e_run)
+          and "--from" in str(e_run) and isinstance(e_dry, LookupError) and "dave" in out_dry,
+          f"run={e_run!r} dry={e_dry!r}\n{out_dry}")
+    # renamed: --migrate-state NEW --from OLD; refused (exit 1) when NEW has records already
+    store.update({"users": {"dave": {"deferred": [1]}, "bob": {"deferred": [2]}}})
+    rc1, e1, o1 = main("--migrate-state", "alice", "--from", "dave")
+    moved = json.loads(json.dumps(store))
+    store.clear()
+    store.update({"users": {"dave": {"deferred": [1]}, "bob": {"deferred": [2]}}})
+    rc2, e2, o2 = main("--migrate-state", "bob", "--from", "dave")
+    check(ver, "state users: --migrate-state NEW --from OLD moves a renamed user's records; refused if NEW has some",
+          rc1 == 0 and moved.get("users") == {"alice": {"deferred": [1]}, "bob": {"deferred": [2]}}
+          and rc2 == 1 and store["users"]["dave"] == {"deferred": [1]} and "bob" in o2,
+          f"rc1={rc1} {e1!r} moved={moved}; rc2={rc2} {e2!r} {o2}")
+    # removed: --forget-user OLD, saying their unmonitored episodes stay so
+    store.clear()
+    store.update({"users": {"dave": {"deferred": [1]}}})
+    rc3, e3, o3 = main("--forget-user", "dave")
+    rc4, _, _ = main("--forget-user", "alice")
+    check(ver, "state users: --forget-user drops a removed user's records and says what stays unmonitored",
+          rc3 == 0 and "dave" not in store.get("users", {}) and "--release" in o3 and "unmonitored" in o3 and rc4 == 1,
+          f"rc3={rc3} {e3!r} store={store} rc4={rc4}\n{o3}")
+    # --migrate-state that refuses (the user has those records already) exits non-zero
+    store.clear()
+    store.update({"deferred": [1], "users": {"alice": {"deferred": [5]}}})
+    rc5, _, o5 = main("--migrate-state", "alice")
+    check(ver, "state users: a refused --migrate-state exits 1 and changes nothing",
+          rc5 == 1 and store.get("deferred") == [1] and store["users"]["alice"] == {"deferred": [5]}, f"rc={rc5} {o5}")
+    # --release: one user's Sonarr down doesn't stop the others'; by hand it says who was left out
+    def down(p, b, f):
+        raise aw.Outage("Sonarr (alice) unreachable: ConnectionRefusedError")
+    own = {"alice": apis(aw, sonarr={("PUT", "/episode/monitor"): down}),
+           "bob": apis(aw, sonarr={("PUT", "/episode/monitor"): None})}
+    F = full(apis(aw), own)
+    aw.make_apis = lambda: F
+    store.clear()
+    store.update({"users": {"alice": {"deferred": [7]}, "bob": {"deferred": [8]}}})
+    rc6, e6, o6 = main("--release")
+    check(ver, "state users: --release goes on past one user's unreachable Sonarr, and names them",
+          rc6 == 1 and store["users"]["bob"]["deferred"] == [] and store["users"]["alice"]["deferred"] == [7]
+          and "alice" in o6 and "nothing done" not in o6, f"rc={rc6} {e6!r} store={store}\n{o6}")
+
+
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review, t_blocked_imports, t_api_errors, t_instances, t_seerr_rows, t_setup_users, t_state_users)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")

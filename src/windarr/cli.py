@@ -140,6 +140,8 @@ See config.example.toml. Sonarr/Radarr addresses and the API keys come from Seer
   windarr --release  re-monitor everything it deferred, then forget it
   windarr --undrop TITLE  stop treating a show as dropped; want its deleted episodes again
   windarr --migrate-state USER  once, from 0.6: the state's records of the shared instances go to USER
+  windarr --migrate-state NEW --from OLD  a renamed user's records go from OLD to NEW
+  windarr --forget-user OLD  drop the records of a user removed from the config (--release before that)
 Series tagged "no-window" in Sonarr are left alone.
 State: ~/.local/state/windarr/state.json   Log: the job's output (see examples/)"""
 
@@ -226,12 +228,29 @@ def undrop_any(A, st, title, dry):
         st.pop("fp", None)   # next run is a full one
 
 
-def migrate_state(st, label, dry):
+class Refused(Exception):
+    """A manual command that won't do what it was asked (main(): said, exit 1, nothing saved)."""
+
+
+def migrate_state(st, label, dry, source=None):
     """--migrate-state USER: once, after moving from 0.6 (one shared Sonarr/Radarr): the state's
-    per-user records go to USER, the user who keeps the old instances (state.migrate)."""
+    per-user records go to USER, the user who keeps the old instances (state.migrate). With
+    --from OLD: a renamed user's records (st["users"][OLD]) go to USER, who must have none yet."""
     if label not in settings.USERS:
-        raise settings.ConfigError(f"--migrate-state {label}: no [users.{label}] in the config "
-                                   f"(users: {', '.join(settings.USERS)})")
+        raise Refused(f"--migrate-state {label}: no [users.{label}] in the config (users: {', '.join(settings.USERS)})")
+    if source is not None:
+        users = st.get("users", {})
+        if source in settings.USERS:
+            raise Refused(f"--from {source}: {source} is still a user in the config; only a user it no longer has "
+                          f"can be moved")
+        if source not in users:
+            raise Refused(f"--from {source}: the state holds nothing of {source}")
+        if users.get(label):
+            raise Refused(f"{label} already has records in the state: not overwritten with {source}'s")
+        users[label] = users.pop(source)
+        st.pop("fp", None)             # (the next run is a full one)
+        util.log(f"moved {source}'s part of the state to {label}" + (" (a dry run: not saved)" if dry else ""), dry)
+        return
     keys = state.legacy_keys(st)
     if not keys:
         print("nothing to migrate: the state holds no records of a shared Sonarr/Radarr")
@@ -239,10 +258,27 @@ def migrate_state(st, label, dry):
     try:
         state.migrate(st, label, settings.USERS)
     except ValueError as e:
-        print(f"not migrated: {e}")
-        return
+        raise Refused(f"not migrated: {e}") from None
     util.log(f"moved to {label}'s part of the state: {', '.join(keys)}"
              + (" (a dry run: not saved)" if dry else ""), dry)
+
+
+def forget_user(st, label, dry):
+    """--forget-user OLD: drop the records of a user the config no longer has (removed for good)."""
+    if label in settings.USERS:
+        raise Refused(f"--forget-user {label}: {label} is still a user in the config; remove [users.{label}] first")
+    if label not in st.get("users", {}):
+        raise Refused(f"--forget-user {label}: the state holds nothing of {label}")
+    st["users"].pop(label)
+    util.log(f"forgot {label}'s part of the state" + (" (a dry run: not saved)" if dry else "") + ". Episodes "
+             f"windarr had unmonitored for them (held back by their window, or upgrades paused) stay unmonitored "
+             f"in their Sonarr: windarr --release, run before they left the config, would have monitored them "
+             f"again; now that's by hand in their Sonarr", dry)
+
+
+def orphans(st):
+    """Users the state has records of but the config doesn't (renamed or removed)."""
+    return sorted(set(st.get("users", {})) - set(settings.USERS))
 
 
 def worse(failure, e):
@@ -253,27 +289,63 @@ def worse(failure, e):
     return failure
 
 
+def blame(e, label):
+    """Mark failure `e` as user `label`'s (main() names them when it's said by hand)."""
+    if getattr(e, "windarr_user", None) is None:
+        e.windarr_user = label
+    return e
+
+
+def state_problems(st, dry):
+    """What in the state stops a run: 0.6's records of one shared Sonarr/Radarr (--migrate-state), and
+    records of users the config no longer has (renamed: --migrate-state --from; removed: --forget-user).
+    Whose they are is for the user to say. A dry run goes on without them, with a warning."""
+    problems = {}
+    legacy = state.legacy_keys(st)
+    if legacy:
+        problems["state:legacy"] = (
+            f"the state file holds the records of one shared Sonarr/Radarr (windarr 0.6: {', '.join(legacy[:3])}, "
+            f"...): run windarr --migrate-state USER once, USER being the user who keeps those instances")
+    gone = orphans(st)
+    if gone:
+        problems["state:users"] = (
+            f"the state file holds records of {', '.join(gone)}, whom the config no longer has: renamed, run "
+            f"windarr --migrate-state NEW --from OLD; removed, windarr --forget-user OLD")
+    if problems and dry:
+        for msg in problems.values():
+            util.log(f"{msg}. A real run stops here; this dry run goes on without them", dry)
+        return {}
+    return problems
+
+
 def run(args, st):
     if getattr(args, "migrate_state", None):
-        migrate_state(st, args.migrate_state, args.dry_run)
+        migrate_state(st, args.migrate_state, args.dry_run, getattr(args, "from_user", None))
+        return
+    if getattr(args, "forget_user", None):
+        forget_user(st, args.forget_user, args.dry_run)
         return
     for k in state.DROPPED_KEYS:
         st.pop(k, None)
-    legacy = state.legacy_keys(st)
-    if legacy:                         # (0.6's records: whose instances they're about is for the user to say)
-        msg = (f"the state file holds the records of one shared Sonarr/Radarr (windarr 0.6: {', '.join(legacy[:3])}, "
-               f"...): run windarr --migrate-state USER once, USER being the user who keeps those instances")
-        if not args.dry_run:
-            raise util.SetupProblem({"state:legacy": msg})
-        util.log(f"{msg}. A real run stops here; this dry run goes on without them, as if every user started "
-                 f"afresh", args.dry_run)
+    problems = state_problems(st, args.dry_run)
+    if problems:
+        raise util.SetupProblem(problems)
     A = apps.make_apis()
     clients.report(st, A.get("client_problems") or {}, args.dry_run)   # (installed adapters that can't be used)
     if args.release:
-        for label in settings.USERS:
-            release(apps.user_view(A, label), state.user_state(st, label), args.dry_run, label)
+        failure, done = None, []
+        for label in settings.USERS:   # (one user's Sonarr down: the others are still released)
+            try:
+                release(apps.user_view(A, label), state.user_state(st, label), args.dry_run, label)
+                done.append(label)
+            except Exception as e:
+                util.log(f"{label}: --release didn't get through, run it again later: {str(e)[:200]}", args.dry_run)
+                failure = worse(failure, blame(e, label))
         if not args.dry_run:
             st.pop("fp", None)
+        if failure is not None:
+            failure.windarr_ran = done
+            raise failure
         return
     if args.undrop:
         undrop_any(A, st, args.undrop, args.dry_run)
@@ -293,9 +365,8 @@ def run(args, st):
         raise util.SetupProblem(problems)   # (a dry run: main() prints it, exit 1)
     clients.client_adapters(A, st)   # A["torrent"], A["usenet"]: the extras for the clients in use
     shared = apps.gather_shared(A, st)   # (Seerr, Jellyfin: everyone's; one down stops the run)
-    failure = check_error
     # each user's own instances: one that can't be read leaves that user out of this run, not the others
-    views, data = {}, {}
+    views, data, down, unread = {}, {}, None, []
     for label in settings.USERS:
         views[label] = apps.user_view(A, label)
         try:
@@ -303,32 +374,36 @@ def run(args, st):
         except Exception as e:
             util.log(f"{label}: their Sonarr/Radarr can't be read, skipping them this run: {str(e)[:200]}",
                      args.dry_run)
-            failure = worse(failure, e)
-    fp = apps.fingerprint(shared, data)
+            down = worse(down, blame(e, label))
+            unread.append(e)
+    # (who couldn't be read is part of it: while that stays the same, nothing new for the others)
+    fp = apps.fingerprint(shared, data, [label for label in settings.USERS if label not in data])
     now = time.time()
-    if not args.dry_run and len(data) == len(settings.USERS) and st.get("fp") == fp \
-            and now - st.get("last_full", 0) < settings.FULL_RUN_EVERY:
-        if check_error:
-            raise check_error           # nothing else to do: report it now
+    if not args.dry_run and st.get("fp") == fp and now - st.get("last_full", 0) < settings.FULL_RUN_EVERY:
+        if check_error or down:         # nothing else to do: report it now (an outage: every run, as before)
+            raise worse(check_error, down) if down is not None else check_error
         return
+    rest = check_error                  # the run's failure apart from the users left out (`down`)
     step, box = steps()
     step(checks.check_shared_space, {"roots": [r for d in data.values() for r in d["roots"]]}, st, args.dry_run)
-    failure = worse(failure, box["failure"]) if box["failure"] else failure
+    step(downloads.client_stalled, A, shared, st, args.dry_run)   # (the torrent client's, once: global state)
+    rest = worse(rest, box["failure"]) if box["failure"] else rest
+    others = apps.who_has(data, settings.USERS)   # (for Seerr's one row per title: titles.others_have)
     report, users = [], {}              # label -> what the later phases need of their run
     for label, cfg in settings.USERS.items():
         if label not in data:
             continue
         U, d, ust = views[label], data[label], state.user_state(st, label)
         apps.share(shared, d)           # (what the users before them changed in the shared caches)
-        step, box = steps()
+        step, box = steps(label)
         baseline = not ust.get("baseline_done")
         titles.load_following(d, ust)
         step(titles.handle_requests, U, d, ust, args.dry_run, baseline)
         step(titles.follow_caught_up, U, d, ust, args.dry_run)
         step(titles.monitor_later_seasons, U, d, ust, args.dry_run)
-        step(titles.prune_empty, U, d, ust, args.dry_run)   # (after them: it keeps what's followed or monitored)
+        step(titles.prune_empty, U, d, ust, args.dry_run, others)   # (after them: keeps what's followed or monitored)
         step(titles.fix_season_flags, U, d, ust, args.dry_run)
-        step(titles.tidy_seerr_deleted, U, d, args.dry_run)
+        step(titles.tidy_seerr_deleted, U, d, args.dry_run, others)
         step(downloads.misplaced_downloads, d, st, args.dry_run)   # (st: by download id, global)
         seen, pack_jobs, lookup_jobs = set(), [], []
         again = box["stopped"]          # (an outage in a step: no window for them this run)
@@ -337,26 +412,16 @@ def run(args, st):
                 again = bool(window.window(U, d, ust, args.dry_run, label, cfg, seen, report, pack_jobs,
                                            lookup_jobs))
             except Exception as e:      # one user's problem (e.g. an unmounted volume) mustn't stop the others
-                box["failure"] = worse(box["failure"], e)
+                box["failure"] = worse(box["failure"], blame(e, label))
                 again = True
-        # episodes we unmonitored (deferred, or upgrades paused) in series that are no longer managed
-        # (no-window, removed); skipped when the window was postponed, since its episodes aren't in
-        # `seen` then
-        for key in ("deferred", "paused_upgrades"):
-            stale = [] if again else [i for i in ust.get(key, []) if i not in seen]
-            if stale and U.get("sonarr"):
-                util.log(f"{label}: re-monitor {len(stale)} episodes of series no longer managed ({key})",
-                         args.dry_run)
-                retry = [] if args.dry_run else remonitor(U["sonarr"], stale)
-                if not args.dry_run:
-                    apps.set_monitored(d, [i for i in stale if i not in retry], True)
-                ust[key] = [i for i in ust.get(key, []) if i in seen or i in retry]
+        if not again:                   # (postponed: its episodes aren't all in `seen`)
+            step(remonitor_stale, U, d, ust, seen, label, args.dry_run)
         apps.share_back(shared, d)
         users[label] = {"again": again, "failure": box["failure"], "seen": seen, "pack_jobs": pack_jobs,
                         "lookup_jobs": lookup_jobs}
     if st.get("torrent_clients_without_adapter"):   # (the adapters' clients: the windows handle theirs)
         for label, u in users.items():   # (after the windows: a slow history doesn't hold them up)
-            step, box = steps()
+            step, box = steps(label)
             step(downloads.stuck_regrabs, views[label], data[label], st, args.dry_run)   # (st: by download id)
             u["failure"] = worse(u["failure"], box["failure"]) if box["failure"] else u["failure"]
     if args.dry_run or args.verbose:
@@ -364,19 +429,20 @@ def run(args, st):
     # movie release lookups and season packs (slow lookups) after every user's window, so none waits
     # on another's lookup. API errors are logged and retried later; anything else is that user's
     # failure (an outage too: main()'s outage handling)
-    def late(u, what, fn, *a):         # (an outage here doesn't hide an earlier real error, nor escape over it)
+    def late(u, label, what, fn, *a):  # (an outage here doesn't hide an earlier real error, nor escape over it)
         try:
             fn(*a)
         except util.ApiError as e:     # an app's error answer: logged, tried again later (anything else,
             util.log(f"{what} failed, trying again later: {str(e)[:150]}", args.dry_run)   # a bug: alerted)
         except Exception as e:
-            u["failure"] = worse(u["failure"], e)
+            u["failure"] = worse(u["failure"], blame(e, label))
     for label, u in users.items():
         ust = state.user_state(st, label)
-        late(u, f"{label}: movie release lookups", window.movie_lookups, views[label], ust, args.dry_run,
+        late(u, label, f"{label}: movie release lookups", window.movie_lookups, views[label], ust, args.dry_run,
              u["lookup_jobs"])
         for _, ctx in u["pack_jobs"]:
-            late(u, f"{label}: season pack step", window.season_packs, views[label], ust, args.dry_run, label, ctx)
+            late(u, label, f"{label}: season pack step", window.season_packs, views[label], ust, args.dry_run, label,
+                 ctx)
     young = False
     for label, u in users.items():
         U, d, ust, again = views[label], data[label], state.user_state(st, label), u["again"]
@@ -396,8 +462,9 @@ def run(args, st):
         # failed window: its episodes aren't all in `seen` then)
         if not again and u["failure"] is None and check_error is None:
             prune_user_state(ust, d, u["seen"], now)
-            ust["baseline_done"] = True
-        failure = worse(failure, u["failure"]) if u["failure"] else failure
+        if u["failure"] is None:
+            ust["baseline_done"] = True   # (its requests were looked at: postponed windows don't matter)
+        rest = worse(rest, u["failure"]) if u["failure"] else rest
     # cleanup keeps a download whose Sonarr/Radarr lookup failed (it's retried every full run): if
     # that happens in LOOKUP_ALERT_RUNS full runs in a row that tried, leftovers would pile up
     # unseen: push once. Runs that looked nothing up (e.g. windows postponed) don't count either way
@@ -415,17 +482,23 @@ def run(args, st):
         st.pop("lookup_fails", None)
         if st.pop("lookup_alerted", None):
             util.log("lookups for leftover downloads work again", args.dry_run)
+    failure = worse(rest, down) if down is not None else rest
     if failure is not None:
-        raise failure            # main() alerts (once per distinct error); next run is a full one
-    st.update({"fp": fp, "last_full": now})
-    if any(u["again"] for u in users.values()) or young or any(u["lookup_jobs"] for u in users.values()):
-        st.pop("fp", None)   # next run is a full one (a movie just looked up gets planned)
+        failure.windarr_ran = sorted(users)   # (main(), by hand: who the run went on for)
+    # users left out for an unreachable instance alone: the rest of the run counts (the early exit
+    # works while that stays so); any other failure: next run is a full one
+    if rest is None and all(isinstance(e, util.Outage) for e in unread):
+        st.update({"fp": fp, "last_full": now})
+        if any(u["again"] for u in users.values()) or young or any(u["lookup_jobs"] for u in users.values()):
+            st.pop("fp", None)   # next run is a full one (a movie just looked up gets planned)
+    if failure is not None:
+        raise failure            # main() alerts (once per distinct error)
 
 
-def steps():
-    """A step() for one user's run (or for the whole run's own steps), and its box: one step failing
-    mustn't stop the rest or the window (its error goes in box["failure"], raised at the end of the
-    run, so main() still alerts). An outage stops that user's later steps and window
+def steps(label=None):
+    """A step() for user `label`'s run (or for the whole run's own steps), and its box: one step
+    failing mustn't stop the rest or the window (its error goes in box["failure"], raised at the end
+    of the run, so main() still alerts). An outage stops that user's later steps and window
     (box["stopped"]), not the other users'."""
     box = {"failure": None, "stopped": False}
 
@@ -435,10 +508,24 @@ def steps():
         try:
             return fn(*a)
         except Exception as e:
-            box["failure"] = worse(box["failure"], e)
+            box["failure"] = worse(box["failure"], blame(e, label) if label else e)
             box["stopped"] |= isinstance(e, util.Outage)
             return None
     return step, box
+
+
+def remonitor_stale(U, d, ust, seen, label, dry):
+    """Episodes we unmonitored (deferred, or upgrades paused) in series that are no longer managed
+    (no-window, removed): monitored again. Only after a window that wasn't postponed (`seen` holds
+    all of its episodes then)."""
+    for key in ("deferred", "paused_upgrades"):
+        stale = [i for i in ust.get(key, []) if i not in seen]
+        if stale and U.get("sonarr"):
+            util.log(f"{label}: re-monitor {len(stale)} episodes of series no longer managed ({key})", dry)
+            retry = [] if dry else remonitor(U["sonarr"], stale)
+            if not dry:
+                apps.set_monitored(d, [i for i in stale if i not in retry], True)
+            ust[key] = [i for i in ust.get(key, []) if i in seen or i in retry]
 
 
 def prune_user_state(ust, d, seen, now):
@@ -508,16 +595,22 @@ def main():
                     "re-monitor its deleted episodes")
     ap.add_argument("--migrate-state", metavar="USER", help="once, after moving from windarr 0.6 (one shared "
                     "Sonarr/Radarr): give the state's records of those instances to USER, who keeps them")
+    ap.add_argument("--from", dest="from_user", metavar="OLD", help="with --migrate-state NEW: a renamed user's "
+                    "records go from OLD to NEW")
+    ap.add_argument("--forget-user", metavar="OLD", help="drop the records of a user the config no longer has "
+                    "(run --release before removing them)")
     ap.add_argument("-v", "--verbose", action="store_true", help="print the windows when a run plans them")
     ap.add_argument("--config", default=settings.CONFIG_PATH,
                     help=f"config file (default {settings.CONFIG_PATH}; $WINDARR_CONFIG sets another)")
     args = ap.parse_args()
+    if args.from_user and not args.migrate_state:
+        ap.error("--from goes with --migrate-state NEW")
     # one run at a time (launchd and systemd timers never overlap a job with itself, but a manual run can)
     os.makedirs(os.path.dirname(state.STATE_PATH), exist_ok=True)
     lock = open(state.STATE_PATH + ".lock", "w")
     try:
         # by hand (dry run, --release, --undrop, --migrate-state): wait for a running job; scheduled runs just skip
-        manual = args.dry_run or args.release or args.undrop or args.migrate_state
+        manual = args.dry_run or args.release or args.undrop or args.migrate_state or args.forget_user
         fcntl.flock(lock, fcntl.LOCK_EX | (0 if manual else fcntl.LOCK_NB))
     except BlockingIOError:
         return 0
@@ -570,12 +663,17 @@ def main():
             st.pop("outage_alerted", None)
         except Stopped:
             raise                          # (the outer handler: saved below)
+        except Refused as e:               # (a manual command: nothing changed)
+            print(e)
+            rc = 1
         except util.Outage as e:
             if args.dry_run:
                 raise
             st.setdefault("outage_since", time.time())
             if by_hand:                         # by hand: said right away (the job waits before it alerts)
-                util.log(f"{e}; nothing done")
+                user, ran = getattr(e, "windarr_user", None), getattr(e, "windarr_ran", None)
+                util.log(f"{e}; " + (f"{user or 'one user'} left out, the run went on for {', '.join(ran)}" if ran
+                                     else f"{user} left out of this run" if user else "nothing done"))
                 rc = 1
             elif time.time() - st["outage_since"] > settings.OUTAGE_ALERT_AFTER and not st.get("outage_alerted"):
                 msg = f"{e} (for over {settings.OUTAGE_ALERT_AFTER // 60} minutes)"

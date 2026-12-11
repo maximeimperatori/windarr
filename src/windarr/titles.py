@@ -311,18 +311,29 @@ def fix_season_flags(A, d, st, dry):
                     x["monitored"] = False     # (tidy_seerr_deleted reads it next)
 
 
-def tidy_seerr_deleted(A, d, dry):
+def others_have(others, d, kind, key):
+    """Does another user's instance hold title (`kind` "tv"/"movie", its tvdb/tmdb id `key`), or
+    another user have a Seerr request for it? `others`: apps.who_has (None: can't tell, so yes).
+    Seerr keeps one media row per title for every user: resetting or clearing it (clearing drops
+    every user's requests too) is only for a title no one else has."""
+    return others is None or bool(others.get((kind, key), set()) - {d.get("user")})
+
+
+def tidy_seerr_deleted(A, d, dry, others):
     """Stale Seerr labels of titles with nothing on disk, so nobody sees them: a title still in the
     user's Radarr/Sonarr, in their space, only gets its "deleted" label reset (its requests stay: the
     window uses them; it goes for good when it's pruned). One outside their space is cleared when
     Seerr shows it as "deleted", or as "processing" while nothing is waiting (no monitored season /
     unmonitored movie); one gone from their Radarr/Sonarr is cleared when Seerr shows it as "deleted".
-    Entries Seerr touched in the last hour are skipped: a request approved during this run isn't
-    in the Radarr/Sonarr data fetched at its start and would look like a leftover."""
+    Only TV rows with a Sonarr of theirs, movie rows with a Radarr, and never a row another user's
+    instance or request has a share in (others_have). Entries Seerr touched in the last hour are
+    skipped: a request approved during this run isn't in the Radarr/Sonarr data fetched at its start
+    and would look like a leftover."""
     media = apps.seerr_media(A, d)
     recent = datetime.now(timezone.utc).timestamp() - 3600
     tv = {s["tvdbId"]: s for s in d["series"] if s.get("tvdbId")}
     mv = {m["tmdbId"]: m for m in d["movies"] if m.get("tmdbId")}
+    gone = set()
     for m in media:
         if m.get("status") not in (3, 7):   # 3 = processing, 7 = deleted (the whole title)
             continue
@@ -330,6 +341,10 @@ def tidy_seerr_deleted(A, d, dry):
         if touched is None or touched.timestamp() > recent:
             continue                        # possibly a request from this very minute: next time
         is_tv = m["mediaType"] == "tv"
+        if A.get("sonarr" if is_tv else "radarr") is None:
+            continue                        # (not an app of theirs: nothing of it is theirs to judge)
+        if others_have(others, d, "tv" if is_tv else "movie", m.get("tvdbId") if is_tv else m.get("tmdbId")):
+            continue                        # (another user's too: their window may still want it)
         it = tv.get(m.get("tvdbId")) if is_tv else mv.get(m.get("tmdbId"))
         if it:
             if util.has_files(it, is_tv):
@@ -341,6 +356,7 @@ def tidy_seerr_deleted(A, d, dry):
                     util.log(f"reset \"deleted\" label of {it['title']} in Seerr to unknown (requests kept)", dry)
                     if not dry:
                         A["seerr"].call("POST", f"/media/{m['id']}/unknown", body={})
+                        m["status"] = 1         # (the run's list: what the next user sees)
                 continue
             if m["status"] == 3 and (any(x["monitored"] for x in it.get("seasons", []) if x["seasonNumber"] > 0)
                                      if is_tv else it.get("monitored")):
@@ -352,15 +368,19 @@ def tidy_seerr_deleted(A, d, dry):
         util.log(f"clear \"{label}\" {title} in Seerr (entry {m['id']}; nothing on disk or coming)", dry)
         if not dry:
             A["seerr"].call("DELETE", f"/media/{m['id']}")
+        gone.add(m["id"])
+    if gone:                                # (gone from the run's list: a later user mustn't clear it again)
+        d["_seerr_media"] = [x for x in d["_seerr_media"] if x["id"] not in gone]
 
 
-def prune_empty(A, d, st, dry):
+def prune_empty(A, d, st, dry, others):
     """Remove empty leftovers in the user's space from Radarr/Sonarr once they've stayed empty
     for PRUNE_AFTER: movies that are unmonitored with no file, and shows with
     no files, no monitored episodes (specials aside) and nothing we deferred, unless they're still
     running and set to monitor new seasons, followed by their user (d["following"]: run after
     follow_caught_up), or requested by them in a way that covers later seasons. Files aren't touched (there
-    are none) and no import exclusion is added, so they can be requested again."""
+    are none) and no import exclusion is added, so they can be requested again. Its Seerr entry is
+    cleared too, unless another user has a share in it (`others`: clear_seerr)."""
     if settings.PRUNE_AFTER <= 0:
         return                         # [prune] after_days = 0: never
     seen_since = st.setdefault("prune_seen", {})
@@ -406,14 +426,20 @@ def prune_empty(A, d, st, dry):
             seen_since.pop(key, None)
             lst = d["movies"] if app == "radarr" else d["series"]
             lst[:] = [x for x in lst if x["id"] != it["id"]]
-        clear_seerr(A, d, app, it, dry)
+        clear_seerr(A, d, app, it, dry, others)
         removed += 1
 
 
-def clear_seerr(A, d, app, it, dry):
+def clear_seerr(A, d, app, it, dry, others):
     """Seerr's "Clear Data" for a pruned title: drops its Seerr entry with its requests, so it
-    shows as never requested (instead of "Deleted") and leaves the requester's list."""
+    shows as never requested (instead of "Deleted") and leaves the requester's list. Not when
+    another user's instance holds it or another user requested it (others_have): the entry and its
+    requests are theirs too."""
     if not it.get("tmdbId" if app == "radarr" else "tvdbId"):
+        return
+    kind, key = ("movie", it.get("tmdbId")) if app == "radarr" else ("tv", it.get("tvdbId"))
+    if others_have(others, d, kind, key):
+        util.log(f"  {it['title']} stays in Seerr: another user has it or asked for it", dry)
         return
     media = apps.seerr_media(A, d)
     if app == "radarr":

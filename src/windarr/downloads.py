@@ -807,10 +807,12 @@ def stall_scan(A, d, st, now):
     added), or wasn't seen for STALL_GAP (windarr or the client was down: nobody watched); a None
     stage keeps it at zero. Returns whether the whole client looks stuck: two or more downloading
     torrents, not one of them moving for STALL, and nothing in the client transferring a byte (a
-    lost connection, not dead releases). d["_stall_stuck"] caches it for the run."""
+    lost connection, not dead releases). d["_stall_stuck"] caches it for the run, d["_progress"] holds
+    the clocks (the client is everyone's: run() scans it once, with the global state, and every
+    user's data takes both: apps.SHARED)."""
     if "_stall_stuck" in d:
         return d["_stall_stuck"]
-    prog = st.setdefault("torrent_progress", {})
+    prog = d["_progress"] = st.setdefault("torrent_progress", {})
     ts = torrents(A, d) or []
     present = {t["hash"].upper() for t in ts}
     for h in [h for h in prog if h not in present]:
@@ -850,6 +852,27 @@ def stall_reason(p, limit, now):
     return f"still fetching its file list after {hours} h" if p["stage"] == "metadata" else f"no progress for {hours} h"
 
 
+def client_stalled(A, d, st, dry):
+    """Does the whole torrent client look stuck (stall_scan)? A push once while it does
+    (st["stall_stuck_alerted"]), re-armed when it doesn't. Once per run: run() asks with the global
+    state before the windows; a window then gets the cached answer (no second push)."""
+    if "_stall_stuck" in d or not settings.STALL:
+        return d.get("_stall_stuck", False)
+    if A.get("torrent") is None or torrents(A, d) is None:
+        return False                    # (no clocks without the list: nothing forgotten either)
+    stuck = stall_scan(A, d, st, time.time())
+    if stuck and not st.get("stall_stuck_alerted"):
+        msg = (f"None of {A['torrent'].name}'s downloads has made progress for {settings.STALL // 3600} h, and "
+               f"nothing in it is transferring: is it connected? windarr doesn't remove them as stalled meanwhile.")
+        util.log(msg, dry)
+        if not dry:
+            util.notify(f"windarr: {A['torrent'].name} isn't downloading anything", msg)
+            st["stall_stuck_alerted"] = True
+    elif not stuck:
+        st.pop("stall_stuck_alerted", None)
+    return stuck
+
+
 def bad_torrents(A, d, st, dry, label, sids, mids):
     """Fakes and stalled downloads among the torrents queued for this user's titles (Sonarr's for
     series `sids`, ghosts included; Radarr's for movies `mids`): removed with their files and
@@ -874,16 +897,7 @@ def bad_torrents(A, d, st, dry, label, sids, mids):
     checked = st.setdefault("fakes_checked", {})
     for h in [h for h in checked if h not in present]:   # forget torrents the client no longer has
         checked.pop(h)
-    stuck = stall_scan(A, d, st, now) if settings.STALL else False
-    if stuck and not st.get("stall_stuck_alerted"):
-        msg = (f"None of {A['torrent'].name}'s downloads has made progress for {settings.STALL // 3600} h, and "
-               f"nothing in it is transferring: is it connected? windarr doesn't remove them as stalled meanwhile.")
-        util.log(msg, dry)
-        if not dry:
-            util.notify(f"windarr: {A['torrent'].name} isn't downloading anything", msg)
-            st["stall_stuck_alerted"] = True
-    elif not stuck and settings.STALL:
-        st.pop("stall_stuck_alerted", None)
+    stuck = client_stalled(A, d, st, dry)
     followed = {(pk.get("dl") or "").upper() for pk in st.get("packs", {}).values() if pk.get("result") == "grabbed"}
     dls = {}                            # hash -> (app, its queue records)
     for app, recs in (("sonarr", d["queue"]), ("radarr", d["rqueue"])):
@@ -913,7 +927,7 @@ def bad_torrents(A, d, st, dry, label, sids, mids):
             if why is None and settings.STALL and not stuck and h not in followed:
                 eps = {r.get("episodeId") for r in recs if r.get("episodeId")}
                 limit = max(settings.STALL, settings.PACK_STALL) if len(eps) > 1 else settings.STALL
-                why = stall_reason(st["torrent_progress"].get(h), limit, now)
+                why = stall_reason(d["_progress"].get(h), limit, now)
                 kind = "stalled" if why else None
             if not why:
                 continue
@@ -932,7 +946,7 @@ def bad_torrents(A, d, st, dry, label, sids, mids):
                 util.log(f"{label}: removing it didn't work, looking again next run: {str(e)[:150]}", dry)
                 continue
             removed.append(h)           # gone: what follows is bookkeeping, recorded even if a step fails
-            st["torrent_progress"].pop(h, None)
+            d.get("_progress", {}).pop(h, None)
             if kind == "fake":
                 alerts += count_fake(A, d, st, app, recs, q.get("indexer") or "an unknown indexer", now)
             if app == "radarr":
