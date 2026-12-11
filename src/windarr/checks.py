@@ -22,7 +22,8 @@ def check_setup(A, st, dry, outages=None):
     it's raised: run() stops on it. Any other error is raised: run() stops on it while a problem is
     known, or alerts it after the run when nothing was wrong.
     With two or more users, Seerr's routing too (check_routing, from the Seerr users this check
-    asks for anyway).
+    asks for anyway). Whatever the number of users, SeerrNG's Download Recovery job off while
+    windarr cleans the queues itself (check_recovery).
     Per user, in their own Sonarr and Radarr (A["users"]): any download client those support will
     do, and every enabled one is the user's; a client with an adapter (CLIENTS) has its folders
     checked ahead of time against the user's space (misplaced_downloads looks at every download in
@@ -86,6 +87,7 @@ def check_setup(A, st, dry, outages=None):
                                                    f"{cfg['jellyfin_user']} ([users.{label}] seerr_id in the config)")
         if len(settings.USERS) > 1:
             problems.update(check_routing(A, seerr_users))
+        problems.update(check_recovery(A))
     except util.Outage:
         if last:
             raise                      # can't tell if it's fixed: the run stops as an outage (its own alert)
@@ -141,6 +143,29 @@ def check_setup(A, st, dry, outages=None):
     if api_error is not None and not problems:
         raise api_error                # (nothing to stop on: run() goes on and alerts it after the run)
     return problems
+
+
+def check_recovery(A):
+    """SeerrNG's Download Recovery job (Seerr's settings: jobs["download-recovery"]; on unless its
+    "enabled" is false; stock Seerr has none) removes downloads with no progress for 2 hours, and
+    failed ones, from the client, blocklists them and searches the whole series or movie again:
+    windarr's own queue cleaning (stalls, fakes, blocked imports) with other rules, the two removing
+    and searching for the same downloads. A problem while both are on. Returns {key: message}."""
+    jobs = A["cfg"].get("jobs") or {}
+    if "download-recovery" not in jobs:
+        return {}
+    job = jobs["download-recovery"]
+    if isinstance(job, dict) and job.get("enabled") is False:
+        return {}
+    mine = [name for name, on in (("stall_hours", settings.STALL > 0), ("blocked_import_hours", settings.BLOCKED > 0),
+                                  ("block_fakes", settings.BLOCK_FAKES)) if on]
+    if not mine:
+        return {}
+    return {"seerr:download-recovery": (
+        f"Seerr's Download Recovery job removes stalled and failed downloads, blocklists them and searches the "
+        f"whole title again; windarr does that itself ({', '.join(mine)}). Switch the job off in Seerr (Settings > "
+        f"Jobs & Cache > Download Recovery), or windarr's: stall_hours = 0, blocked_import_hours = 0, "
+        f"block_fakes = false under [downloads]")}
 
 
 def check_routing(A, seerr_users):

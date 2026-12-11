@@ -256,7 +256,17 @@ space, which is set up in the apps themselves:
    - Put the admin's servers first in Seerr's list (Settings > Services lists them in the order
      they were added). An admin's request form preselects the first server.
 
-   With one user, skip this step: Seerr's one default server per app is theirs, and `sonarr` and
+   SeerrNG also has two features of its own that do part of windarr's job. Don't run them next
+   to windarr:
+   - **Download Recovery** (Settings > Jobs & Cache), on by default: it removes downloads that
+     stall for 2 hours and searches again. windarr does this itself, with its own rules, and the
+     two would each remove and re-search the same downloads. Switch the job off. (Or keep it and
+     switch windarr's off: `stall_hours = 0`, `blocked_import_hours = 0` and `block_fakes` off
+     under `[downloads]`.)
+   - **Episode Queue**, off by default: it requests a show's next episodes as someone watches,
+     which is what windarr's window does. Leave it off.
+
+   With one user, skip the request destinations: Seerr's one default server per app is theirs, and `sonarr` and
    `radarr` can be left out of the config.
 5. **Deleting watched files.** Set up Media Cleaner (or similar) to delete what each user has
    watched in their space.
@@ -297,6 +307,8 @@ every run.
   - A user who isn't an admin has neither "Manage Requests" nor "Advanced Requests".
   - Each user's server has a Request Button Label.
   - The first non-4K server in Seerr's list for each app is an admin's.
+- In Seerr, whatever the number of users: SeerrNG's Download Recovery job is off, unless
+  windarr's own handling of stalled, fake and blocked downloads is switched off.
 - For qBittorrent: it accepts windarr's login, "Use Category paths in Manual Mode" (or
   Automatic Torrent Management) is on, and each category's folders, unfinished ones too, are in
   its user's download folders.
@@ -423,6 +435,10 @@ Rolling back is possible (see the end), so do the steps in this order:
      new instance, and says which are missing before it changes anything. It warns when a profile
      of the same name is set up differently, and when the old instance has import lists that
      could add a moved title back there.
+   - Downloads the old instance had already imported and that are still seeding show up in the
+     new instance's queue, which didn't grab them. The script sets those aside there (they stay
+     in the download client), so windarr can remove them once their files are watched and
+     deleted.
 
    Go on to the next steps only when the script has ended with "nothing left" for every user who
    moves out. `windarr --migrate-state` in step 7 drops whatever records of theirs are still

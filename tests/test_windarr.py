@@ -561,6 +561,52 @@ def _t_setup(aw, ver):
     probs, err, out = run_check(st)
     check(ver, "setup: the current settings raise nothing", err is None and probs == {} and not st["setup_problems"],
            f"err={err} problems={probs} out={out}")
+
+    # SeerrNG's Download Recovery job (Seerr's settings: jobs["download-recovery"]): a problem while it's
+    # on and windarr cleans the queues itself (stall_hours, blocked_import_hours, block_fakes); none on
+    # stock Seerr (no such key), with the job off, or with windarr's three off; whatever the number of
+    # users, under one key
+    saved_dl = {k: getattr(aw, k) for k in ("STALL", "BLOCKED", "BLOCK_FAKES")}
+    got = {}
+
+    def recovery(job, stall=24 * 3600, blocked=6 * 3600, fakes=False, users=None):
+        aw.STALL, aw.BLOCKED, aw.BLOCK_FAKES = stall, blocked, fakes
+        A["cfg"]["jobs"] = {"availability-sync": {"schedule": "0 0 5 * * *"}}
+        if job is not None:
+            A["cfg"]["jobs"]["download-recovery"] = job
+        try:
+            if users:
+                with only_users(aw, *users):
+                    p, e, _ = run_check({})
+            else:
+                p, e, _ = run_check({})
+        finally:
+            A["cfg"].pop("jobs", None)
+            for k, v in saved_dl.items():
+                setattr(aw, k, v)
+        return None if e is not None else sorted(p)
+    on = {"schedule": "0 */5 * * * *", "enabled": True}
+    got["on"] = recovery(on)
+    got["on, no enabled key"] = recovery({"schedule": "0 */5 * * * *"})
+    got["on, one user"] = recovery(on, users=("alice",))
+    got["on, only block_fakes"] = recovery(on, stall=0, blocked=0, fakes=True)
+    got["on, only blocked imports"] = recovery(on, stall=0, fakes=False)
+    got["stock Seerr"] = recovery(None)
+    got["off"] = recovery({"schedule": "0 */5 * * * *", "enabled": False})
+    got["windarr's off"] = recovery(on, stall=0, blocked=0, fakes=False)
+    key = ["seerr:download-recovery"]
+    aw.STALL = 24 * 3600
+    A["cfg"]["jobs"] = {"download-recovery": on}
+    msg = (run_check({})[0] or {}).get("seerr:download-recovery", "")
+    A["cfg"].pop("jobs")
+    for k, v in saved_dl.items():
+        setattr(aw, k, v)
+    check(ver, "setup: SeerrNG's Download Recovery job on while windarr cleans the queues is a problem (one key); "
+               "not on stock Seerr, with the job off, or windarr's cleaning off",
+          got == {"on": key, "on, no enabled key": key, "on, one user": key, "on, only block_fakes": key,
+                  "on, only blocked imports": key, "stock Seerr": [], "off": [], "windarr's off": []}
+          and "Settings > Jobs & Cache > Download Recovery" in msg and "stall_hours = 0" in msg
+          and "blocked_import_hours = 0" in msg and "block_fakes" in msg and "[downloads]" in msg, f"{got}\n{msg}")
     cfg.update(hard=False, path="/Volumes/Media/Downloads", search_off=False)
     st["setup_checked"] -= aw.SETUP_CHECK_EVERY   # an hour later: due
     probs, err, _ = run_check(st)
@@ -6181,8 +6227,13 @@ class FakeArr:
     `ignore_season_flags`: a series update whose season flags don't take. A refresh (an add's, or
     a posted RefreshSeries/RefreshMovie) is seen running at the first poll (GET /command or
     /command/ID); it does its work and is completed at the next. `fail_commands`: {command name: {"message": ..., "exception": ...}}, a command
-    that ends failed, saying so. calls: every (method, path, params, body); `events` (shared): the
-    same, in one list across instances."""
+    that ends failed, saying so. `client`: the downloads of a client whose folder the instance
+    watches ({"path": the title's, "keys": [(season, episode)] or None for a movie, "downloadId",
+    "status", "state", "sizeleft", "messages"}): RefreshMonitoredDownloads puts each one in the queue
+    (one record per episode; a title it doesn't have: an unknown item) unless it's there already or
+    was set aside (DELETE /queue/ID: its params recorded in `queue_deletes`; Sonarr then ignores
+    it). calls: every (method, path, params, body); `events` (shared): the same, in one list across
+    instances."""
 
     class NotFound(Exception):
         """A GET of a title it doesn't have (HTTP 404)."""
@@ -6203,6 +6254,7 @@ class FakeArr:
         self.importlists, self.collections = list(importlists), list(collections)
         self.commands, self.refreshing = {}, {}   # id -> command; command id -> title id refreshing
         self.fail_commands = {}
+        self.client, self.ignored, self.queue_deletes = [], set(), []
         for t in titles:
             self.add(dict(t), monitored_eps=t.get("_mon"), scanned=True)
 
@@ -6263,6 +6315,28 @@ class FakeArr:
             if had and not t["hasFile"]:
                 t["monitored"] = False            # (Unmonitor Deleted Movies)
 
+    def refresh_downloads(self):
+        """The client's downloads into the queue (RefreshMonitoredDownloads)."""
+        there = {r.get("downloadId") for r in self.queue}
+        kind, key = ("series", "seriesId") if self.app == "Sonarr" else ("movie", "movieId")
+        for d in self.client:
+            if d["downloadId"] in there or d["downloadId"] in self.ignored:
+                continue
+            t = next((x for x in self.items.values() if x["path"] == d["path"]), None)
+            common = {"downloadId": d["downloadId"], "title": d.get("title", d["downloadId"]),
+                      "status": d.get("status", "completed"), "trackedDownloadStatus": "warning",
+                      "trackedDownloadState": d.get("state", "downloading"), "sizeleft": d.get("sizeleft", 0),
+                      "protocol": "torrent", "downloadClient": "Transmission",
+                      "statusMessages": [{"title": d.get("title", ""), "messages": d.get("messages", [])}]}
+            for k in (d.get("keys") or [None]):
+                r = dict(common, id=self.new_id())
+                if t is not None:
+                    r[key] = t["id"]
+                    if k is not None:
+                        r["episodeId"] = next(e["id"] for e in self.eps[t["id"]]
+                                              if (e["seasonNumber"], e["episodeNumber"]) == k)
+                self.queue.append(r)
+
     def finish(self, c):
         """A running refresh, polled: seen running the first time, done (its work) the next."""
         if c["status"] == "started" and not c.get("seen"):
@@ -6302,12 +6376,22 @@ class FakeArr:
         if path == "/collection":
             return self.collections
         if path == "/queue":
-            return {"records": self.queue}
+            return {"records": json.loads(json.dumps(self.queue))}
+        if parts[0] == "queue" and method == "DELETE":
+            i = int(parts[1])
+            self.queue_deletes.append((i, dict(params)))
+            gone = [r for r in self.queue if r.get("id") == i]
+            self.queue = [r for r in self.queue if r.get("id") != i]
+            if params.get("removeFromClient") == "false":
+                self.ignored |= {r["downloadId"] for r in gone}   # (downloadIgnored: it stays out)
+            return None
         if path == "/command":
             if method == "POST":
                 cid = len(self.commands) + 1
                 self.commands[cid] = dict(body=body, name=body["name"], status="completed", id=cid)
                 key = "seriesId" if self.app == "Sonarr" else "movieId"
+                if body["name"] == "RefreshMonitoredDownloads":
+                    self.refresh_downloads()
                 if body["name"] in self.fail_commands:
                     self.commands[cid].update(self.fail_commands[body["name"]], status="failed")
                 elif body["name"] in ("RescanSeries", "RescanMovie") and body.get(key) in self.items:
@@ -6604,6 +6688,17 @@ def t_split(aw, ver):
     i_check = max((i for i, e in enumerate(ev[:i_write]) if e == ("check", "A")), default=-1)
     check(ver, "split: in order: checked, the state written, the series' own flag set, then removed from the old one",
           -1 < i_check < i_write < i_put < i_del, f"{ev}")
+    # a custom format at score 0 on the side that has it is no difference; at another score it is
+    got = {}
+    for name, side, score in (("old 0", "old-sonarr", 0), ("new 0", "new-sonarr", 0), ("old 10", "old-sonarr", 10),
+                              ("new -5", "new-sonarr", -5)):
+        f2 = instances()
+        hd = next(x for x in f2[side].profiles if x["name"] == "HD")
+        hd["formatItems"] = [{"format": 7, "name": "Season Pack", "score": score}]
+        _, _, out2, _, _ = run(f2, radarr=False, apply=False)
+        got[name] = "the quality profile HD differs" in out2
+    check(ver, "split: a custom format only one side has, at score 0, isn't a profile difference; at another score it is",
+          got == {"old 0": False, "new 0": False, "old 10": True, "new -5": True}, f"{got}")
     check(ver, "split: warnings in the plan: the old instance's import lists, and a quality profile that differs",
           "warning: the old Sonarr has import lists" in out and "Trakt" in out
           and "warning: the quality profile HD differs" in out, out)
@@ -7217,6 +7312,69 @@ def t_split(aw, ver):
                   "Episodes)" in out2 and "Refresh & Scan" not in out2)
     check(ver, "split: step 3 says Refresh & Scan for an episode one doesn't know, Manage Episodes for a file linked "
                "elsewhere", err is None and err2 is None and stale and linked, f"{out}\n{out2}")
+
+    # finished downloads the old instance imported long ago, still seeding in a client whose folder the
+    # new instance watches, show up in its queue for good: set aside (removed from the queue only, never
+    # from the client, never blocklisted); a download still waiting for an import, one in a state where
+    # an import is due or blocked, and a pack with an episode without a file are left
+    A_, D_ = "/Volumes/Chess/Series/A", "/Volumes/Chess/Series/sub/D"
+    nine = [{"path": p_, "keys": [k], "downloadId": f"h{i}", "title": f"leftover {i}",
+             "messages": ["Download wasn't grabbed by Sonarr and not in a category, Skipping."]}
+            for i, (p_, k) in enumerate([(A_, (1, 1)), (A_, (1, 2)), (D_, (1, 1))] * 3)]
+    others = [{"path": A_, "keys": [(1, 3)], "downloadId": "nofile", "title": "A S01E03, no file yet"},
+              {"path": A_, "keys": [(1, 1)], "downloadId": "blocked", "title": "A S01E01 blocked",
+               "state": "importBlocked", "messages": ["Not an upgrade for existing episode file(s)"]},
+              {"path": A_, "keys": [(1, 2), (1, 3)], "downloadId": "pack", "title": "A S01 pack"},
+              {"path": A_, "keys": [(1, 1)], "downloadId": "going", "title": "A S01E01 going",
+               "status": "downloading", "sizeleft": 100}]
+    f = instances()
+    f["new-sonarr"].client = nine + others
+    rc, err, out, _, spath = run(f, radarr=False)
+    dels = f["new-sonarr"].queue_deletes
+    gone = sorted(d for d in {r["downloadId"] for r in nine} if d not in {r["downloadId"] for r in f["new-sonarr"].queue})
+    params = {"removeFromClient": "false", "blocklist": "false", "skipRedownload": "true"}
+    left_ids = sorted(r["downloadId"] for r in f["new-sonarr"].queue)
+    nine_ok = (err is None and rc == 0 and len(dels) == 9 and all(p_ == params for _, p_ in dels)
+               and gone == sorted(f"h{i}" for i in range(9))
+               and "set aside 9 finished download(s) in the new Sonarr's queue: already imported by the old instance; "
+                   "they keep seeding, and windarr removes them once their files are watched and deleted" in out)
+    check(ver, "split: nine finished downloads the old instance imported are set aside from the new queue (only the "
+               "queue: removeFromClient, blocklist false, skipRedownload), nothing else deleted",
+          nine_ok and sum(c[0] == "DELETE" for c in f["new-sonarr"].calls) == 9
+          and left_ids == ["blocked", "going", "nofile", "pack", "pack"], f"rc={rc} {dels} {left_ids}\n{out}")
+    check(ver, "split: a finished download for an episode without a file is left in the new queue (a real one waiting)",
+          nine_ok and "nofile" in left_ids, f"{left_ids}")
+    check(ver, "split: a download whose import is blocked is left in the new queue, and listed with its state",
+          nine_ok and "blocked" in left_ids
+          and "left in the new Sonarr's queue: A S01E01 blocked (importBlocked: Not an upgrade for existing" in out, out)
+    check(ver, "split: a pack whose episodes don't all have a file is left in the new queue (all its records)",
+          nine_ok and left_ids.count("pack") == 2, f"{left_ids}")
+
+    # a dry run only counts (the queue as it shows now); a later run with nothing to move sets them aside
+    f = instances()
+    rc, err, out, _, spath = run(f, radarr=False)                # (moved; no leftovers yet)
+    f["new-sonarr"].client = nine
+    f["new-sonarr"].refresh_downloads()                          # (the new Sonarr saw them since)
+    rc1, err1, out1, _, _ = run(f, radarr=False, spath=spath, apply=False)
+    dry_ok = (err1 is None and rc1 == 0 and not f["new-sonarr"].queue_deletes
+              and "would set aside 9 finished download(s) in the new Sonarr's queue" in out1)
+    rc2, err2, out2, _, _ = run(f, radarr=False, spath=spath)
+    check(ver, "split: a dry run only counts the finished downloads it would set aside",
+          dry_ok, f"rc={rc1}\n{out1}")
+    check(ver, "split: a run with nothing to move still sets aside the finished downloads in the new queue",
+          err2 is None and rc2 == 0 and "0 title(s) moved" in out2 and len(f["new-sonarr"].queue_deletes) == 9
+          and not f["new-sonarr"].queue, f"rc={rc2}\n{out2}")
+
+    # Radarr likewise: the movie's finished download set aside; one for a movie the new one doesn't have,
+    # left
+    f = instances()
+    f["new-radarr"].client = [{"path": "/Volumes/Chess/Movies/M", "keys": None, "downloadId": "m1", "title": "M"},
+                              {"path": "/Volumes/Other/Movies/X", "keys": None, "downloadId": "x1", "title": "X"}]
+    rc, err, out, _, _ = run(f, sonarr=False)
+    check(ver, "split: Radarr too: a movie's finished download the old one imported is set aside, an unknown one left",
+          err is None and rc == 0 and [p_ for _, p_ in f["new-radarr"].queue_deletes] == [params]
+          and [r["downloadId"] for r in f["new-radarr"].queue] == ["x1"]
+          and "set aside 1 finished download(s) in the new Radarr's queue" in out, f"rc={rc}\n{out}")
 
     # windarr's records of the user's series still at the state's top level, by what the old Sonarr
     # says of each: in this run (its own line), gone from the old Sonarr (a note), there but outside the

@@ -80,6 +80,16 @@ written before a title leaves the old instance. The stop names the title that wa
 copy in the new instance may be MONITORED (between steps 7 and 8, both are): run this again now,
 which unmonitors the copy first, then finishes.
 
+Then, for each app whose new instance has titles of USER's (also on a run with nothing left to
+move): finished downloads the old instance imported long ago, still seeding in a client whose
+folder the new one watches, show up in the new one's queue for good ("wasn't grabbed by Sonarr"):
+to windarr, downloads in progress whose torrents are never removed. With --apply the new instance
+refreshes its downloads, and each download whose records are all complete, of titles it has, every
+episode (or the movie) with a file there, is set aside: removed from its queue only
+(removeFromClient=false, blocklist=false, skipRedownload=true: it keeps seeding, and windarr
+removes it once its files are watched and deleted). One whose import is due or blocked is left
+alone and listed. A dry run counts what the queue shows now.
+
 At the end, windarr's records of USER's series still at the state's top level (following,
 dropped) are looked at: one of this run's titles is said with it; one for a series the old Sonarr
 doesn't have is a note (windarr --migrate-state drops it), unless none of USER's series was found
@@ -340,6 +350,7 @@ class Split:
         self.idkey = "seriesId" if self.tv else "movieId"
         self.moved, self.failed, self.refused = [], [], []   # (title, new id) / (title, why) / (title, why)
         self.current = None            # (the title being moved, while it is: {"what", "copy"})
+        self.queue_errors = 0          # (leftovers in the new queue that couldn't be set aside)
         self.queued_ids = set()
         self.new_tags = None
 
@@ -596,6 +607,73 @@ class Split:
         self.say(f"  moved {what}: new id {nid}, removed from the old {self.old.app} (its files stay)")
         return nid
 
+    def leftovers(self):
+        """The new instance's queue, once USER's titles are in it: finished downloads the old instance
+        imported long ago (still seeding in a client whose folder the new one watches) show up there
+        for good, each "downloading" with a warning ("wasn't grabbed by Sonarr"). For windarr they're
+        downloads in progress, and their torrents are never removed. With --apply: the new instance
+        refreshes its downloads (waited for), then each such download (all its records: complete; of
+        a title in the new instance; every episode it's for with a file there, or the movie with its
+        file; none in a state where an import is due or blocked: those are listed, left alone) is
+        removed from the queue only, never from the client, never blocklisted (Sonarr then ignores it:
+        it stays out after a restart). A dry run counts what the queue shows now."""
+        titles = {t["id"]: t for t in self.new.get(f"/{self.kind}") or []}
+        if not any(under(t.get("path"), self.vol) for t in titles.values()):
+            return
+        if self.apply:
+            self.new.run_command({"name": "RefreshMonitoredDownloads"}, self.timeout)
+        unknown = "includeUnknownSeriesItems" if self.tv else "includeUnknownMovieItems"
+        recs = (self.new.get("/queue", pageSize=5000, **{unknown: "true"}) or {}).get("records") or []
+        groups = {}
+        for r in recs:
+            groups.setdefault(r.get("downloadId") or f"record {r.get('id')}", []).append(r)
+        eps = {}
+
+        def has_file(r):
+            t = titles.get(r.get(self.idkey))
+            if not self.tv:
+                return bool(t.get("hasFile"))
+            if t["id"] not in eps:
+                eps[t["id"]] = {e["id"]: e for e in self.episodes(self.new, t["id"])}
+            return bool((eps[t["id"]].get(r.get("episodeId")) or {}).get("hasFile"))
+        due = ("importpending", "importing", "importblocked", "failedpending", "failed", "imported")
+        aside, held = [], []
+        for dl, rs in groups.items():
+            if not all(r.get("sizeleft") == 0 and str(r.get("status") or "").lower() == "completed"
+                       and r.get(self.idkey) in titles for r in rs):
+                continue               # (a download still going, or not of a title here: not ours to judge)
+            if any(str(r.get("trackedDownloadState") or "").lower() in due for r in rs):
+                held += rs
+                continue
+            if all(has_file(r) for r in rs):
+                aside.append(rs)
+        for r in held:
+            why = "; ".join(m for x in r.get("statusMessages") or [] for m in x.get("messages") or [])
+            self.say(f"  left in the new {self.new.app}'s queue: {r.get('title')} ({r.get('trackedDownloadState')}"
+                     f"{': ' + why[:200] if why else ''})")
+        if not aside:
+            return
+        n = len(aside)
+        if not self.apply:
+            self.say(f"  would set aside {n} finished download(s) in the new {self.new.app}'s queue, as it shows them "
+                     f"now: already imported by the old instance")
+            return
+        done = 0
+        for rs in aside:
+            try:
+                for r in rs:
+                    self.new.call("DELETE", f"/queue/{r['id']}", {"removeFromClient": "false", "blocklist": "false",
+                                                                  "skipRedownload": "true"})
+                done += 1
+            except AppError as e:
+                self.queue_errors += 1
+                self.say(f"  NOT set aside: {rs[0].get('title')} in the new {self.new.app}'s queue: {e}; run this "
+                         f"again")
+        if done:
+            self.say(f"  set aside {done} finished download(s) in the new {self.new.app}'s queue: already imported by "
+                     f"the old instance; they keep seeding, and windarr removes them once their files are watched and "
+                     f"deleted")
+
     def copy_unmonitored(self, t):
         """A title refused for the old queue: its copy in the new instance at the same path (a run
         stopped after its step 7) gets its own flag put back to unmonitored. Says how it ends ('': no
@@ -773,7 +851,8 @@ def profile_shape(p):
             names[(y.get("quality") or {}).get("id")] = (y.get("quality") or {}).get("name")
         if x.get("quality"):
             names[x["quality"].get("id")] = x["quality"].get("name")
-    scores = {f.get("name"): f.get("score") for f in p.get("formatItems") or [] if f.get("name")}
+    # (a custom format at score 0 counts for nothing: one side's leftover format at 0 is no difference)
+    scores = {f.get("name"): f.get("score") for f in p.get("formatItems") or [] if f.get("name") and f.get("score")}
     return (bool(p.get("upgradeAllowed")), names.get(p.get("cutoff"), p.get("cutoff")),
             sorted(allowed(p.get("items"))), sorted(scores.items()))
 
@@ -956,6 +1035,12 @@ def main(argv=None):
                 continue
             for t in s.titles:
                 s.move(t, old_labels)
+        for s in splits:               # (also when nothing moved this run: leftovers of an earlier one)
+            try:
+                s.leftovers()
+            except AppError as e:
+                s.queue_errors += 1
+                say(f"  the new {s.new.app}'s queue can't be looked at for finished downloads: {e}; run this again")
     except Unreachable as e:
         stopped = e
         say(f"stopped: {e}. What was done so far is kept; run this again once it answers" + busy(splits))
@@ -972,7 +1057,7 @@ def main(argv=None):
             signal.signal(sig, h)
         if lock is not None:
             lock.close()
-    left = sum(len(s.failed) + len(s.refused) for s in splits)
+    left = sum(len(s.failed) + len(s.refused) + s.queue_errors for s in splits)
     moved = sum(len(s.moved) for s in splits)
     if not stopped:
         left += records_left(state["st"], args, vol, next((s for s in splits if s.tv), None), say)
