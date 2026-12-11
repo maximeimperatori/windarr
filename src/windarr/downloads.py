@@ -946,13 +946,7 @@ def bad_torrents(A, d, st, dry, label, sids, mids):
             d["queue"][:] = [q for q in d["queue"] if (q.get("downloadId") or "").upper() not in gone]
             d["rqueue"][:] = [q for q in d["rqueue"] if (q.get("downloadId") or "").upper() not in gone]
             d["_torrents"] = [t for t in d["_torrents"] if t["hash"].upper() not in gone]
-        fakes, alerted = st.setdefault("fakes", {}), st.setdefault("fakes_alerted", {})
-        for k in list(fakes):
-            fakes[k] = [x for x in fakes[k] if now - x[0] < settings.FAKE_ALERT_WINDOW]
-            if not fakes[k]:
-                fakes.pop(k)
-        for k in [k for k, ts_ in alerted.items() if now - ts_ > settings.FAKE_ALERT_WINDOW]:
-            alerted.pop(k)
+        prune_fakes(st, now)
         if alerts:
             msg = "\n".join(alerts) + ("\nwindarr removed and blocklisted each one. If they keep coming from one "
                                        "indexer, turn it off in Prowlarr.")
@@ -988,6 +982,7 @@ def blocked_imports(A, d, st, vol, dry, label, sids, mids):
     for mem in (since, pushed):        # (forgotten once it isn't blocked any more: imported, or gone)
         for k in [k for k in mem if k not in blocked_now]:
             mem.pop(k)
+    prune_fakes(st, now)
     if not settings.BLOCKED:
         return False
     removed, alerts, setup_msgs = [], [], []
@@ -1009,13 +1004,17 @@ def blocked_imports(A, d, st, vol, dry, label, sids, mids):
                 continue
             why = ("; ".join(msgs) or q.get("errorMessage") or "no reason given")[:200]
             title = (q.get("title") or key)[:70]
-            if any(w in why.lower() for w in ("access", "permission", "denied", "does not exist", "not exist",
-                                             "read-only", "readonly")) or not readable(out):
+            about_access = any(w in why.lower() for w in ("access", "permission", "denied", "does not exist",
+                                                          "not exist", "read-only", "readonly"))
+            can_read = readable(out)
+            if about_access or not can_read:
                 if key not in pushed:  # a setup problem, not a bad release: said once, left alone
                     pushed[key] = int(now)
-                    setup_msgs.append(f"{app.capitalize()} won't import {title} ({why}), and its folder {out} "
-                                      f"can't be read here either, so it's left alone: check that "
-                                      f"{app.capitalize()} can reach its download folder.")
+                    seen_here = "its folder can't be read here either" if not can_read else \
+                        "that's about access, not the release"
+                    setup_msgs.append(f"{app.capitalize()} won't import {title} ({why}); {seen_here} ({out}), "
+                                      f"so it's left alone: check that {app.capitalize()} can reach its "
+                                      f"download folder.")
                 continue
             util.log(f"{label}: remove {title}: {app.capitalize()} has refused to import it for "
                      f"{(now - first) / 3600:.0f} h ({why}); blocklisted so another release gets picked", dry)
@@ -1037,7 +1036,8 @@ def blocked_imports(A, d, st, vol, dry, label, sids, mids):
                 st.setdefault("movie_lookup", {}).pop(str(q.get("movieId")), None)   # looked up again, then searched
             else:
                 try:
-                    after_removal(A, d, st, q, recs, res)
+                    waiting = pack_gone(A, d, st, key.upper(), recs, "would not import")   # (a whole season's pack)
+                    after_removal(A, d, st, q, recs, res, keep=waiting)
                 except (util.ApiError, util.Outage) as e:
                     util.log(f"{label}: removed {title}, but its follow-up (searching its episodes again) "
                              f"didn't work: {str(e)[:150]}", dry)
@@ -1066,6 +1066,18 @@ def readable(path):
         return os.access(path, os.R_OK)
     except OSError:
         return False
+
+
+def prune_fakes(st, now):
+    """Forget bad releases (st["fakes"]) and their pushes (st["fakes_alerted"]) older than
+    FAKE_ALERT_WINDOW: run by bad_torrents and blocked_imports alike, whichever is on."""
+    fakes, alerted = st.setdefault("fakes", {}), st.setdefault("fakes_alerted", {})
+    for k in list(fakes):
+        fakes[k] = [x for x in fakes[k] if now - x[0] < settings.FAKE_ALERT_WINDOW]
+        if not fakes[k]:
+            fakes.pop(k)
+    for k in [k for k, ts_ in alerted.items() if now - ts_ > settings.FAKE_ALERT_WINDOW]:
+        alerted.pop(k)
 
 
 def count_fake(A, d, st, app, recs, indexer, now):
@@ -1108,7 +1120,7 @@ def whole_waits(whole, key, now):
 
 
 def pack_gone(A, d, st, h, recs, why):
-    """A Sonarr download was removed (bad_torrents): a season pack season_packs grabbed (st["packs"],
+    """A Sonarr download was removed (bad_torrents, blocked_imports): a season pack season_packs grabbed (st["packs"],
     by its download, or not linked to it yet) gets `why` as its result and may be looked up again;
     a whole season it was the pack of waits for another one (as after a stall in season_packs).
     Returns the episode ids of those whole seasons (they keep their search marks)."""
