@@ -97,7 +97,7 @@ def gather(A, st):
             uids = fetch_uids()
         try:
             items = played_items()
-        except RuntimeError:
+        except util.ApiError:
             if not cached:
                 raise
             uids = fetch_uids()     # the saved id may be stale (user deleted and recreated: HTTP 404)

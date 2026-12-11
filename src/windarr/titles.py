@@ -273,7 +273,7 @@ def snapshot_monitoring(A, d, st):
                 media = r.get("media") or {}
                 (touched_tv if r.get("type") == "tv" else touched_mv).add(
                     media.get("tvdbId") if r.get("type") == "tv" else media.get("tmdbId"))
-    except (RuntimeError, util.Outage):
+    except (util.ApiError, util.Outage):
         touched_tv = touched_mv = None   # (can't tell: keep every previous entry, take no new ones)
     old_movies = set(st.get("mon_movies") or ())
     if touched_mv is None:

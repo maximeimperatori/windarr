@@ -367,13 +367,13 @@ def remonitor(S, ids):
     try:
         S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": True})
         return []
-    except RuntimeError as e:
+    except util.ApiError as e:
         util.log(f"  (re-monitor: {e}; one by one)")
     retry = []
     for i in ids:
         try:
             S.call("PUT", "/episode/monitor", body={"episodeIds": [i], "monitored": True})
-        except RuntimeError as e:
+        except util.ApiError as e:
             if "HTTP 404" not in str(e):
                 retry.append(i)
                 util.log(f"  (episode {i} is tried again next run: {e})")

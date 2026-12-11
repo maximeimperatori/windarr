@@ -74,7 +74,7 @@ def stuck_regrabs(A, d, st, dry, which=("sonarr", "radarr")):
         try:
             grabs_since = A[app].get("/history/since", eventType=1,
                                      date=util.utc_iso(now - settings.GRAB_PROTECT - settings.REGRAB_PING_AFTER))
-        except (RuntimeError, util.Outage):
+        except (util.ApiError, util.Outage):
             continue                       # (tried again next run)
         for g in grabs_since:
             h, when = (g.get("downloadId") or "").upper(), util.parse_ts(g.get("date"))
@@ -89,7 +89,7 @@ def stuck_regrabs(A, d, st, dry, which=("sonarr", "radarr")):
                 grabs = grab_run(A, d, app, h)
                 imported_before = any(r.get("eventType") == "downloadFolderImported" for r in recs)
                 needed = bool(grabs) and imported_before and regrab_needed(A, d, app, grabs)
-            except (RuntimeError, util.Outage):
+            except (util.ApiError, util.Outage):
                 continue                   # (noted for run()'s alert; tried again next run, not judged yet)
             judged.add((app, h))
             for r in grabs + [g]:          # (a pack's grab has a record per episode, each its own date)
@@ -116,8 +116,8 @@ def torrents(A, d):
     if "_torrents" not in d:
         try:
             d["_torrents"] = A["torrent"].torrents()
-        except (util.Outage, RuntimeError) as e:   # (an error answer too: the extras wait, the run goes on)
-            if isinstance(e, RuntimeError):
+        except (util.Outage, util.ApiError) as e:   # (an error answer too: the extras wait, the run goes on)
+            if isinstance(e, util.ApiError):
                 util.log(f"(the torrent list can't be read this run: {str(e)[:150]})")
             d["_torrents"] = None
     return d["_torrents"]
@@ -270,7 +270,7 @@ def download_history(A, d, app, h):
         try:
             cache[key] = A[app].get("/history", timeout=90, downloadId=h.upper(), pageSize=2000, sortKey="date",
                                     sortDirection="descending")["records"]
-        except (RuntimeError, util.Outage) as e:
+        except (util.ApiError, util.Outage) as e:
             d.setdefault("_lookup_error", f"{app} history: {e}"[:200])
             if isinstance(e, util.Outage):      # a hanging app would cost 90 s per torrent
                 d.setdefault("_hist_down", set()).add(app)
@@ -332,7 +332,7 @@ def waiting_grab(A, d, h, managed=frozenset(), kept=frozenset()):
                           if r["seriesId"] not in managed or r["episodeId"] in kept
                           or (r.get("data") or {}).get("releaseSource") == "InteractiveSearch"
                           or (apps.ep_map(A, d, r["seriesId"]).get(r["episodeId"]) or {}).get("monitored")]
-        except (RuntimeError, util.Outage) as e:   # (a timeout counts too: it keeps the torrent just the same)
+        except (util.ApiError, util.Outage) as e:   # (a timeout counts too: it keeps the torrent just the same)
             d.setdefault("_lookup_error", f"{app}: {e}"[:200])
             return None
         if needed:
@@ -583,7 +583,7 @@ def add_ghost_downloads(A, d, st, vol, mine):
                 continue
         try:
             grabs = grab_run(A, d, "sonarr", h)
-        except RuntimeError:
+        except util.ApiError:
             continue                        # can't tell: not a ghost this run
         except util.Outage:
             unsure = True                   # a timeout: the window can't trust its picture this run
@@ -706,7 +706,7 @@ def unblock_imports(A, d, st, vol, dry, label):
                     (manual_import_files(A, app, q["outputPath"], None) if q.get("ghost") else [])
                 if want_now is not None:   # a ghost pack: only what the window wants, not watched episodes
                     files = [f for f in files if want_now & set(f.get("episodeIds") or ())]
-            except (RuntimeError, util.Outage) as e:
+            except (util.ApiError, util.Outage) as e:
                 util.log(f"{label}: manual import lookup for {q.get('title', dl)[:60]} failed, retrying in "
                     f"30 min: {str(e)[:150]}", dry)
                 continue
@@ -719,7 +719,7 @@ def unblock_imports(A, d, st, vol, dry, label):
                     try:
                         A[app].call("POST", "/command", body={"name": "ManualImport", "files": files,
                                                               "importMode": "copy" if q.get("ghost") else "auto"})
-                    except (RuntimeError, util.Outage) as e:
+                    except (util.ApiError, util.Outage) as e:
                         util.log(f"{label}: import of {q.get('title', dl)[:60]} failed, retrying in 30 min: "
                                  f"{str(e)[:150]}", dry)
     live |= set(st.get("ghosts", {}))   # a later user's ghosts join d["queue"] only in their window
@@ -741,7 +741,7 @@ def fail_grab(A, d, q, label):
     since the grab (the ghost is removed anyway); RETRY when the call failed for now."""
     try:
         A["sonarr"].call("POST", f"/history/failed/{q['grabId']}")
-    except (RuntimeError, util.Outage) as e:
+    except (util.ApiError, util.Outage) as e:
         gone = isinstance(e, RuntimeError) and "HTTP 404" in str(e)
         stale = time.time() - (q.get("grabbedAt") or time.time()) > settings.GHOST_BLOCKLIST_GIVEUP
         util.log(f"{label}:   (marking {q.get('title', '')[:50]} failed in Sonarr didn't work"
@@ -752,7 +752,7 @@ def fail_grab(A, d, q, label):
     if "_dl_config" not in d:
         try:
             d["_dl_config"] = A["sonarr"].get("/config/downloadclient")
-        except (RuntimeError, util.Outage):
+        except (util.ApiError, util.Outage):
             d["_dl_config"] = {}
     c = d["_dl_config"]
     return bool(c.get("autoRedownloadFailed")) and (
@@ -902,7 +902,7 @@ def bad_torrents(A, d, st, dry, label, sids, mids):
                         kind = "fake"
                     elif torrent_files(A, d, t["hash"]):
                         checked[h] = int(now)   # its files are known and fine: not looked at again
-                except (RuntimeError, util.Outage) as e:
+                except (util.ApiError, util.Outage) as e:
                     util.log(f"{label}: can't read the files of {t.get('name', h)[:60]}, looking again next run: "
                              f"{str(e)[:120]}", dry)
                     continue
@@ -924,7 +924,7 @@ def bad_torrents(A, d, st, dry, label, sids, mids):
                     res = remove_download(A, d, q, label, blocklist=True)
                     if res == RETRY:
                         continue        # its blocklisting is tried again next run
-            except (RuntimeError, util.Outage) as e:   # (e.g. imported or removed by hand meanwhile)
+            except (util.ApiError, util.Outage) as e:   # (e.g. imported or removed by hand meanwhile)
                 util.log(f"{label}: removing it didn't work, looking again next run: {str(e)[:150]}", dry)
                 continue
             removed.append(h)           # gone: what follows is bookkeeping, recorded even if a step fails
@@ -937,7 +937,7 @@ def bad_torrents(A, d, st, dry, label, sids, mids):
                 try:
                     waiting = pack_gone(A, d, st, h, recs, kind)
                     after_removal(A, d, st, q, recs, res, keep=waiting)
-                except (RuntimeError, util.Outage) as e:
+                except (util.ApiError, util.Outage) as e:
                     util.log(f"{label}: removed {(q.get('title') or h)[:60]}, but its follow-up (searching "
                              f"its episodes again) didn't work: {str(e)[:150]}", dry)
     finally:
@@ -1027,7 +1027,7 @@ def blocked_imports(A, d, st, vol, dry, label, sids, mids):
                     res = None
                 else:
                     res = remove_download(A, d, q, label, blocklist=True)
-            except (RuntimeError, util.Outage) as e:
+            except (util.ApiError, util.Outage) as e:
                 util.log(f"{label}: removing it didn't work, looking again next run: {str(e)[:150]}", dry)
                 continue
             removed.append(key)
@@ -1038,7 +1038,7 @@ def blocked_imports(A, d, st, vol, dry, label, sids, mids):
             else:
                 try:
                     after_removal(A, d, st, q, recs, res)
-                except (RuntimeError, util.Outage) as e:
+                except (util.ApiError, util.Outage) as e:
                     util.log(f"{label}: removed {title}, but its follow-up (searching its episodes again) "
                              f"didn't work: {str(e)[:150]}", dry)
     if removed:
@@ -1154,7 +1154,7 @@ def resume_errored(A, d, st, vol, free, dry, label, categories):
         if not dry:
             try:
                 A["torrent"].resume(t["hash"])
-            except (RuntimeError, util.Outage) as e:
+            except (util.ApiError, util.Outage) as e:
                 util.log(f"{label}: resuming it failed, trying again in 15 min: {str(e)[:150]}", dry)
         tried[t["hash"]] = time.time()
     hashes = {t["hash"] for t in ts}

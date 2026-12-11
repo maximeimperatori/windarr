@@ -23,10 +23,11 @@ is the same as when plugins arrived in 0.1.0. The optional additions so far:
 | --- | --- |
 | 0.3.0 | `check_client()`, in place of `check()`; the `labels` torrent key |
 | 0.5.2 | `remove(path)` for usenet adapters |
+| next release | `windarr.util.ApiError` for the client's error answers (a plain `RuntimeError` still counts as one) |
 
 Only what this page describes is part of the interface: the methods and attributes below, and
-from windarr itself `windarr.util.Outage` and `windarr.util.client_at`. Anything else in windarr
-can change between versions.
+from windarr itself `windarr.util.Outage`, `windarr.util.ApiError` and `windarr.util.client_at`.
+Anything else in windarr can change between versions.
 
 ## Packaging and setup
 
@@ -94,8 +95,11 @@ downloads comes from their queues. An adapter adds the extras only the client ca
 - **The client can't be reached:** raise `windarr.util.Outage("...")`. windarr then goes on
   without that adapter's extras for the run, or skips a user whose space it can't measure without
   them. A long outage gets its own push.
-- **Anything else that raises** is an error like any other: the run stops and you get a push.
-  Return empty results rather than raising for "nothing there".
+- **The client answers with an error:** raise `windarr.util.ApiError("...")` (a `RuntimeError`).
+  windarr skips that action for the run, logs it, and tries again later. A plain `RuntimeError`
+  from an installed adapter counts as this too, as it always has.
+- **Anything else that raises** is a bug: the run stops and you get a push. Return empty
+  results rather than raising for "nothing there".
 
 ### Required for every adapter
 

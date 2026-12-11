@@ -197,6 +197,7 @@ def iso(ts):
 
 
 results = []
+ApiErr = RuntimeError                 # (set per version below: what it raises for an app's error answer)
 
 
 def check(version, test, cond, detail=""):
@@ -222,7 +223,7 @@ def t_cleanup(aw, ver):
 
         def shist(p, b, f):
             if sonarr_err:
-                raise RuntimeError("Sonarr GET /history: HTTP 500")
+                raise ApiErr("Sonarr GET /history: HTTP 500")
             return {"records": sonarr_hist or []}
         A = apis(aw, sonarr={("GET", "/history"): shist,
                              ("GET", "/episode"): [{"id": 101, "hasFile": bool(ep_file), "monitored": ep_mon,
@@ -408,7 +409,7 @@ def t_lookup_and_media(aw, ver):
           err is None and res == "" and d.get("_lookup_ok") and not d.get("_lookup_error"), f"err={err} d={d}")
 
     def boom(p, b, f):
-        raise RuntimeError("Sonarr GET /history: HTTP 500")
+        raise ApiErr("Sonarr GET /history: HTTP 500")
     A = apis(aw, sonarr={("GET", "/history"): boom})
     d = {"queue": [], "rqueue": [], "movies": [], "series": []}
     res, err, _ = run_quiet(aw.waiting_grab, A, d, "F" * 40)
@@ -526,9 +527,9 @@ def _t_setup(aw, ver):
     # Seerr answering with an error isn't "user missing" (the check raises: last result stands); a 404 is
     cfg.update(hard=True, path="/Volumes/Alice/Downloads", search_off=True)
     st = {}
-    A["seerr"].routes[("GET", "/user/3")] = err500 = lambda p, b, f: (_ for _ in ()).throw(RuntimeError("HTTP 500"))
+    A["seerr"].routes[("GET", "/user/3")] = err500 = lambda p, b, f: (_ for _ in ()).throw(ApiErr("HTTP 500"))
     probs, err, _ = run_check(st)
-    A["seerr"].routes[("GET", "/user/3")] = lambda p, b, f: (_ for _ in ()).throw(RuntimeError("Seerr: HTTP 404"))
+    A["seerr"].routes[("GET", "/user/3")] = lambda p, b, f: (_ for _ in ()).throw(ApiErr("Seerr: HTTP 404"))
     probs404, err404, _ = run_check(st)
     A["seerr"].routes[("GET", "/user/3")] = {"jellyfinUsername": "alice"}
     check(ver, "setup: a Seerr error is no problem found (the check fails), a 404 is one",
@@ -580,7 +581,7 @@ def _t_setup(aw, ver):
         aw.make_apis = lambda: A
 
         def broken(*a):
-            raise RuntimeError("Seerr: HTTP 500")
+            raise ApiErr("Seerr: HTTP 500")
 
         def reached(*a):
             raise LookupError("gather reached")
@@ -2492,7 +2493,7 @@ def t_window(aw, ver):
         # a young one is left alone (no blocklist, no removal, no search)
         def err(code):
             def h(p, b, f):
-                raise RuntimeError(f"Sonarr call: HTTP {code}")
+                raise ApiErr(f"Sonarr call: HTTP {code}")
             return h
         on = {"autoRedownloadFailed": True, "autoRedownloadFailedFromInteractiveSearch": True}
         for i, (case, conf, failed, young, src, mon, want, age) in enumerate((
@@ -2536,7 +2537,7 @@ def t_window(aw, ver):
         vol, d, st = window_setup(aw, ver, "w5", 8.0e9, [], [], [(101, 1, True), (102, 2, True)])
 
         def boom(p, b, f):
-            raise RuntimeError("Sonarr POST /command: HTTP 503")
+            raise ApiErr("Sonarr POST /command: HTTP 503")
         A = apis(aw, sonarr={("PUT", "/episode/monitor"): None, ("POST", "/command"): boom})
         cfg = {"volume": vol, "jellyfin_user": "alice", "seerr_id": 3}
         _, err, out = run_quiet(aw.window, A, d, st, False, "alice", cfg, set(), [], None)
@@ -2572,7 +2573,7 @@ def t_jf(aw, ver):
     def items(uid):
         def h(p, b, f):
             if uid == "old":
-                raise RuntimeError("Jellyfin GET /Users/old/Items: HTTP 404")
+                raise ApiErr("Jellyfin GET /Users/old/Items: HTTP 404")
             return {"Items": [{"Path": "/Volumes/Alice/Series/S/e1.mkv"}]}
         return h
     A = apis(aw, sonarr={("GET", "/series"): [], ("GET", "/tag"): [{"label": "alice", "id": 1}],
@@ -2600,12 +2601,12 @@ def t_review10(aw, ver):
     def put(p, b, f):
         ids = b["episodeIds"]
         if ids == [3]:
-            raise RuntimeError("sonarr PUT /episode/monitor: HTTP 500 b'database is locked'")
+            raise ApiErr("sonarr PUT /episode/monitor: HTTP 500 b'database is locked'")
         if len(ids) == 1 and ids[0] not in exist:
-            raise RuntimeError("sonarr PUT /episode/monitor: HTTP 404 b''")
+            raise ApiErr("sonarr PUT /episode/monitor: HTTP 404 b''")
         monitored.update(i for i in ids if i in exist and i != 3)
         if any(i not in exist or i == 3 for i in ids):
-            raise RuntimeError("sonarr PUT /episode/monitor: HTTP 500 b'Expected query to return 3 rows'")
+            raise ApiErr("sonarr PUT /episode/monitor: HTTP 500 b'Expected query to return 3 rows'")
     A = apis(aw, sonarr={("PUT", "/episode/monitor"): put})
     retry, err, _ = run_quiet(aw.remonitor, A["sonarr"], [1, 2, 9])
     retry2, err2, _ = run_quiet(aw.remonitor, A["sonarr"], [2, 3])
@@ -2714,7 +2715,7 @@ def t_review11(aw, ver):
     def resume(start_404):
         def start(p, b, f):
             if start_404:
-                raise RuntimeError("qbit POST /torrents/start: HTTP 404 b''")
+                raise ApiErr("qbit POST /torrents/start: HTTP 404 b''")
         A = apis(aw, qbit={("POST", "/torrents/start"): start, ("POST", "/torrents/resume"): None})
         _, err, _ = run_quiet(A["clients"]["QBittorrent"].resume, "ABC")
         return err, [c[1] for c in A["qbit"].calls]
@@ -2722,7 +2723,7 @@ def t_review11(aw, ver):
     e4, c4 = resume(True)
 
     def forbidden(p, b, f):
-        raise RuntimeError("qbit POST /torrents/start: HTTP 403 b'Forbidden'")
+        raise ApiErr("qbit POST /torrents/start: HTTP 403 b'Forbidden'")
     A = apis(aw, qbit={("POST", "/torrents/start"): forbidden})
     t = {"hash": "H1", "state": "error", "content_path": "/Volumes/Alice/Downloads/x", "category": "tv",
          "amount_left": 1e9, "name": "x"}
@@ -2739,9 +2740,9 @@ def t_review11(aw, ver):
     def put(p, b, f):
         ids = b["episodeIds"]
         if len(ids) == 1 and ids[0] not in exist:
-            raise RuntimeError("sonarr PUT /episode/monitor: HTTP 404 b''")
+            raise ApiErr("sonarr PUT /episode/monitor: HTTP 404 b''")
         if any(i not in exist for i in ids):
-            raise RuntimeError("sonarr PUT /episode/monitor: HTTP 500 b'Expected query to return 3 rows'")
+            raise ApiErr("sonarr PUT /episode/monitor: HTTP 500 b'Expected query to return 3 rows'")
     A = apis(aw, sonarr={("PUT", "/episode/monitor"): put})
     st = {"deferred": [1, 9], "paused_upgrades": [2], "fp": "x"}
     _, err, out = run_quiet(aw.release, A, st, False)
@@ -3380,7 +3381,7 @@ def t_bad(aw, ver):
 
         def tfiles(p, b, f):
             if files_fail:
-                raise RuntimeError("qBittorrent GET /torrents/files: HTTP 500")
+                raise ApiErr("qBittorrent GET /torrents/files: HTTP 500")
             return files[p["hash"].upper()]
         sonarr = {("DELETE", f"/queue/{q['id']}"): None for q in queue}
         sonarr.update({("POST", "/history/failed/77"): None,
@@ -3535,7 +3536,7 @@ def t_bad(aw, ver):
         A, d, st = env([tor(1), tor(2)], {H(1): exe, H(2): exe}, [sq(1, 1, 101), sq(2, 2, 102)])
 
         def gone(p, b, f):
-            raise RuntimeError("Sonarr DELETE /queue/1: HTTP 404")
+            raise ApiErr("Sonarr DELETE /queue/1: HTTP 404")
         A["sonarr"].routes[("DELETE", "/queue/1")] = gone
         res, err, out, dels = run(A, d, st)
         check(ver, "bad torrents: a removal that fails is logged and retried next run; the others still go",
@@ -4189,7 +4190,7 @@ def t_general_review(aw, ver):
     # a torrent list answered with an error: no torrents this run, nothing raised
     class Bad:
         def torrents(self):
-            raise RuntimeError("Transmission torrent-get: 'some error'")
+            raise ApiErr("Transmission torrent-get: 'some error'")
     t, err, _ = run_quiet(aw.torrents, {"torrent": Bad()}, {})
     check(ver, "general review: a torrent client answering with an error is skipped for the run", err is None and t is None,
           f"err={err!r} t={t}")
@@ -4553,6 +4554,46 @@ def t_blocked_imports(aw, ver):
           err is None and st["blocked_since"] == {}, f"st={st}")
 
 
+def t_api_errors(aw, ver):
+    """App error answers are util.ApiError: the handlers around app calls take those (and outages)
+    only, so a bug surfaces; a plugin adapter's plain RuntimeError still counts as an error answer."""
+    if not hasattr(aw, "ApiError") or not hasattr(aw, "guard"):
+        return check(ver, "api errors: handlers take app error answers only", False, "not in this version")
+    # a bug in a grab (here: a plain RuntimeError, as Python raises for one) isn't taken for a failed grab
+    def buggy(p, b, f):
+        raise RuntimeError("dictionary changed size during iteration")
+    A = apis(aw, sonarr={("POST", "/release"): buggy})
+    _, err, out = run_quiet(aw.grab_pack, A["sonarr"], {}, False, "alice", "10:1", 10,
+                            {"guid": "g", "indexerId": 1, "title": "P"}, {}, "grabbing P")
+    check(ver, "api errors: a bug in a pack grab surfaces (alerted), not 'retrying in an hour'",
+          type(err) is RuntimeError and "retrying" not in out, f"err={err!r}\n{out}")
+    # an app's error answer still is
+    def answer(p, b, f):
+        raise aw.ApiError("Sonarr POST /release: HTTP 500")
+    A = apis(aw, sonarr={("POST", "/release"): answer})
+    ok, err, out = run_quiet(aw.grab_pack, A["sonarr"], {}, False, "alice", "10:1", 10,
+                             {"guid": "g", "indexerId": 1, "title": "P"}, {}, "grabbing P")
+    check(ver, "api errors: an app's error answer in a pack grab is logged and retried",
+          err is None and ok is False and "retrying in an hour" in out, f"err={err!r} ok={ok}\n{out}")
+
+    # a plugin adapter: its plain RuntimeError is an error answer, as it always was; other errors aren't
+    class Plug:
+        kind, name, partial_suffix = "torrent", "Plug", ""
+
+        def torrents(self):
+            raise RuntimeError("Plug: the client said no")
+
+        def files(self, h):
+            raise NotImplementedError
+
+    p = aw.guard(Plug())
+    t, err, _ = run_quiet(aw.torrents, {"torrent": p}, {})
+    _, err2, _ = run_quiet(p.files, "x")
+    check(ver, "api errors: a plugin's plain RuntimeError counts as an error answer; a bug in it doesn't",
+          err is None and t is None and isinstance(err2, NotImplementedError) and isinstance(p, Plug),
+          f"err={err!r} t={t} err2={err2!r}")
+
+
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
 
 # ------------------------------------------------------------------ ahead_hours (2026-12-08)
@@ -4681,10 +4722,11 @@ def t_ahead_hours(aw, ver):
             setattr(aw, k, v)
 
 
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review, t_left_requests, t_blocked_imports)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review, t_left_requests, t_blocked_imports, t_api_errors)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")
+        ApiErr = getattr(aw, "ApiError", RuntimeError)
         aw.real_make_apis = aw.make_apis
         aw.real_load_state, aw.real_save_state = aw.load_state, aw.save_state
         aw.make_apis = aw.save_state = aw.load_state = forbid

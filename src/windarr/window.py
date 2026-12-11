@@ -289,7 +289,7 @@ def grab_pack(S, packs, dry, label, key, sid, r, pk, msg):
         return True
     try:
         S.call("POST", "/release", body={"guid": r["guid"], "indexerId": r["indexerId"]})
-    except RuntimeError as e:
+    except util.ApiError as e:
         util.log(f"{label}: grabbing that pack failed, retrying in an hour: {str(e)[:120]}", dry)
         packs[key] = {"ts": time.time() - settings.PACK_RETRY + 3600, "pinged": pk.get("pinged"),
                       "result": "grab failed"}
@@ -338,7 +338,7 @@ def whole_grab(A, st, dry, label, ctx):
         rec["tried"] = now
         try:
             _, ok = lookup_packs(S, sid, u["n"])
-        except (RuntimeError, util.Outage) as e:
+        except (util.ApiError, util.Outage) as e:
             util.log(f"{label}: season pack lookup for {title} S{u['n']} failed, trying again in "
                 f"{settings.WHOLE_GRAB_RETRY // 3600} hours: {str(e)[:120]}", dry)
             return True
@@ -452,7 +452,7 @@ def season_packs(A, st, dry, label, ctx):
         retry_soon = {"ts": now - settings.PACK_RETRY + 3600, "pinged": pk.get("pinged")}
         try:
             rel, ok = lookup_packs(S, sid, n)
-        except (RuntimeError, util.Outage) as e:      # a 15-min timeout is a slow search, not an outage
+        except (util.ApiError, util.Outage) as e:      # a 15-min timeout is a slow search, not an outage
             util.log(f"{label}: season pack lookup for {title} S{n} failed, retrying in an hour: {str(e)[:120]}", dry)
             packs[key] = dict(retry_soon, result="lookup failed")
             return
