@@ -401,15 +401,24 @@ Rolling back is possible (see the end), so do the steps in this order:
    - Each folder is an instance's data folder: its `config.xml` gives the port and API key. The
      instances must be running on this machine.
    - The user's titles are the ones stored in their space, which it reads from windarr's config
-     (`--config FILE` for another file, `--volume PATH` instead). windarr's state file is read
-     and updated too (`--state FILE` for another one): the user's followed and dropped shows go
-     with them, and episodes windarr had held back are monitored again.
-   - A title is only removed from the old instance once the new one shows the same files and
-     the same monitoring. One that doesn't match, or that has a download in the old instance's
-     queue, stays where it is and is listed. Fix what it says, or wait for the download, and run
-     the same command again: it picks up where it stopped.
+     (`--config FILE` for another file, `--volume PATH` instead).
+   - Monitoring ends up the same in the new instance as it was in the old one. Nothing is
+     searched, and a title stays unmonitored in the new instance until it has been checked.
+   - windarr's state file is read and updated (`--state FILE` for another one): the user's
+     followed and dropped shows, and the episodes windarr was holding back for them, go to their
+     part of the state. Those episodes stay unmonitored, and windarr keeps holding them.
+   - A title is only removed from the old instance once the new one has files for the same
+     episodes and the same monitoring. One that doesn't match, or that has a download in the old
+     instance's queue, stays where it is and is listed, with what to do about it. Then run the
+     same command again: it picks up where it stopped, also after an interruption.
    - It needs a root folder for the user's space and quality profiles with the same names in the
-     new instance, and says which are missing before it changes anything.
+     new instance, and says which are missing before it changes anything. It warns when a profile
+     of the same name is set up differently, and when the old instance has import lists that
+     could add a moved title back there.
+
+   Go on to the next steps only when the script has ended with "nothing left" for every user who
+   moves out. `windarr --migrate-state` in step 7 drops whatever records of theirs are still
+   waiting for a title to move.
 5. **Set up Seerr.** If you're on stock Seerr, switch to SeerrNG first: install it and bring your
    Seerr data over with its migration tool (see SeerrNG's own docs), keeping the old Seerr folder
    as it is. Then set it up as in [Set up the other apps](#set-up-the-other-apps): add the new
