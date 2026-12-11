@@ -92,8 +92,9 @@ def user_state(st, label):
 
 
 def legacy_keys(st):
-    """The per-user records a 0.6 state file holds at its top level (one shared Sonarr/Radarr): a run
-    refuses to start until --migrate-state gives them to the user who keeps those instances."""
+    """The per-user records a 0.6 state file holds at its top level (one shared Sonarr/Radarr): with
+    several users, a run refuses to start until --migrate-state gives them to the user who keeps
+    those instances; with one, a run gives them to that user by itself (cli.state_problems)."""
     return sorted(k for k in USER_KEYS if k in st)
 
 

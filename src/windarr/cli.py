@@ -147,7 +147,8 @@ See config.example.toml. Sonarr/Radarr addresses and the API keys come from Seer
   windarr --dry-run  show the windows and what it would do; changes nothing
   windarr --release  re-monitor everything it deferred, then forget it
   windarr --undrop TITLE  stop treating a show as dropped; want its deleted episodes again
-  windarr --migrate-state USER  once, from 0.6: the state's records of the shared instances go to USER
+  windarr --migrate-state USER  once, from 0.6 to several users: the state's records of the shared
+                                instances go to USER (with one user, a run does it by itself)
   windarr --migrate-state NEW --from OLD  a renamed user's records go from OLD to NEW
   windarr --forget-user OLD  drop the records of a user removed from the config (--release before that)
 Series tagged "no-window" in Sonarr are left alone.
@@ -358,9 +359,28 @@ def blame(e, label):
 def state_problems(st, dry):
     """What in the state stops a run: 0.6's records of one shared Sonarr/Radarr (--migrate-state), and
     records of users the config no longer has (renamed: --migrate-state --from; removed: --forget-user).
-    Whose they are is for the user to say. A dry run goes on without them, with a warning."""
+    Whose they are is for the user to say. With exactly one user in the config, 0.6's records can only
+    be theirs: a run gives them to that user by itself (migrate_state, its copy of the state first),
+    and goes on; only its refusal stops the run. A dry run goes on without them, with a warning."""
     problems = {}
     legacy = state.legacy_keys(st)
+    if legacy and len(settings.USERS) == 1:
+        label = next(iter(settings.USERS))
+        if dry:
+            util.log(f"the state file holds windarr 0.6's records of one shared Sonarr/Radarr: with one user in the "
+                     f"config, a real run gives them to {label} by itself (as windarr --migrate-state {label})", dry)
+            legacy = []
+        else:
+            try:
+                migrate_state(st, label, dry)
+                util.log(f"(done by itself, as windarr --migrate-state {label}: {label} is the config's one user)")
+                legacy = []
+            except Refused as e:
+                problems["state:legacy"] = (
+                    f"the state file holds the records of one shared Sonarr/Radarr (windarr 0.6), and giving them to "
+                    f"{label}, the config's one user, was refused ({e}): sort that out, then run windarr "
+                    f"--migrate-state {label}")
+                legacy = []
     if legacy:
         problems["state:legacy"] = (
             f"the state file holds the records of one shared Sonarr/Radarr (windarr 0.6: {', '.join(legacy[:3])}, "
@@ -678,7 +698,8 @@ def main():
     ap.add_argument("--undrop", metavar="TITLE", help="stop treating a show as dropped (deleted unwatched); "
                     "re-monitor its deleted episodes")
     ap.add_argument("--migrate-state", metavar="USER", help="once, after moving from windarr 0.6 (one shared "
-                    "Sonarr/Radarr): give the state's records of those instances to USER, who keeps them")
+                    "Sonarr/Radarr) to several users: give the state's records of those instances to USER, who "
+                    "keeps them (with one user, a run does it by itself)")
     ap.add_argument("--from", dest="from_user", metavar="OLD", help="with --migrate-state NEW: a renamed user's "
                     "records go from OLD to NEW")
     ap.add_argument("--forget-user", metavar="OLD", help="drop the records of a user the config no longer has "

@@ -383,6 +383,9 @@ Then run `windarr --dry-run` and read what it would do.
 
 ## Migrating from 0.6
 
+**With one user** there is nothing to do: upgrade, and the next run moves windarr's records to
+that user by itself (it keeps a copy of the state as `state.json.before-migrate`).
+
 Up to 0.6, several users shared one Sonarr and one Radarr, and windarr worked out who owned what
 from tags, root folders and Seerr requests. In 0.7 each user has their own instances. This moves
 the users who share the old instances to new ones of their own. One user keeps the old instances.

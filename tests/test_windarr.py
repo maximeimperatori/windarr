@@ -5049,6 +5049,45 @@ def _t_instances(aw, ver, now, old):
           and "nothing to migrate" in outs[1][2] and outs[2][0] == 1 and "dave" in outs[2][2],
           f"store={store} outs={outs}")
 
+    # with exactly one user in the config, 0.6's records can only be theirs: a scheduled run gives them
+    # to that user by itself (a copy of the state first), runs on and pushes nothing; the next run finds
+    # nothing to migrate. A dry run changes nothing and says it would; a refusal still stops the run
+    # (state:legacy, with its reason), and so does a 0.6 state with two users or more
+    legacy1 = {"deferred": [1, 2], "searched": {"1": now}, "dropped": {"5": {"user": "alice", "title": "A"}}}
+    sent = []
+    aw.notify = lambda title, body, urgent=False: sent.append(title) or True
+    try:
+        with only_users(aw, "alice"):
+            _, st1, rc1, o1 = whole_run(st=json.loads(json.dumps(legacy1)), main="job")
+            copy_path = aw.STATE_PATH + ".before-migrate"
+            copy1 = json.load(open(copy_path)) if os.path.exists(copy_path) else None
+            pushed1 = list(sent)
+            _, st2, rc2, o2 = whole_run(st=st1, main="job")
+            _, st_dry, e_dry1, o_dry = whole_run(st=json.loads(json.dumps(legacy1)), dry=True)
+            aw.make_apis = reached
+            refused_st = dict(json.loads(json.dumps(legacy1)), users={"alice": {"deferred": [7]}})
+            _, e_ref, _ = run_quiet(aw.run, plain(), refused_st)
+    finally:
+        aw.notify = lambda title, body, urgent=False: None
+    st_two = json.loads(json.dumps(legacy1))
+    _, e_two, _ = run_quiet(aw.run, plain(), st_two)
+    check(ver, "instances: one user and a 0.6 state: a scheduled run gives the records to that user by itself (a copy "
+               "first), runs on, pushes nothing; the next run finds nothing to migrate",
+          rc1 == 0 and not pushed1 and not aw.legacy_keys(st1) and "alice" in st1.get("users", {})
+          and copy1 == legacy1 and "moved to alice's part of the state: deferred, dropped, searched" in o1
+          and "done by itself" in o1 and "setup problem" not in o1
+          and rc2 == 0 and "done by itself" not in o2, f"rc1={rc1} pushed={pushed1} st1={st1}\n{o1}\n{o2}")
+    check(ver, "instances: one user and a 0.6 state: a dry run changes nothing and says a real run would migrate",
+          e_dry1 is None and {k: st_dry.get(k) for k in legacy1} == legacy1
+          and "a real run gives them to alice by itself" in o_dry and "moved to alice" not in o_dry,
+          f"{e_dry1!r} {st_dry}\n{o_dry}")
+    check(ver, "instances: one user, a migration refused: the run still stops on state:legacy with the reason; two "
+               "users: it stops as before",
+          isinstance(e_ref, aw.SetupProblem) and e_ref.sig == "setup: state:legacy"
+          and "already has deferred" in str(e_ref) and refused_st.get("deferred") == [1, 2]
+          and isinstance(e_two, aw.SetupProblem) and e_two.sig == "setup: state:legacy" and st_two == legacy1,
+          f"{e_ref!r} {e_two!r}")
+
 
     # C3: a non-admin's request that reached another user's instance: one push, not again; the memory
     # forgets it once it's gone. An admin's, one in the requester's own instance, one with no
