@@ -11,9 +11,10 @@ STATE_PATH = os.path.join(settings.HOME, ".local/state/windarr/state.json")
 LOST = None    # (where an unreadable state file was moved, why): set by load_state, said by main()
 
 
-def load_state():
+def load_state(dry=False):
     """The state, None without one. One that can't be read (cut short by a power cut, say) is
-    moved aside (LOST), and windarr starts afresh rather than failing every run."""
+    moved aside (LOST: (where, why)), and windarr starts afresh rather than failing every run. A
+    dry run leaves it where it is (LOST: (None, why)): the next real run deals with it."""
     global LOST
     try:
         with open(STATE_PATH) as f:
@@ -24,9 +25,13 @@ def load_state():
     except FileNotFoundError:
         return None
     except (ValueError, UnicodeDecodeError) as e:
+        why = f"{type(e).__name__}: {str(e)[:100]}"
+        if dry:
+            LOST = (None, why)
+            return None
         aside = f"{STATE_PATH}.unreadable-{int(time.time())}"
         os.replace(STATE_PATH, aside)
-        LOST = (aside, f"{type(e).__name__}: {str(e)[:100]}")
+        LOST = (aside, why)
         return None
 
 

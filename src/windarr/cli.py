@@ -286,26 +286,28 @@ def run(args, st):
     # movie release lookups and season packs (slow lookups) after every user's window, so none waits
     # on another's lookup. API errors are logged and retried later; for season packs an outage goes
     # to main()'s outage handling
-    def late(fn, *a):                  # (an outage here doesn't hide an earlier real error, nor escape over it)
+    def late(what, fn, *a):            # (an outage here doesn't hide an earlier real error, nor escape over it)
         nonlocal failure
         try:
             fn(*a)
-        except RuntimeError as e:
-            util.log(f"{fn.__name__} failed, trying again later: {str(e)[:150]}", args.dry_run)
+        except RuntimeError as e:      # an app's error answer: logged, tried again later
+            if isinstance(e, (NotImplementedError, RecursionError)):
+                failure = failure if failure is not None and not isinstance(failure, util.Outage) else e
+                return                 # (a bug, not an answer: alerted)
+            util.log(f"{what} failed, trying again later: {str(e)[:150]}", args.dry_run)
         except Exception as e:
             if failure is None or (isinstance(failure, util.Outage) and not isinstance(e, util.Outage)):
                 failure = e
-    late(window.movie_lookups, A, st, args.dry_run, lookup_jobs)
+    late("movie release lookups", window.movie_lookups, A, st, args.dry_run, lookup_jobs)
     for label, ctx in pack_jobs:
-        late(window.season_packs, A, st, args.dry_run, label, ctx)
+        late(f"{label}: season pack step", window.season_packs, A, st, args.dry_run, label, ctx)
 
     # a pack grabbed but not yet linked to its download: look again soon (full run next time), for
     # the first two hours (season_packs gives up on one after an hour); one for a series gone from
     # Sonarr is forgotten
     packs, sids, now = st.get("packs", {}), {s["id"] for s in d["series"]}, time.time()
-    for k in [k for k, pk in packs.items() if pk.get("result") == "grabbed" and not pk.get("dl")
-              and pk.get("sid") is not None and pk["sid"] not in sids]:
-        packs.pop(k)
+    for k in [k for k in packs if k.split(":")[0].isdigit() and int(k.split(":")[0]) not in sids]:
+        packs.pop(k)                   # (any record of a series gone from Sonarr)
     again |= any(pk.get("result") == "grabbed" and not pk.get("dl") and now - (pk.get("ts") or 0) < 7200
                  for pk in packs.values())
     # a young ghost's import or removal waits until it's GHOST_MIN_AGE old, and nothing in the
@@ -413,17 +415,32 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | (0 if manual else fcntl.LOCK_NB))
     except BlockingIOError:
         return 0
-    st = state.load_state() or {}
+    st = state.load_state(args.dry_run) or {}
+    if state.LOST:                     # unreadable: moved aside, starting afresh. Remembered in the new state
+        where, why = state.LOST        # at once, so it's pushed even if this run stops before that
+        if where is None:
+            util.log(f"the state file can't be read ({why}); a real run moves it aside and starts afresh")
+        else:
+            st["state_lost"] = {"where": where, "why": why}
+            util.log(f"the state file couldn't be read ({why}): moved to {where}, starting afresh")
+            state.save_state(st)
     before = json.dumps(st, sort_keys=True)
-    lost = state.LOST                  # (a state file that couldn't be read: moved aside, starting afresh)
     rc = 0
     by_hand = manual or sys.stdout.isatty()   # (said, not pushed: the scheduled job still alerts it once)
     util.UNSENT.clear()
 
+    # SIGTERM, and by hand Ctrl-C or a closed terminal: what the run did gets saved. Ctrl-C and a closed
+    # terminal set to be ignored (nohup, a background job) stay ignored; after the first signal, the
+    # rest are ignored. The handlers are put back once the state is saved
+    stops = [signal.SIGTERM] + [sig for sig in [signal.SIGINT] + ([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])
+                                if signal.getsignal(sig) is not signal.SIG_IGN]
+    before_handlers = {sig: signal.getsignal(sig) for sig in stops}
+
     def stop(signum, frame):
+        for sig in stops:
+            signal.signal(sig, signal.SIG_IGN)
         raise Stopped(signum)
-    stops = [signal.SIGTERM, signal.SIGINT] + ([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])
-    for sig in stops:                  # (Ctrl-C or a closed terminal by hand too: what was done gets saved)
+    for sig in stops:
         signal.signal(sig, stop)
     try:
         try:
@@ -431,13 +448,13 @@ def main():
             util.NOTIFIERS, notifier_problems = notifiers.build(settings.NOTIFIER_OPTIONS)
             util.PUSHES_ON = bool(util.NOTIFIERS or notifier_problems)
             notifiers.report(st, notifier_problems, args.dry_run)
-            if lost:
-                msg = (f"the state file couldn't be read ({lost[1]}), so windarr started afresh; it's kept at "
-                       f"{lost[0]}. Episodes windarr had unmonitored are no longer remembered: check Sonarr "
-                       f"for shows missing their next episodes.")
-                util.log(msg)
-                if not args.dry_run:
-                    alert("windarr: its state file was unreadable", msg)
+            lost = st.get("state_lost")
+            if lost and not args.dry_run:
+                msg = (f"the state file couldn't be read ({lost['why']}), so windarr started afresh; it's kept "
+                       f"at {lost['where']}. Episodes windarr had unmonitored are no longer remembered: check "
+                       f"Sonarr for shows missing their next episodes.")
+                alert("windarr: its state file was unreadable", msg)
+                st.pop("state_lost")       # (once pushed)
             run(args, st)
             if st.get("last_error") or st.get("outage_alerted"):
                 util.log("recovered")
@@ -456,8 +473,8 @@ def main():
             elif time.time() - st["outage_since"] > settings.OUTAGE_ALERT_AFTER and not st.get("outage_alerted"):
                 msg = f"{e} (for over {settings.OUTAGE_ALERT_AFTER // 60} minutes)"
                 util.log(msg)
-                st["outage_alerted"] = True
                 rc = alert("windarr: an app can't be reached", msg)
+                st["outage_alerted"] = True     # (after the push: a stop during it leaves it to the next run)
         except settings.ConfigError as e:
             if by_hand:                         # by hand: always said; the scheduled job still alerts it once
                 print(f"config problem, nothing done: {e}")
@@ -466,12 +483,12 @@ def main():
             if st.get("last_error") != sig:          # alert once per distinct problem
                 msg = f"config problem, windarr does nothing until it's fixed: {e}"
                 util.log(msg)
-                st["last_error"] = sig
                 # its notifiers come from the config: ntfy, if a topic is known without it (else exit 1:
                 # notify-on-fail's push)
                 url = os.environ.get("NTFY_URL") or settings.notify_on_fail_url()
                 util.NOTIFIERS = [notifiers.ntfy.Ntfy(url)] if url else []
                 rc = alert("windarr: config problem", msg)
+                st["last_error"] = sig
         except Exception as e:
             if args.dry_run:
                 if isinstance(e, util.SetupProblem):     # (e.g. from make_apis, before run()'s own check)
@@ -498,8 +515,8 @@ def main():
                 rc = 1
             elif st.get("last_error") != sig:        # alert once per distinct error
                 util.log(msg)
-                st["last_error"] = sig
                 rc = alert("windarr: setup problem" if isinstance(e, util.SetupProblem) else "windarr failed", msg)
+                st["last_error"] = sig
     except Stopped as e:               # (also one that came while an error above was being handled)
         signum = e.args[0] if e.args else signal.SIGTERM
         util.log(f"stopped ({signal.Signals(signum).name}): saving what this run did so far")
@@ -513,4 +530,6 @@ def main():
         rc = 1
     if not args.dry_run and json.dumps(st, sort_keys=True) != before:
         state.save_state(st)
+    for sig, h in before_handlers.items():
+        signal.signal(sig, h if h is not None else signal.SIG_DFL)
     return rc

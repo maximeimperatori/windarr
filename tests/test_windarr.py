@@ -597,7 +597,7 @@ def _t_setup(aw, ver):
     # the whole path: run() stops before changing anything, main() alerts once per distinct set
     store, lines = {}, []
     aw.STATE_PATH = os.path.join(WORK, ver + "-state", "state.json")
-    aw.load_state, aw.save_state = (lambda: json.loads(json.dumps(store))), (lambda st: store.update(st) or None)
+    aw.load_state, aw.save_state = (lambda *a: json.loads(json.dumps(store))), (lambda st: store.update(st) or None)
     real_run, real_argv = aw.run, sys.argv
     sys.argv = ["windarr"]
     seq = [{"sonarr:hardlinks": "Sonarr: hardlinks off"}, {"sonarr:hardlinks": "Sonarr: hardlinks off"},
@@ -1138,7 +1138,7 @@ def t_review5(aw, ver):
         # a config problem alerts once (not every run), and "recovered" once it's fixed
         store, lines, rcs = {}, [], []
         aw.STATE_PATH = os.path.join(WORK, ver + "-r5state", "state.json")
-        aw.load_state, aw.save_state = (lambda: json.loads(json.dumps(store))), (lambda st: store.update(st) or None)
+        aw.load_state, aw.save_state = (lambda *a: json.loads(json.dumps(store))), (lambda st: store.update(st) or None)
         real_argv = sys.argv
         sys.argv = ["windarr"]
         try:
@@ -1245,7 +1245,7 @@ def t_review6(aw, ver):
         # it leaves an ongoing outage's state alone
         store = {"outage_since": time.time() - 3600, "outage_alerted": True}
         aw.STATE_PATH = os.path.join(WORK, ver + "-r6state", "state.json")
-        aw.load_state, aw.save_state = (lambda: json.loads(json.dumps(store))), (lambda st: store.update(st) or None)
+        aw.load_state, aw.save_state = (lambda *a: json.loads(json.dumps(store))), (lambda st: store.update(st) or None)
 
         def broken(p):
             raise aw.ConfigError("config.toml: [users.a]: unknown key(s) magin_gb")
@@ -1301,7 +1301,7 @@ def t_review6(aw, ver):
           len(set(probs)) == 3 and all(str(x).startswith("setup: seerr:") for x in probs), f"{probs}")
     saved = {k: getattr(aw, k) for k in ("STATE_PATH", "load_state", "save_state", "run", "load_config")}
     aw.STATE_PATH = os.path.join(WORK, ver + "-r7state", "state.json")
-    aw.load_state, aw.save_state = (lambda: {}), (lambda st: None)
+    aw.load_state, aw.save_state = (lambda *a: {}), (lambda st: None)
     aw.load_config = lambda p: None
 
     def setup_problem(args, st):
@@ -2352,7 +2352,7 @@ def t_notifiers(aw, ver):
     names = ("STATE_PATH", "load_state", "save_state", "run", "notify", "load_config", "NOTIFIERS", "PUSHES_ON")
     saved = {k: getattr(aw, k) for k in names}
     aw.STATE_PATH = os.path.join(WORK, ver + "-nstate", "state.json")
-    aw.load_state, aw.save_state = (lambda: json.loads(json.dumps(store))), (lambda st: store.update(st) or None)
+    aw.load_state, aw.save_state = (lambda *a: json.loads(json.dumps(store))), (lambda st: store.update(st) or None)
     aw.load_config = lambda p: None
     real_argv = sys.argv
     sys.argv = ["windarr"]
@@ -2376,7 +2376,7 @@ def t_notifiers(aw, ver):
     pushes.clear()
     saved = {k: getattr(aw, k) for k in names}
     aw.STATE_PATH = os.path.join(WORK, ver + "-nstate2", "state.json")
-    aw.load_state, aw.save_state = (lambda: json.loads(json.dumps(store))), (lambda st: store.update(st) or None)
+    aw.load_state, aw.save_state = (lambda *a: json.loads(json.dumps(store))), (lambda st: store.update(st) or None)
     aw.load_config = lambda p: None
     aw.notify = lambda title, body, urgent=False: pushes.append(title) or True
     real_argv = sys.argv
@@ -2914,7 +2914,7 @@ def t_sigterm(aw, ver):
         os.kill(os.getpid(), signal.SIGTERM)
         st["after"] = True                # never reached
     aw.STATE_PATH = os.path.join(WORK, ver + "-term", "state.json")
-    aw.load_state, aw.save_state = (lambda: {}), (lambda st: store.update(st))
+    aw.load_state, aw.save_state = (lambda *a: {}), (lambda st: store.update(st))
     aw.load_config, aw.run = (lambda p: None), run
     real_argv, real_term = sys.argv, signal.getsignal(signal.SIGTERM)
     try:
@@ -2934,7 +2934,7 @@ def t_sigterm(aw, ver):
     names = ("STATE_PATH", "load_state", "save_state", "load_config", "run", "make_apis", "check_setup")
     saved = {k: getattr(aw, k) for k in names}
     aw.STATE_PATH = os.path.join(WORK, ver + "-byhand", "state.json")
-    aw.load_state, aw.save_state, aw.load_config = (lambda: {}), (lambda st: None), (lambda p: None)
+    aw.load_state, aw.save_state, aw.load_config = (lambda *a: {}), (lambda st: None), (lambda p: None)
     results = []
 
     def down(args, st):
@@ -4195,6 +4195,149 @@ def t_general_review(aw, ver):
           f"err={err!r} t={t}")
 
 
+def t_final_review(aw, ver):
+    """Fixes from the final review before 0.5.2."""
+    import signal
+    if not hasattr(aw, "real_load_state"):
+        return check(ver, "final review", False, "harness without real_load_state")
+
+    # a ghost pack imports what's still wanted: monitored and deferred episodes, not watched ones
+    h = "B" * 40
+    eps = [{"id": i, "seasonNumber": 1, "episodeNumber": i, "monitored": 4 <= i <= 6, "hasFile": False}
+           for i in range(1, 11)]
+    q = {"id": f"ghost:{h}", "ghost": True, "downloadId": h, "seriesId": 9, "episodeId": 4, "sizeleft": 0,
+         "outputPath": "/Volumes/Alice/Downloads/complete/Pack", "title": "Pack"}
+    recs = [dict(q, episodeId=i) for i in range(1, 11)]
+    d = {"series": [{"id": 9, "path": "/Volumes/Alice/Series/X"}], "queue": recs, "rqueue": [], "_eps": {9: eps}}
+    cands = [{"path": f"/Volumes/Alice/Downloads/complete/Pack/e{i}.mkv", "series": {"id": 9},
+              "episodes": [{"id": i}], "rejections": []} for i in range(1, 11)]
+    A = apis(aw, sonarr={("GET", "/manualimport"): cands, ("POST", "/command"): None})
+    _, err, out = run_quiet(aw.unblock_imports, A, d, {"deferred": [7, 8, 9, 10]}, "/Volumes/Alice/", False, "alice")
+    posts = [c[3] for c in A["sonarr"].calls if c[:2] == ("POST", "/command")]
+    got = sorted(f["episodeIds"][0] for f in posts[0]["files"]) if posts else None
+    check(ver, "final review: a ghost pack imports its monitored and deferred episodes, not watched ones",
+          err is None and got == [4, 5, 6, 7, 8, 9, 10], f"err={err!r} got={got}\n{out}")
+
+    # a ghost given up on mid-loop doesn't make the next download be skipped
+    gq = [dict(q, episodeId=1), dict(q, episodeId=2)]
+    other = {"id": 5, "downloadId": "C" * 40, "seriesId": 9, "outputPath": "/Volumes/Alice/Downloads/complete/Y",
+             "trackedDownloadState": "importBlocked", "title": "Y",
+             "statusMessages": [{"messages": ["Not enough free space"]}]}
+    d = {"series": [{"id": 9, "path": "/Volumes/Alice/Series/X"}], "queue": gq + [other], "rqueue": [],
+         "_eps": {9: [dict(e, monitored=True) for e in eps]}}
+    looked = []
+    saved_give = aw.give_up_ghost
+
+    def give_up(A_, d_, st_, q_, recs_, dry, label):
+        d_["queue"][:] = [r for r in d_["queue"] if r.get("downloadId") != q_["downloadId"]]
+    A = apis(aw, sonarr={("GET", "/manualimport"): lambda p, b, f: looked.append(p.get("folder")) or [],
+                         ("POST", "/command"): None})
+    aw.give_up_ghost = give_up
+    try:
+        _, err, _ = run_quiet(aw.unblock_imports, A, d, {"ghosts": {h: {"tries": 99}}}, "/Volumes/Alice/", False, "alice")
+    finally:
+        aw.give_up_ghost = saved_give
+    check(ver, "final review: the download after a ghost given up on is still looked at",
+          err is None and "/Volumes/Alice/Downloads/complete/Y" in looked, f"err={err!r} looked={looked}")
+
+    # an unreadable state file: a dry run leaves it; a real run moves it aside, remembers that at
+    # once (even when the config is broken this run) and pushes it once the config is fine
+    names = ("STATE_PATH", "load_state", "save_state", "load_config", "run", "alert", "LOST")
+    saved = {k: getattr(aw, k) for k in names}
+    base = os.path.join(WORK, ver + "-lost")
+    os.makedirs(base, exist_ok=True)
+    pushed = []
+    try:
+        aw.STATE_PATH = os.path.join(base, "state.json")
+        with open(aw.STATE_PATH, "w") as f:
+            f.write('{"deferred": [1')                     # cut short
+        aw.LOST = None
+        st0, e0, _ = run_quiet(aw.real_load_state, True)
+        dry_ok = e0 is None and st0 is None and os.path.exists(aw.STATE_PATH) and aw.LOST[0] is None
+        aw.LOST = None
+        aw.load_state, aw.save_state = aw.real_load_state, aw.real_save_state
+        aw.alert = lambda title, msg: pushed.append(title) or 0
+
+        def bad_config(p):
+            raise aw.ConfigError("broken")
+        aw.load_config, aw.run = bad_config, (lambda args, st: None)
+        real_argv = sys.argv
+        sys.argv = ["windarr"]
+        try:
+            run_quiet(aw.main)                              # moved aside; config broken
+            with open(aw.STATE_PATH) as f:
+                kept = json.load(f).get("state_lost")
+            aw.LOST = None
+            aw.load_config = lambda p: None
+            run_quiet(aw.main)                              # config fine: pushed, then forgotten
+            with open(aw.STATE_PATH) as f:
+                after = json.load(f)
+        finally:
+            sys.argv = real_argv
+    finally:
+        for k, v in saved.items():
+            setattr(aw, k, v)
+    check(ver, "final review: an unreadable state: a dry run leaves it; a real run keeps the loss until it's pushed",
+          dry_ok and kept and "windarr: its state file was unreadable" in pushed and "state_lost" not in after,
+          f"dry_ok={dry_ok} kept={kept} pushed={pushed} after={after}")
+
+    # a stop during an alert's push leaves it to be alerted again; nohup's ignored SIGHUP stays
+    # ignored; a second Ctrl-C doesn't escape before the state is saved
+    names = ("STATE_PATH", "load_state", "save_state", "load_config", "run", "alert")
+    saved = {k: getattr(aw, k) for k in names}
+    store = {}
+    seen_hup = []
+    real_argv, real_hup = sys.argv, signal.getsignal(signal.SIGHUP)
+    try:
+        aw.STATE_PATH = os.path.join(base, "s2.json")
+        aw.load_state, aw.save_state = (lambda *a: {}), (lambda st: store.update(st))
+        aw.load_config = lambda p: None
+        sys.argv = ["windarr"]
+
+        def failing(args, st):
+            raise ValueError("boom")
+
+        def stopped_alert(title, msg):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return 0
+        aw.run, aw.alert = failing, stopped_alert
+        rc1, e1, _ = run_quiet(aw.main)
+        flag_ok = e1 is None and rc1 == 143 and "last_error" not in store
+
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+        def twice(args, st):
+            seen_hup.append(signal.getsignal(signal.SIGHUP))
+            st["deferred"] = [3]
+            os.kill(os.getpid(), signal.SIGINT)
+        store.clear()
+        aw.run = twice
+        real_log = aw.log
+
+        def log_and_interrupt(msg, dry=False):
+            if msg.startswith("stopped"):
+                os.kill(os.getpid(), signal.SIGINT)        # a second Ctrl-C while it's saving
+            real_log(msg, dry)
+        aw.log = log_and_interrupt
+        try:
+            try:
+                rc2, e2, _ = run_quiet(aw.main)
+            except BaseException as e:     # (a stop escaping main(): the bug this checks for)
+                rc2, e2 = None, e
+        finally:
+            aw.log = real_log
+    finally:
+        sys.argv = real_argv
+        signal.signal(signal.SIGHUP, real_hup)
+        for k, v in saved.items():
+            setattr(aw, k, v)
+    check(ver, "final review: a stop during an alert's push leaves it unalerted (pushed again next run)", flag_ok,
+          f"rc={rc1} err={e1!r} store={store}")
+    check(ver, "final review: nohup's ignored SIGHUP stays ignored; a second Ctrl-C doesn't escape the save",
+          seen_hup == [signal.SIG_IGN] and e2 is None and rc2 == 130 and store.get("deferred") == [3],
+          f"hup={seen_hup} rc={rc2} err={e2!r} store={store}")
+
+
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
 
 # ------------------------------------------------------------------ ahead_hours (2026-12-08)
@@ -4323,11 +4466,12 @@ def t_ahead_hours(aw, ver):
             setattr(aw, k, v)
 
 
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")
         aw.real_make_apis = aw.make_apis
+        aw.real_load_state, aw.real_save_state = aw.load_state, aw.save_state
         aw.make_apis = aw.save_state = aw.load_state = forbid
         if hasattr(aw, "load_config"):   # main() must never read the real config file
             aw.real_load_config, aw.load_config = aw.load_config, lambda path: None
