@@ -116,7 +116,8 @@ works on its own copy.
 Empty leftovers are removed from Radarr/Sonarr after 7 days: unmonitored movies without a file,
 and shows with no files and nothing monitored (specials aside) unless they're still running and
 monitor new seasons. Their Seerr entry is cleared too ("Clear Data": the title shows as never
-requested instead of "Deleted", its requests go away).
+requested instead of "Deleted", its requests go away), unless another user has a share in it (it's
+in their instance, or a request for it is still open): Seerr keeps one entry for all of them.
 
 Hourly it checks the settings of other apps it relies on (hardlinks and "unmonitor deleted" in
 Sonarr/Radarr, completed download handling; in each user's instances a root folder in their space and
@@ -180,7 +181,7 @@ def undrop_matches(dropped, title):
         [k for k, v in dropped.items() if title.lower() in v["title"].lower()]
 
 
-def undrop_cli(A, st, title, dry):
+def undrop_cli(A, st, title, dry, label=None):
     """--undrop TITLE for one user (`A`, `st`: their view and state): forget a drop; the deleted
     episodes and what the show was waiting for are wanted again (so a mis-click gets them downloaded
     again). Sonarr must have noticed the deletion first: its rescan unmonitors deleted episodes.
@@ -188,7 +189,7 @@ def undrop_cli(A, st, title, dry):
     dropped = st.get("dropped", {})
     keys = undrop_matches(dropped, title)
     if len(keys) != 1:
-        names = "; ".join(f"{v['title']} ({v['user']})" for v in dropped.values()) or "none"
+        names = "; ".join(v["title"] for v in dropped.values()) or "none"
         print(f"no single dropped show matches {title!r} (dropped: {names})")
         return False
     key, v = keys[0], dropped[keys[0]]
@@ -206,7 +207,7 @@ def undrop_cli(A, st, title, dry):
               f"in a minute.")
         return False
     eps = [e for e in all_eps if e["id"] in ids | set(v.get("wanted", []))]
-    util.log(f"undrop {v['title']} ({v['user']}'s): wanted again: "
+    util.log(f"undrop {v['title']}" + (f" ({label}'s)" if label else "") + ": wanted again: "
         f"{util.ep_label([(e['seasonNumber'], e['episodeNumber']) for e in eps]) or 'nothing'} "
         f"(the window fetches them in order)", dry)
     if not dry:
@@ -224,7 +225,7 @@ def undrop_any(A, st, title, dry):
         print(f"no single dropped show matches {title!r} (dropped: {names})")
         return
     label = hits[0]
-    if undrop_cli(apps.user_view(A, label), state.user_state(st, label), title, dry):
+    if undrop_cli(apps.user_view(A, label), state.user_state(st, label), title, dry, label):
         st.pop("fp", None)   # next run is a full one
 
 
@@ -248,6 +249,15 @@ def migrate_state(st, label, dry, source=None):
         if users.get(label):
             raise Refused(f"{label} already has records in the state: not overwritten with {source}'s")
         users[label] = users.pop(source)
+        # what global state keeps by user name goes along: their played files (Jellyfin's memory), and
+        # which setup problems were theirs
+        played = st.get("played_seen", {})
+        if source in played:
+            mem = played.setdefault(label, {})
+            for path, ts in played.pop(source).items():
+                mem[path] = max(ts, mem.get(path, 0))
+        if source in st.get("setup_user_problems", {}):
+            st["setup_user_problems"][label] = st["setup_user_problems"].pop(source)
         st.pop("fp", None)             # (the next run is a full one)
         util.log(f"moved {source}'s part of the state to {label}" + (" (a dry run: not saved)" if dry else ""), dry)
         return
@@ -270,6 +280,8 @@ def forget_user(st, label, dry):
     if label not in st.get("users", {}):
         raise Refused(f"--forget-user {label}: the state holds nothing of {label}")
     st["users"].pop(label)
+    for key in ("played_seen", "setup_user_problems"):   # (global state kept by user name)
+        st.get(key, {}).pop(label, None)
     util.log(f"forgot {label}'s part of the state" + (" (a dry run: not saved)" if dry else "") + ". Episodes "
              f"windarr had unmonitored for them (held back by their window, or upgrades paused) stay unmonitored "
              f"in their Sonarr: windarr --release, run before they left the config, would have monitored them "
@@ -283,10 +295,25 @@ def orphans(st):
 
 def worse(failure, e):
     """The failure a run reports: the first, but a real error wins over an outage (it's alerted
-    right away; an outage only after a while)."""
-    if failure is None or (isinstance(failure, util.Outage) and not isinstance(e, util.Outage)):
+    right away; an outage only after a while). The outage it outranks goes along with it
+    (e.windarr_outage): main() keeps its own bookkeeping going (its alert after a while)."""
+    if failure is None:
         return e
-    return failure
+    real, out = (e, failure) if isinstance(failure, util.Outage) and not isinstance(e, util.Outage) else \
+        (failure, e) if isinstance(e, util.Outage) and not isinstance(failure, util.Outage) else (failure, None)
+    if out is not None and getattr(real, "windarr_outage", None) is None:
+        real.windarr_outage = out
+    return real
+
+
+def left_out(e):
+    """By hand, after outage `e`: who was left out of the run and who it went on for (run() and
+    --release mark them on it), else "nothing done"."""
+    left = getattr(e, "windarr_left", None) or [x for x in [getattr(e, "windarr_user", None)] if x]
+    ran = getattr(e, "windarr_ran", None) or []
+    if not left:
+        return "nothing done"
+    return f"left out: {', '.join(left)}" + (f"; the run went on for {', '.join(ran)}" if ran else "")
 
 
 def blame(e, label):
@@ -344,7 +371,9 @@ def run(args, st):
         if not args.dry_run:
             st.pop("fp", None)
         if failure is not None:
-            failure.windarr_ran = done
+            for x in (failure, getattr(failure, "windarr_outage", None)):
+                if x is not None:
+                    x.windarr_left, x.windarr_ran = [u for u in settings.USERS if u not in done], done
             raise failure
         return
     if args.undrop:
@@ -381,14 +410,18 @@ def run(args, st):
     now = time.time()
     if not args.dry_run and st.get("fp") == fp and now - st.get("last_full", 0) < settings.FULL_RUN_EVERY:
         if check_error or down:         # nothing else to do: report it now (an outage: every run, as before)
+            if down is not None:
+                down.windarr_left = [label for label in settings.USERS if label not in data]
             raise worse(check_error, down) if down is not None else check_error
         return
     rest = check_error                  # the run's failure apart from the users left out (`down`)
     step, box = steps()
     step(checks.check_shared_space, {"roots": [r for d in data.values() for r in d["roots"]]}, st, args.dry_run)
     step(downloads.client_stalled, A, shared, st, args.dry_run)   # (the torrent client's, once: global state)
+    shared.setdefault("_stall_stuck", False)   # (the windows only read these: bad_torrents)
+    shared.setdefault("_progress", {})
     rest = worse(rest, box["failure"]) if box["failure"] else rest
-    others = apps.who_has(data, settings.USERS)   # (for Seerr's one row per title: titles.others_have)
+    others = apps.who_has(data, A["users"], shared["requests"])   # (Seerr's one row per title: titles.others_have)
     report, users = [], {}              # label -> what the later phases need of their run
     for label, cfg in settings.USERS.items():
         if label not in data:
@@ -483,8 +516,13 @@ def run(args, st):
         if st.pop("lookup_alerted", None):
             util.log("lookups for leftover downloads work again", args.dry_run)
     failure = worse(rest, down) if down is not None else rest
-    if failure is not None:
-        failure.windarr_ran = sorted(users)   # (main(), by hand: who the run went on for)
+    # (main(), by hand: who was left out for an outage, and who the run went on for)
+    left = [label for label in settings.USERS if label not in users
+            or isinstance(users[label]["failure"], util.Outage)
+            or getattr(users[label]["failure"], "windarr_outage", None) is not None]
+    for x in (failure, getattr(failure, "windarr_outage", None)):
+        if x is not None:
+            x.windarr_left, x.windarr_ran = left, [label for label in users if label not in left]
     # users left out for an unreachable instance alone: the rest of the run counts (the early exit
     # works while that stays so); any other failure: next run is a full one
     if rest is None and all(isinstance(e, util.Outage) for e in unread):
@@ -605,11 +643,14 @@ def main():
     args = ap.parse_args()
     if args.from_user and not args.migrate_state:
         ap.error("--from goes with --migrate-state NEW")
+    if args.forget_user and args.migrate_state:
+        ap.error("--forget-user and --migrate-state are separate commands: one at a time")
     # one run at a time (launchd and systemd timers never overlap a job with itself, but a manual run can)
     os.makedirs(os.path.dirname(state.STATE_PATH), exist_ok=True)
     lock = open(state.STATE_PATH + ".lock", "w")
     try:
-        # by hand (dry run, --release, --undrop, --migrate-state): wait for a running job; scheduled runs just skip
+        # by hand (dry run, --release, --undrop, --migrate-state, --forget-user): wait for a running job; scheduled
+        # runs just skip
         manual = args.dry_run or args.release or args.undrop or args.migrate_state or args.forget_user
         fcntl.flock(lock, fcntl.LOCK_EX | (0 if manual else fcntl.LOCK_NB))
     except BlockingIOError:
@@ -634,6 +675,22 @@ def main():
     stops = [signal.SIGTERM] + [sig for sig in [signal.SIGINT] + ([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])
                                 if signal.getsignal(sig) is not signal.SIG_IGN]
     before_handlers = {sig: signal.getsignal(sig) for sig in stops}
+
+    def outage(e):
+        """Outage `e`'s bookkeeping, raised or outranked by a real error (worse()): said right away by
+        hand; the scheduled job pushes it once it has lasted OUTAGE_ALERT_AFTER (outage_since,
+        outage_alerted; a run without one clears them). Returns the exit code."""
+        st.setdefault("outage_since", time.time())
+        if by_hand:                         # by hand: said right away (the job waits before it alerts)
+            util.log(f"{e}; {left_out(e)}")
+            return 1
+        if time.time() - st["outage_since"] > settings.OUTAGE_ALERT_AFTER and not st.get("outage_alerted"):
+            msg = f"{e} (for over {settings.OUTAGE_ALERT_AFTER // 60} minutes)"
+            util.log(msg)
+            code = alert("windarr: an app can't be reached", msg)
+            st["outage_alerted"] = True     # (after the push: a stop during it leaves it to the next run)
+            return code
+        return 0
 
     def stop(signum, frame):
         for sig in stops:
@@ -669,17 +726,7 @@ def main():
         except util.Outage as e:
             if args.dry_run:
                 raise
-            st.setdefault("outage_since", time.time())
-            if by_hand:                         # by hand: said right away (the job waits before it alerts)
-                user, ran = getattr(e, "windarr_user", None), getattr(e, "windarr_ran", None)
-                util.log(f"{e}; " + (f"{user or 'one user'} left out, the run went on for {', '.join(ran)}" if ran
-                                     else f"{user} left out of this run" if user else "nothing done"))
-                rc = 1
-            elif time.time() - st["outage_since"] > settings.OUTAGE_ALERT_AFTER and not st.get("outage_alerted"):
-                msg = f"{e} (for over {settings.OUTAGE_ALERT_AFTER // 60} minutes)"
-                util.log(msg)
-                rc = alert("windarr: an app can't be reached", msg)
-                st["outage_alerted"] = True     # (after the push: a stop during it leaves it to the next run)
+            rc = outage(e)
         except settings.ConfigError as e:
             if by_hand:                         # by hand: always said; the scheduled job still alerts it once
                 print(f"config problem, nothing done: {e}")
@@ -700,8 +747,10 @@ def main():
                     print(f"setup problem: a real run stops here, changes nothing and pushes this:\n{e}")
                     return 1
                 raise
-            st.pop("outage_since", None)             # the apps answered: not an outage
-            st.pop("outage_alerted", None)
+            out = getattr(e, "windarr_outage", None)   # (an outage this error outranked: its own bookkeeping)
+            if out is None:
+                st.pop("outage_since", None)         # the apps answered: not an outage
+                st.pop("outage_alerted", None)
             if isinstance(e, util.SetupProblem):
                 # one line per problem (a push takes the last 15 lines, 200 characters each: alert());
                 # a new or different set of problems alerts again, the same one doesn't
@@ -723,6 +772,8 @@ def main():
                 util.log(msg)
                 rc = alert("windarr: setup problem" if isinstance(e, util.SetupProblem) else "windarr failed", msg)
                 st["last_error"] = sig
+            if out is not None:
+                rc = max(rc, outage(out))
         for sig in stops:              # (inside the try: a signal before this is still caught below)
             signal.signal(sig, signal.SIG_IGN)
         settled = True

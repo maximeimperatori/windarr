@@ -186,23 +186,41 @@ def owner_of_request(r, users):
     return who if who in users and users[who].get(app) else None
 
 
-def who_has(data, users):
-    """Who has a share in each title, across every user's gathered data (`data`: {user: their data}):
-    {("tv", tvdb id) | ("movie", tmdb id): {users}}, from the titles in their instances and the Seerr
-    requests that belong to them. The one look across users (titles.others_have): Seerr keeps one
-    media row per title for all of them. None when a user in `users` wasn't gathered (their
-    instance couldn't be read): anyone may have anything then."""
+def open_request(r, now=None):
+    """Is Seerr request `r` still open: pending (1), failed (4), or approved (2) in the last hour (not
+    in the data gathered at the start of a run yet)? An older approved one's title is in its
+    instance or gone; a completed (5) or declined (3) one is history."""
+    if r.get("status") in (1, 4):
+        return True
+    ts = util.parse_ts(r.get("updatedAt"))
+    return r.get("status") == 2 and ts is not None and (now or time.time()) - ts.timestamp() < 3600
+
+
+def who_has(data, users, requests, now=None):
+    """Who has a share in each title's Seerr row: {("tv", tvdb id) | ("movie", tmdb id): {users}}. A
+    share: the title is in their instance (`data`: {user: their gathered data}), or a request of
+    theirs is open (open_request). An open request that's no user's (owner_of_request: a 4K one,
+    another server, a requester windarr doesn't know) is a share of None: someone else's. The one
+    look across users (titles.others_have): Seerr keeps one media row per title for all of them.
+    None when a user in `users` (A["users"]) wasn't gathered (their instance couldn't be read):
+    anyone may have anything then."""
     if set(users) - set(data):
         return None
     out = {}
+
+    def add(key, who):
+        if key[1]:
+            out.setdefault(key, set()).add(who)
     for label, d in data.items():
-        keys = [("tv", s.get("tvdbId")) for s in d["series"]] + [("movie", m.get("tmdbId")) for m in d["movies"]]
-        for r in d["requests"]:
+        for s in d["series"]:
+            add(("tv", s.get("tvdbId")), label)
+        for m in d["movies"]:
+            add(("movie", m.get("tmdbId")), label)
+    for r in requests:
+        if open_request(r, now):
             media = r.get("media") or {}
-            keys.append(("tv", media.get("tvdbId")) if r.get("type") == "tv" else ("movie", media.get("tmdbId")))
-        for key in keys:
-            if key[1]:
-                out.setdefault(key, set()).add(label)
+            key = ("tv", media.get("tvdbId")) if r.get("type") == "tv" else ("movie", media.get("tmdbId"))
+            add(key, owner_of_request(r, users))
     return out
 
 

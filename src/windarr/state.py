@@ -102,10 +102,10 @@ def migrate(st, label, users):
                 if who is not None and vol not in user_state(st, who).setdefault(k, []):
                     user_state(st, who)[k].append(vol)
             continue
-        if k == "stuck_leftovers":     # ({user: {path: why}}: each to that user)
+        if k == "stuck_leftovers":     # ({user: {path: why}}: each user's {path: why} to them)
             for who, x in (v or {}).items():
                 if who in users and isinstance(x, dict):
-                    user_state(st, who).setdefault(k, {})[who] = x
+                    user_state(st, who).setdefault(k, {}).update(x)
             continue
         mine[k] = v
     for k in DROPPED_KEYS:

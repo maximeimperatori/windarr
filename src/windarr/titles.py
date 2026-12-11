@@ -29,9 +29,10 @@ def requested_seasons(d, s, eps, user):
 
 
 def followed_after(d, s, user):
-    """The season after which `user` follows show `s` (follow_caught_up), else None."""
+    """The season after which `user` follows show `s` (follow_caught_up), else None. (d["following"]
+    is theirs: from their own state. A record from 0.6 may still name a user: not read.)"""
     f = (d.get("following") or {}).get(str(s.get("id")))
-    return f["after"] if f and f.get("user") == user else None
+    return f["after"] if f else None
 
 
 def wants_new_seasons(d, s, eps, user):
@@ -164,10 +165,10 @@ def follow_caught_up(A, d, st, dry):
     owner = d.get("user")
     for s in d["series"]:
         key = str(s["id"])
-        gave_up = (dropped.get(key) or {}).get("user") == owner
+        gave_up = key in dropped           # (their own state: a drop there is theirs)
         cur = following.get(key)
         if cur and gave_up:
-            util.log(f"no longer following {s['title']} for {cur['user']}: dropped", dry)
+            util.log(f"no longer following {s['title']} for {owner}: dropped", dry)
             following.pop(key)
             cur = None
         if cur or gave_up or not in_space(d, s) or s.get("status") not in ("continuing", "upcoming") \
@@ -194,7 +195,7 @@ def follow_caught_up(A, d, st, dry):
         if not all(was_played(e) for e in mine):
             continue
         newest = max(e["seasonNumber"] for e in aired)
-        following[key] = {"user": owner, "after": newest, "title": s["title"], "ts": int(now)}
+        following[key] = {"after": newest, "title": s["title"], "ts": int(now)}
         util.log(f"{owner}: caught up with {s['title']} (S{newest} is the newest out): following it, "
                  f"later seasons get fetched like requested ones", dry)
     if not dry:
@@ -222,7 +223,7 @@ def monitor_later_seasons(A, d, st, dry):
     for s in d["series"]:
         if not in_space(d, s) or not s.get("monitored") or skipped(d, s) \
                 or s.get("status") not in ("continuing", "upcoming") \
-                or (dropped.get(str(s["id"])) or {}).get("user") == owner:
+                or str(s["id"]) in dropped:
             continue
         cands = [x["seasonNumber"] for x in s.get("seasons", []) if x["seasonNumber"] > 0 and not x["monitored"]
                  and not (x.get("statistics") or {}).get("episodeFileCount")]
@@ -313,7 +314,8 @@ def fix_season_flags(A, d, st, dry):
 
 def others_have(others, d, kind, key):
     """Does another user's instance hold title (`kind` "tv"/"movie", its tvdb/tmdb id `key`), or
-    another user have a Seerr request for it? `others`: apps.who_has (None: can't tell, so yes).
+    another user (or no user of windarr's) have an open Seerr request for it? `others`: apps.who_has
+    (None: can't tell, so yes).
     Seerr keeps one media row per title for every user: resetting or clearing it (clearing drops
     every user's requests too) is only for a title no one else has."""
     return others is None or bool(others.get((kind, key), set()) - {d.get("user")})
@@ -433,13 +435,15 @@ def prune_empty(A, d, st, dry, others):
 def clear_seerr(A, d, app, it, dry, others):
     """Seerr's "Clear Data" for a pruned title: drops its Seerr entry with its requests, so it
     shows as never requested (instead of "Deleted") and leaves the requester's list. Not when
-    another user's instance holds it or another user requested it (others_have): the entry and its
+    another user's instance holds it or a request for it is still open (others_have): the entry and its
     requests are theirs too."""
     if not it.get("tmdbId" if app == "radarr" else "tvdbId"):
         return
     kind, key = ("movie", it.get("tmdbId")) if app == "radarr" else ("tv", it.get("tvdbId"))
     if others_have(others, d, kind, key):
-        util.log(f"  {it['title']} stays in Seerr: another user has it or asked for it", dry)
+        why = "a user's instance couldn't be read this run, so it's left for now" if others is None else \
+            "another user has it, or an open request for it"
+        util.log(f"  {it['title']} stays in Seerr: {why}", dry)
         return
     media = apps.seerr_media(A, d)
     if app == "radarr":

@@ -430,7 +430,8 @@ def remove_leftovers(A, st, folders, dry, label):
     """What the usenet client left behind in a user's download folders (its adapter's leftovers()):
     each removed by the adapter's remove(path) when it has one (it knows what may only go when
     empty), else whole. One that can't be measured or removed is logged and pushed once
-    (st["stuck_leftovers"][label], remembered while it keeps failing the same way) and tried again
+    (st["stuck_leftovers"], in the user's own state: {path: why}, remembered while it keeps failing the
+    same way; 0.6's entries, by user, start afresh) and tried again
     every run (remembered until it's removed or gone); one the adapter declines (remove() returns
     False) waits quietly; one gone meanwhile is fine. The client being down skips it all for this run. Returns the bytes freed."""
     ad = A.get("usenet")
@@ -441,10 +442,8 @@ def remove_leftovers(A, st, folders, dry, label):
     except (util.Outage, util.ApiError) as e:
         util.log(f"{label}: {ad.name} leftovers not checked this run: {e}", dry)
         return 0
-    all_stuck = st.setdefault("stuck_leftovers", {})
-    for k in [k for k, v in all_stuck.items() if k not in settings.USERS or not isinstance(v, dict)]:
-        all_stuck.pop(k)               # (0.5.1's flat entries, users no longer in the config)
-    before = all_stuck.setdefault(label, {})
+    before = st.get("stuck_leftovers")
+    before = {p: why for p, why in before.items() if isinstance(why, str)} if isinstance(before, dict) else {}
     # remembered while the path is there and not removed, whether or not this run tried it (a busy
     # client, a decline, a folder young again after a failed attempt): pushed once
     now_stuck = {p: why for p, why in before.items() if os.path.lexists(p)}
@@ -477,7 +476,7 @@ def remove_leftovers(A, st, folders, dry, label):
             util.log(msg)
             util.notify("windarr: a download leftover can't be removed", msg)
     if not dry:
-        all_stuck[label] = now_stuck
+        st["stuck_leftovers"] = now_stuck
     return freed
 
 
@@ -854,8 +853,10 @@ def stall_reason(p, limit, now):
 
 def client_stalled(A, d, st, dry):
     """Does the whole torrent client look stuck (stall_scan)? A push once while it does
-    (st["stall_stuck_alerted"]), re-armed when it doesn't. Once per run: run() asks with the global
-    state before the windows; a window then gets the cached answer (no second push)."""
+    (st["stall_stuck_alerted"]), re-armed when it doesn't. Once per run, from run() alone, with the
+    global state, before the windows: its d["_stall_stuck"] and d["_progress"] (run() makes them False
+    and {} when it didn't get that far) go into every user's data, and their window only reads them
+    (bad_torrents)."""
     if "_stall_stuck" in d or not settings.STALL:
         return d.get("_stall_stuck", False)
     if A.get("torrent") is None or torrents(A, d) is None:
@@ -897,7 +898,7 @@ def bad_torrents(A, d, st, dry, label, sids, mids):
     checked = st.setdefault("fakes_checked", {})
     for h in [h for h in checked if h not in present]:   # forget torrents the client no longer has
         checked.pop(h)
-    stuck = client_stalled(A, d, st, dry)
+    stuck = d["_stall_stuck"]           # (run() scanned the client once: client_stalled; a window only reads it)
     followed = {(pk.get("dl") or "").upper() for pk in st.get("packs", {}).values() if pk.get("result") == "grabbed"}
     dls = {}                            # hash -> (app, its queue records)
     for app, recs in (("sonarr", d["queue"]), ("radarr", d["rqueue"])):

@@ -42,11 +42,11 @@ def drop_show(st, label, s, eps, dry):
         return
     dropped = st.setdefault("dropped", {})
     cur = dropped.get(str(s["id"]))
-    if cur and cur["user"] == label:      # already dropped: remember these too (for --undrop)
+    if cur:                               # already dropped: remember these too (for --undrop)
         cur["eps"] = sorted(set(cur["eps"]) | ids)
         return
     what = util.ep_label([(e["seasonNumber"], e["episodeNumber"]) for e in eps if e["id"] in ids])
-    dropped[str(s["id"])] = {"user": label, "title": s["title"], "ts": int(time.time()), "eps": sorted(ids)}
+    dropped[str(s["id"])] = {"title": s["title"], "ts": int(time.time()), "eps": sorted(ids)}
     util.log(f"{label}: everything of {s['title']} on disk deleted, {what} unwatched: treating the show as "
         f"dropped, nothing more of it gets downloaded (undo: a new Seerr request, or windarr --undrop)", dry)
 
@@ -674,7 +674,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
     dropped, forgiven = st.setdefault("dropped", {}), st.setdefault("forgiven", {})
     for s in mine:
         dshow = dropped.get(str(s["id"]))
-        if dshow and dshow["user"] == label and any(
+        if dshow and any(
                 created and created.timestamp() > dshow["ts"]
                 for _, created, _, _ in d["tv_requests"].get(s.get("tvdbId"), [])):
             util.log(f"{label}: {s['title']} requested again in Seerr: no longer treated as dropped", dry)
@@ -708,7 +708,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
     paused_now = set(st.get("paused_upgrades", []))
     for s, eps in series_eps:
         dshow = dropped.get(str(s["id"]))
-        if dshow and dshow["user"] == label:
+        if dshow:
             # nothing more of it: unmonitor what's monitored (also on-disk episodes: no upgrades),
             # remove its downloads; files still on disk stay until watched or deleted. What it was
             # waiting for is remembered, for --undrop.

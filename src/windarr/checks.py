@@ -9,12 +9,14 @@ def check_setup(A, st, dry):
     """The settings in other apps windarr relies on: a wrong one breaks things quietly, so run()
     stops before fetching or changing anything (SetupProblem: main() pushes once per distinct set of
     problems). Checked hourly, and on every run while something is wrong (the fix is picked up right
-    away). Returns {key: one-line message}: empty when fine or not due. When it can't finish (an app
-    unreachable or answering with an error): with no known problem, an outage is left to the steps
-    that follow; otherwise (an outage while a problem is known, or any other error) it's raised: run()
-    stops on it, or alerts it after the run when nothing was wrong. One user's instances unreachable
-    (check_user): their last result stands (st["setup_user_problems"]: which problems were theirs),
-    the others' is new, and the check is due again next run (st["setup_down"]).
+    away). Returns {key: one-line message}: empty when fine or not due.
+    One user's instances unreachable or answering with an error (check_user): their last result
+    stands (st["setup_user_problems"]: which problems were theirs), the others' is new, and the
+    check is due again next run (st["setup_down"]); an error answer is still raised when there's
+    no problem to stop on (run() alerts it after the run). Seerr unreachable (its users' check):
+    with no known problem the run goes on (the steps that follow report the outage), with one
+    it's raised: run() stops on it. Any other error is raised: run() stops on it while a problem is
+    known, or alerts it after the run when nothing was wrong.
     Per user, in their own Sonarr and Radarr (A["users"]): any download client those support will
     do, and every enabled one is the user's; a client with an adapter (CLIENTS) has its folders
     checked ahead of time against the user's space (misplaced_downloads looks at every download in
@@ -38,13 +40,15 @@ def check_setup(A, st, dry):
         adapter.begin_check()
     # each user's instances: one that can't be reached keeps its last result (its problems, and what
     # its clients added to the client data), and the check is due again next run; the others' count
-    keys_of, down = dict(st.get("setup_user_problems") or {}), []
+    keys_of, down, api_error = dict(st.get("setup_user_problems") or {}), [], None
     try:
         for label, cfg in settings.USERS.items():
             try:
                 r = check_user(A, label, cfg)
-            except util.Outage as e:
+            except (util.Outage, util.ApiError) as e:   # (anything else is a bug: it propagates)
                 util.log(f"({label}: their setup can't be checked this run: {str(e)[:150]})", dry)
+                if isinstance(e, util.ApiError):
+                    api_error = api_error or e  # (raised after the others' results are kept: run() alerts it)
                 down.append(label)
                 problems.update({k: last[k] for k in keys_of.get(label, []) if k in last})
                 continue
@@ -75,6 +79,8 @@ def check_setup(A, st, dry):
     # torrent adapter's clients count as clients without one (their re-grabs are pushed instead)
     in_use = {kind: next((impl for impl, a in A["clients"].items() if a.kind == kind and impl in covering[kind]), None)
               for kind in ("torrent", "usenet")}
+    # while someone is down, the WHOLE last client data is kept (not only what was theirs: it isn't
+    # kept per user), merged with the new; the first check with nobody down builds it afresh
     if down:                           # (what the unchecked users' clients added last time stays)
         old = st.get("adapters_in_use") or {}
         in_use = {kind: in_use[kind] or old.get(kind) for kind in in_use}
@@ -95,7 +101,7 @@ def check_setup(A, st, dry):
     if unchecked and st.get("setup_unchecked") != sorted(unchecked):
         util.log(f"(download client(s) {', '.join(sorted(unchecked))}: their folders can't be checked here; make sure "
             f"each user's downloads land in their own space)", dry)
-    if down:
+    if down:                           # (the whole last data, merged: see in_use above)
         arr_cats |= set(st.get("arr_categories") or ())
         arr_dirs |= set(st.get("arr_directories") or ())
         used |= set(st.get("clients_in_use") or ())
@@ -114,6 +120,8 @@ def check_setup(A, st, dry):
         st["setup_problems"] = problems
         st["setup_user_problems"] = {label: keys_of[label] for label in settings.USERS if label in keys_of}
         st["setup_down"] = down        # (the check is due again next run while one is)
+    if api_error is not None and not problems:
+        raise api_error                # (nothing to stop on: run() goes on, and alerts this after the run)
     return problems
 
 
