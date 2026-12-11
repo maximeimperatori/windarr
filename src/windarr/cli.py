@@ -252,9 +252,9 @@ def run(args, st):
     step(titles.check_shared, A, d, st, args.dry_run)   # it may move titles to their requester
     moved = d.get("_moved", False)               # also when it failed after moving something
     step(titles.handle_requests, A, d, st, args.dry_run, baseline)
-    step(titles.prune_empty, A, d, st, args.dry_run)
     step(titles.follow_caught_up, A, d, st, args.dry_run)
     step(titles.monitor_later_seasons, A, d, st, args.dry_run)
+    step(titles.prune_empty, A, d, st, args.dry_run)   # (after them: it keeps what's followed or monitored)
     step(titles.fix_season_flags, A, d, st, args.dry_run)
     step(titles.tidy_seerr_deleted, A, d, args.dry_run)
     step(checks.check_shared_space, d, st, args.dry_run)

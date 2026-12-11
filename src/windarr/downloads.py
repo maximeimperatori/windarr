@@ -71,7 +71,12 @@ def stuck_regrabs(A, d, st, dry, which=("sonarr", "radarr")):
     for app in which:
         if A.get(app) is None:
             continue
-        for g in A[app].get("/history/since", date=util.utc_iso(now - settings.GRAB_PROTECT - settings.REGRAB_PING_AFTER), eventType=1):
+        try:
+            grabs_since = A[app].get("/history/since", eventType=1,
+                                     date=util.utc_iso(now - settings.GRAB_PROTECT - settings.REGRAB_PING_AFTER))
+        except (RuntimeError, util.Outage):
+            continue                       # (tried again next run)
+        for g in grabs_since:
             h, when = (g.get("downloadId") or "").upper(), util.parse_ts(g.get("date"))
             key = f"{app}:{h}:{g.get('date')}"
             if f"{app}:{(g.get('data') or {}).get('downloadClientName')}" not in clients:
@@ -81,14 +86,15 @@ def stuck_regrabs(A, d, st, dry, which=("sonarr", "radarr")):
                 continue
             try:
                 recs = download_history(A, d, app, h)
+                grabs = grab_run(A, d, app, h)
+                imported_before = any(r.get("eventType") == "downloadFolderImported" for r in recs)
+                needed = bool(grabs) and imported_before and regrab_needed(A, d, app, grabs)
             except (RuntimeError, util.Outage):
-                continue                   # (noted for run()'s alert; tried again next run)
+                continue                   # (noted for run()'s alert; tried again next run, not judged yet)
             judged.add((app, h))
-            grabs = grab_run(A, d, app, h)
             for r in grabs + [g]:          # (a pack's grab has a record per episode, each its own date)
                 seen[f"{app}:{h}:{r.get('date')}"] = int(now)
-            imported_before = any(r.get("eventType") == "downloadFolderImported" for r in recs)
-            if not grabs or not imported_before or not regrab_needed(A, d, app, grabs):
+            if not needed:
                 continue                   # imported since, a first grab, or nothing waits for it
             name = app.capitalize()
             msgs.append(f"{name} grabbed {(g.get('sourceTitle') or h)[:80]} again after importing that same "
@@ -102,14 +108,17 @@ def stuck_regrabs(A, d, st, dry, which=("sonarr", "radarr")):
 
 
 def torrents(A, d):
-    """The torrent adapter's torrent list, fetched once per run; None while it's unreachable, or when
+    """The torrent adapter's torrent list, fetched once per run; None while it's unreachable or
+    answers with an error, or when
     there's no adapter for the torrent client in use (A["torrent"] is None: the torrent extras are off)."""
     if "_torrents" not in d and A.get("torrent") is None:
         d["_torrents"] = None
     if "_torrents" not in d:
         try:
             d["_torrents"] = A["torrent"].torrents()
-        except util.Outage:
+        except (util.Outage, RuntimeError) as e:   # (an error answer too: the extras wait, the run goes on)
+            if isinstance(e, RuntimeError):
+                util.log(f"(the torrent list can't be read this run: {str(e)[:150]})")
             d["_torrents"] = None
     return d["_torrents"]
 
@@ -239,6 +248,8 @@ def frees_space(A, d, st, vol, categories, path):
     if hit is None or sb.st_nlink > 2:
         return False                # its other link isn't a torrent cleanup can remove
     t, name = hit
+    if torrent_disk_files(A, d, t)[1]:
+        return False                # a file of it is missing: cleanup leaves it alone, so would its bytes
     if settings.FREE_PACKS_EARLY and name in st.get("linked_seen", {}).get(t["hash"].upper(), ()):
         return True
     ino = (sb.st_dev, sb.st_ino)
@@ -665,11 +676,12 @@ def unblock_imports(A, d, st, vol, dry, label):
                 continue
             done.add(dl)
             msgs = [m for sm in q.get("statusMessages") or [] for m in sm.get("messages") or []]
+            want_now = None
             if q.get("ghost"):
                 # finished, and the window wants it (monitored): Sonarr won't import it by itself
                 wanted = {r.get("episodeId") for r in recs if r.get("downloadId") == dl}
-                if q.get("sizeleft") or q.get("young") or not any(e["id"] in wanted and e["monitored"]
-                                                for e in apps.episodes(A, d, q["seriesId"])):
+                want_now = {e["id"] for e in apps.episodes(A, d, q["seriesId"]) if e["id"] in wanted and e["monitored"]}
+                if q.get("sizeleft") or q.get("young") or not want_now:
                     continue
             elif q.get("trackedDownloadState") not in ("importPending", "importBlocked") or not space_only(msgs):
                 continue
@@ -686,6 +698,8 @@ def unblock_imports(A, d, st, vol, dry, label):
                 # a ghost's hash can come back empty (Sonarr thinks it's imported): by its files then
                 files = manual_import_files(A, app, q["outputPath"], dl) or \
                     (manual_import_files(A, app, q["outputPath"], None) if q.get("ghost") else [])
+                if want_now is not None:   # a ghost pack: only what the window wants, not watched episodes
+                    files = [f for f in files if want_now & set(f.get("episodeIds") or ())]
             except (RuntimeError, util.Outage) as e:
                 util.log(f"{label}: manual import lookup for {q.get('title', dl)[:60]} failed, retrying in "
                     f"30 min: {str(e)[:150]}", dry)
@@ -699,7 +713,7 @@ def unblock_imports(A, d, st, vol, dry, label):
                     try:
                         A[app].call("POST", "/command", body={"name": "ManualImport", "files": files,
                                                               "importMode": "copy" if q.get("ghost") else "auto"})
-                    except RuntimeError as e:
+                    except (RuntimeError, util.Outage) as e:
                         util.log(f"{label}: import of {q.get('title', dl)[:60]} failed, retrying in 30 min: "
                                  f"{str(e)[:150]}", dry)
     live |= set(st.get("ghosts", {}))   # a later user's ghosts join d["queue"] only in their window
@@ -749,6 +763,10 @@ def give_up_ghost(A, d, st, q, recs, dry, label):
     res = remove_download(A, d, q, label, blocklist=True)
     if res == RETRY:
         return                       # still a ghost: tried again after unblock_imports' 30-min wait
+    h = (q.get("downloadId") or "").upper()
+    d["queue"][:] = [r for r in d["queue"] if (r.get("downloadId") or "").upper() != h]   # (gone: not in flight)
+    if d.get("_torrents"):
+        d["_torrents"] = [t for t in d["_torrents"] if t["hash"].upper() != h]
     after_removal(A, d, st, q, recs, res)
 
 
@@ -896,20 +914,26 @@ def bad_torrents(A, d, st, dry, label, sids, mids):
             try:
                 if app == "radarr":
                     dequeue(A["radarr"], q["id"], blocklist=True)
-                    st.setdefault("movie_lookup", {}).pop(str(q.get("movieId")), None)   # looked up again, then searched
                 else:
                     res = remove_download(A, d, q, label, blocklist=True)
                     if res == RETRY:
                         continue        # its blocklisting is tried again next run
-                    waiting = pack_gone(A, d, st, h, recs, kind)
-                    after_removal(A, d, st, q, recs, res, keep=waiting)
-            except RuntimeError as e:   # (e.g. imported or removed by hand meanwhile: the next run looks again)
+            except (RuntimeError, util.Outage) as e:   # (e.g. imported or removed by hand meanwhile)
                 util.log(f"{label}: removing it didn't work, looking again next run: {str(e)[:150]}", dry)
                 continue
-            removed.append(h)
+            removed.append(h)           # gone: what follows is bookkeeping, recorded even if a step fails
             st["torrent_progress"].pop(h, None)
             if kind == "fake":
                 alerts += count_fake(A, d, st, app, recs, q.get("indexer") or "an unknown indexer", now)
+            if app == "radarr":
+                st.setdefault("movie_lookup", {}).pop(str(q.get("movieId")), None)   # looked up again, then searched
+            else:
+                try:
+                    waiting = pack_gone(A, d, st, h, recs, kind)
+                    after_removal(A, d, st, q, recs, res, keep=waiting)
+                except (RuntimeError, util.Outage) as e:
+                    util.log(f"{label}: removed {(q.get('title') or h)[:60]}, but its follow-up (searching "
+                             f"its episodes again) didn't work: {str(e)[:150]}", dry)
     finally:
         if removed:
             gone = set(removed)
@@ -1014,18 +1038,21 @@ def resume_errored(A, d, st, vol, free, dry, label, categories):
     if ts is None:
         return
     tried = st.setdefault("resumed", {})
+    budget = free                      # (each one resumed takes its rest out of what's free)
     for t in ts:
         if t.get("state") != "error" or not (t.get("content_path") or "").startswith(vol):
             continue
         if categories is None or not arr_owned(t, categories):
             continue
-        if free < (t.get("amount_left") or 0) + 1e9 or time.time() - tried.get(t["hash"], 0) < 900:
+        need = (t.get("amount_left") or 0) + 1e9
+        if budget < need or time.time() - tried.get(t["hash"], 0) < 900:
             continue
+        budget -= need
         util.log(f"{label}: resume torrent stuck in error: {t['name'][:70]}", dry)
         if not dry:
             try:
                 A["torrent"].resume(t["hash"])
-            except RuntimeError as e:
+            except (RuntimeError, util.Outage) as e:
                 util.log(f"{label}: resuming it failed, trying again in 15 min: {str(e)[:150]}", dry)
         tried[t["hash"]] = time.time()
     hashes = {t["hash"] for t in ts}

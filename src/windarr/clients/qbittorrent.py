@@ -95,7 +95,12 @@ class QBittorrent:
         return self.api.get("/torrents/info")
 
     def files(self, h):
-        return self.api.get("/torrents/files", hash=h)
+        try:
+            return self.api.get("/torrents/files", hash=h)
+        except RuntimeError as e:
+            if "HTTP 404" in str(e):
+                return []              # removed since the list was read (as the adapter spec has it)
+            raise
 
     def delete(self, hashes):
         """Remove torrents, with their files."""

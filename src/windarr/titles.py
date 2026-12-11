@@ -336,6 +336,9 @@ def fix_season_flags(A, d, st, dry):
                 if x["seasonNumber"] in off:
                     x["monitored"] = False
             A["sonarr"].call("PUT", f"/series/{s['id']}", body=full)
+            for x in s.get("seasons", []):
+                if x["seasonNumber"] in off:
+                    x["monitored"] = False     # (tidy_seerr_deleted reads it next)
 
 
 def tidy_seerr_deleted(A, d, dry):
@@ -491,9 +494,17 @@ def check_shared(A, d, st, dry):
                 if downloads.dl_key(q) not in done:
                     done.add(downloads.dl_key(q))
                     downloads.dequeue(A[app], q["id"])
+        if qrecs:                      # (removed: later steps mustn't see them, under the new path)
+            gone = {id(q) for q in qrecs}
+            key = "queue" if is_tv else "rqueue"
+            d[key][:] = [q for q in d[key] if id(q) not in gone]
         it.update(path=new_path, tags=new_tags, qualityProfileId=profile)
         moved.add((is_tv, it["id"]))
     ids = {f"{r.get('type')}:{r['id']}" for r in d["requests"]}   # (all of them: gather reads every page)
+    for m in msgs:                     # (pushed before they're remembered as seen: a failing tag pass
+        util.log(m, dry)               # below mustn't lose them)
+    if msgs and not dry:
+        util.notify("windarr: request for a title in someone else's library", "\n".join(msgs))
     st["shared_seen"] = sorted(seen_keys & ids)
 
     for app, items, tags, kind, editor, idfield in (
@@ -522,10 +533,6 @@ def check_shared(A, d, st, dry):
             for x in its:
                 x["tags"] = (x.get("tags") or []) + [tags[o]]
 
-    for m in msgs:
-        util.log(m, dry)
-    if msgs and not dry:
-        util.notify("windarr: request for a title in someone else's library", "\n".join(msgs))
     d["_shared_done"] = True   # every request looked at: run() may refresh the mon_movies snapshot
 
 
@@ -533,7 +540,8 @@ def prune_empty(A, d, st, dry):
     """Remove empty leftovers on the users' volumes from Radarr/Sonarr once they've stayed empty
     for PRUNE_AFTER: movies that are unmonitored with no file, and shows with
     no files, no monitored episodes (specials aside) and nothing we deferred, unless they're still
-    running and set to monitor new seasons, or followed by their user. Files aren't touched (there
+    running and set to monitor new seasons, followed by their user (d["following"]: run after
+    follow_caught_up), or requested by them in a way that covers later seasons. Files aren't touched (there
     are none) and no import exclusion is added, so they can be requested again."""
     if settings.PRUNE_AFTER <= 0:
         return                         # [prune] after_days = 0: never
@@ -549,11 +557,13 @@ def prune_empty(A, d, st, dry):
     for s in d["series"]:
         if util.owner_of(s.get("path")) not in settings.USERS or util.has_files(s, True) or s["id"] in queued_s:
             continue
-        if s.get("status") in ("continuing", "upcoming") and (s.get("monitorNewItems") == "all" or (
-                settings.FOLLOW_SEASONS and (st.get("following", {}).get(str(s["id"])) or {}).get("user")
-                == util.owner_of(s.get("path")))):
+        owner = util.owner_of(s.get("path"))
+        running = s.get("status") in ("continuing", "upcoming")
+        if running and (s.get("monitorNewItems") == "all" or followed_after(d, s, owner) is not None):
             continue                   # (waits for new seasons: Sonarr's setting, or its user follows it)
         eps = apps.episodes(A, d, s["id"])
+        if running and season_requests(d, s, owner) and wants_new_seasons(d, s, eps, owner):
+            continue                   # (its user's request covers seasons that come later)
         # a monitored special doesn't count: the windows leave specials to Sonarr, and one nobody
         # ever finds would keep the show forever (e.g. a request that included season 0)
         if any(e.get("hasFile") or e["id"] in keep_ids or (e.get("monitored") and e["seasonNumber"] > 0)
@@ -597,4 +607,4 @@ def clear_seerr(A, d, app, it, dry):
         util.log(f"  clear {it['title']} in Seerr (entry {m['id']}, with its requests)", dry)
         if not dry:
             A["seerr"].call("DELETE", f"/media/{m['id']}")
-            d["_seerr_media"] = [x for x in d["_seerr_media"] if x["id"] != m["id"]]
+        d["_seerr_media"] = [x for x in d["_seerr_media"] if x["id"] != m["id"]]   # (a dry run too: not again)

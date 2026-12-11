@@ -232,10 +232,13 @@ def whole_units(st, plans, by_dl, my_sids, dry, label):
             if not queued and not missing:
                 whole.pop(key)          # nothing of it left to fetch
                 continue
-            q = queued[0]["q"] if queued else None
-            covers = {r.get("episodeId") for r in by_dl.get(downloads.dl_key(q), [])} if q else set()
-            if q and {it["e"]["id"] for it in missing + queued} <= covers:
-                rec["grabbed"] = time.time()    # its season pack after all: by hand, or Sonarr's own
+            # its season pack after all (by hand, or Sonarr's own): one queued download covering every
+            # aired missing and queued episode (one airing later can't be in it), whichever it is
+            need = {it["e"]["id"] for it in missing if it["aired"]} | {it["e"]["id"] for it in queued}
+            covers_all = any(need <= {r.get("episodeId") for r in by_dl.get(downloads.dl_key(it["q"]), [])}
+                             for it in queued)
+            if queued and covers_all:
+                rec["grabbed"] = time.time()
             elif queued or arrived:
                 came = sorted((it["e"]["seasonNumber"], it["e"]["episodeNumber"]) for it in queued + arrived)
                 util.log(f"{label}: {p['s']['title']} {util.ep_label(came)} turned up as single episodes: "
@@ -345,6 +348,9 @@ def whole_grab(A, st, dry, label, ctx):
                          f"grabbing season pack {fits[0]['title'][:80]} ({fits[0]['size'] / 1e9:.1f} GB) for "
                          f"{title} S{u['n']}, kept as a whole season"):
                 rec["grabbed"] = time.time()
+                rec["size"] = fits[0]["size"]     # (what it holds now: the pack grabbed, not the estimate)
+            else:
+                rec["tried"] = now - settings.WHOLE_GRAB_RETRY + 3600   # (retried in an hour, as logged)
             return True
         best = next((r for r in ok if r["size"] <= ctx["capacity"]), None)
         if best and best["size"] != rec["size"]:
@@ -803,8 +809,8 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
         util.log(f"{label}: {by_id[sid]['title']} {', '.join(parts)}: deleted from disk, asking Sonarr to rescan", dry)
         if not dry:
             # watched or skipped: not wanted again (checked on fresh data: not an upgrade's old path)
-            gone_ids = {x["id"] for x in eps}
-            ids = [e["id"] for e in apps.episodes(A, d, sid, fresh=True) if e["monitored"] and e["id"] in gone_ids
+            sid_gone = {x["id"] for x in eps}
+            ids = [e["id"] for e in apps.episodes(A, d, sid, fresh=True) if e["monitored"] and e["id"] in sid_gone
                    and not apps.ep_on_disk(e)]
             if ids:
                 S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})
@@ -1071,6 +1077,9 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
             else:
                 deferred.add(eid)
             continue
+        if it["kind"] == "queued" and it["in"] and it["kept"]:
+            continue                    # downloading past the next AHEAD_HOURS: kept, not monitored (so a
+                                        # failed one isn't replaced out there); paused once it's on disk
         if it["in"]:
             if not e["monitored"]:
                 acts["monitor"].append((p, it))
@@ -1278,6 +1287,8 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
                 cache.pop(mid)
     # forget season packs once nothing of them is queued and they're a month old
     for key, pk in list(st.get("packs", {}).items()):
+        if pk.get("ts", 0) == 0:
+            continue                    # (ts 0: to be looked up again now, a stalled or fake pack: not old)
         if int(key.split(":")[0]) in ctx["my_sids"] and time.time() - pk.get("ts", 0) > 30 * 86400 \
                 and pk.get("dl") not in by_dl:
             st["packs"].pop(key)

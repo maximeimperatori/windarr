@@ -4130,8 +4130,9 @@ def t_follow(aw, ver):
     if hasattr(aw, "prune_empty"):
         show = {"id": 80, "tvdbId": 800, "title": "X", "year": 2020, "path": "/Volumes/Alice/Series/X", "tags": [1],
                 "statistics": {"episodeFileCount": 0}, "status": "continuing", "monitorNewItems": "none"}
-        d = {"series": [show], "movies": [], "queue": [], "rqueue": [], "_eps": {80: base}}
-        st = {"prune_seen": {"series:80": now - aw.PRUNE_AFTER - 60}, "following": {"80": {"user": "alice", "after": 3}}}
+        d = {"series": [show], "movies": [], "queue": [], "rqueue": [], "_eps": {80: base}, "tv_requests": {},
+             "following": {"80": {"user": "alice", "after": 3}}}   # (follow_caught_up ran before it)
+        st = {"prune_seen": {"series:80": now - aw.PRUNE_AFTER - 60}}
         A = apis(aw, sonarr={("DELETE", "/series/80"): None},
                  seerr={("GET", "/media"): {"results": [], "pageInfo": {"results": 0}}})
         saved, aw.FOLLOW_SEASONS = aw.FOLLOW_SEASONS, True
@@ -4141,11 +4142,58 @@ def t_follow(aw, ver):
             aw.FOLLOW_SEASONS = saved
         check(ver, "follow: prune leaves a followed show (monitorNewItems none)",
               err is None and not any(c[0] == "DELETE" for c in A["sonarr"].calls), f"err={err!r} {A['sonarr'].calls}")
+        # general review: a running show whose request covers later seasons isn't pruned either
+        all_out = [ep(1, 1, -900), ep(2, 2, 90)]   # S1 out when requested, S2 announced later
+        d = {"series": [dict(show, id=81, tvdbId=810)], "movies": [], "queue": [], "rqueue": [], "_eps": {81: all_out},
+             "tv_requests": {810: [("alice", aw.parse_ts(iso(now - 400 * 86400)), {1}, "alice")]}, "following": {}}
+        st = {"prune_seen": {"series:81": now - aw.PRUNE_AFTER - 60}}
+        A = apis(aw, sonarr={("DELETE", "/series/81"): None},
+                 seerr={("GET", "/media"): {"results": [], "pageInfo": {"results": 0}}})
+        _, err, _ = run_quiet(aw.prune_empty, A, d, st, False)
+        check(ver, "prune leaves a running show whose request covers later seasons",
+              err is None and not any(c[0] == "DELETE" for c in A["sonarr"].calls), f"err={err!r} {A['sonarr'].calls}")
     show = {"id": 80, "tvdbId": 800, "status": "continuing", "monitorNewItems": "none"}
     d = {"_eps": {80: base}, "following": {"80": {"user": "alice", "after": 3}}, "tv_requests": {}}
     _, err, _ = run_quiet(aw.owner_waiting, apis(aw), d, {}, show, True, "alice", {3})
     w = aw.owner_waiting(apis(aw), d, {}, show, True, "alice", {3}) if err is None else None
     check(ver, "follow: a followed show's owner is waiting (it isn't moved)", w is True, f"err={err!r} w={w}")
+
+def t_general_review(aw, ver):
+    """Fixes from the general code review before 0.5.2."""
+    # two torrents stuck in error, room for one: only one is resumed
+    A = apis(aw, qbit={("POST", "/torrents/start"): None})
+    ts = [{"hash": f"H{i}", "state": "error", "content_path": f"/Volumes/Alice/Downloads/x{i}", "category": "tv",
+           "amount_left": 40e9, "name": f"x{i}"} for i in (1, 2)]
+    st = {}
+    _, err, out = run_quiet(aw.resume_errored, A, {"_torrents": ts}, st, "/Volumes/Alice/", 50e9, False, "alice",
+                            owners(aw, {"tv"}))
+    check(ver, "general review: torrents stuck in error are resumed only while their rest fits, together",
+          err is None and len(st.get("resumed", {})) == 1, f"err={err!r} resumed={st.get('resumed')}\n{out}")
+
+    # a ghost pack re-grabbed for E7 imports E7 only, not the watched and deleted E1-E6
+    h = "A" * 40
+    eps = [{"id": i, "seasonNumber": 1, "episodeNumber": i, "monitored": i == 7, "hasFile": False} for i in range(1, 8)]
+    q = {"id": f"ghost:{h}", "ghost": True, "downloadId": h, "seriesId": 9, "episodeId": 7, "sizeleft": 0,
+         "outputPath": "/Volumes/Alice/Downloads/complete/Pack", "title": "Pack"}
+    d = {"series": [{"id": 9, "path": "/Volumes/Alice/Series/X"}], "queue": [q], "rqueue": [], "_eps": {9: eps}}
+    cands = [{"path": f"/Volumes/Alice/Downloads/complete/Pack/e{i}.mkv", "series": {"id": 9},
+              "episodes": [{"id": i}], "rejections": []} for i in range(1, 8)]
+    A = apis(aw, sonarr={("GET", "/manualimport"): cands, ("POST", "/command"): None})
+    st = {}
+    _, err, out = run_quiet(aw.unblock_imports, A, d, st, "/Volumes/Alice/", False, "alice")
+    posts = [c[3] for c in A["sonarr"].calls if c[:2] == ("POST", "/command")]
+    got = [f["episodeIds"] for f in posts[0]["files"]] if posts else None
+    check(ver, "general review: a ghost pack imports only the episodes the window wants",
+          err is None and got == [[7]], f"err={err!r} got={got}\n{out}")
+
+    # a torrent list answered with an error: no torrents this run, nothing raised
+    class Bad:
+        def torrents(self):
+            raise RuntimeError("Transmission torrent-get: 'some error'")
+    t, err, _ = run_quiet(aw.torrents, {"torrent": Bad()}, {})
+    check(ver, "general review: a torrent client answering with an error is skipped for the run", err is None and t is None,
+          f"err={err!r} t={t}")
+
 
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
 
@@ -4275,7 +4323,7 @@ def t_ahead_hours(aw, ver):
             setattr(aw, k, v)
 
 
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")
