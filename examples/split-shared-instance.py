@@ -467,11 +467,10 @@ def main(argv=None):
                                     args.apply, args.timeout, say))
         for s in splits:
             s.check()
-    except Refused as e:
+    except (Refused, Unreachable, AppError) as e:
         print(f"refused, nothing changed: {e}")
-        return 2
-    except (Unreachable, AppError) as e:
-        print(f"refused, nothing changed: {e}")
+        if lock is not None:
+            lock.close()
         return 2
     say(f"{'' if args.apply else '[dry run] '}moving {args.user}'s titles (stored under {vol})")
     moves, removed, stopped = {}, [], None
@@ -498,8 +497,9 @@ def main(argv=None):
                         by_num = {(e["seasonNumber"], e["episodeNumber"]): e["id"] for e in s.episodes(s.new, nid)}
                         eps = {e["id"]: by_num[(e["seasonNumber"], e["episodeNumber"])]
                                for e in s.episodes(s.old, t["id"]) if (e["seasonNumber"], e["episodeNumber"]) in by_num}
-                        moves[t["id"]] = (nid, eps)
                     s.remove(t)
+                    if s.tv:            # (gone from the old instance: its records go to the new ids)
+                        moves[t["id"]] = (nid, eps)
                     s.moved.append((t, nid))
                     removed.append(f"{s.kind} {t.get('title')}")
                     say(f"  moved {s.kind} {t.get('title')}: new id {nid}, removed from the old {s.old.app} (its files "
@@ -510,13 +510,14 @@ def main(argv=None):
     except Unreachable as e:
         stopped = e
         say(f"stopped: {e}. What was done so far is kept; run this again once it answers")
-    if args.apply and os.path.exists(os.path.dirname(state_path) or "."):
-        for line in rekey(st, args.user, moves):
-            say(f"  windarr's record: {line}")
-        if st:
-            write_state(state_path, st)
-    if lock is not None:
-        lock.close()
+    finally:                           # (also on Ctrl-C or a bug: what was moved keeps its records)
+        if args.apply and os.path.exists(os.path.dirname(state_path) or "."):
+            for line in rekey(st, args.user, moves):
+                say(f"  windarr's record: {line}")
+            if st:
+                write_state(state_path, st)
+        if lock is not None:
+            lock.close()
     bad = sum(len(s.failed) + len(s.refused) for s in splits)
     if not args.apply:
         say("dry run: nothing was changed (run with --apply to do it)")

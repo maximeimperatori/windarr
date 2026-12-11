@@ -87,12 +87,13 @@ def migrate(st, label, users):
     followed for another user (their titles leave these instances), stuck leftovers in another
     user's folders, folder markers of another user's space (each goes to its user). 0.6's records of
     shared titles are dropped, and so are its marks of titles logged as stored elsewhere (warned:
-    they'd keep those titles from being pushed). Refuses (ValueError) to overwrite a record the user
+    they'd keep those titles from being pushed). The moved follows and drops lose 0.6's "user" field
+    (a record in a user's state is theirs). Refuses (ValueError) to overwrite a record the user
     already has.
-    Returns what moved, for the log."""
+    Returns (what moved, what was dropped), for the log."""
     keys = legacy_keys(st)
     mine = user_state(st, label)
-    both = [k for k in keys if k in mine and k not in ("folder_markers", "stuck_leftovers")]
+    both = [k for k in keys if k in mine and k not in ("folder_markers", "stuck_leftovers", "warned")]
     if both:
         raise ValueError(f"{label} already has {', '.join(both)} in the state: not overwritten")
     for k in keys:
@@ -100,7 +101,8 @@ def migrate(st, label, users):
         if k == "warned":              # (0.6's "stored elsewhere" log marks: a push now, stray_titles)
             continue
         if k in ("dropped", "following") and isinstance(v, dict):
-            v = {sid: x for sid, x in v.items() if not isinstance(x, dict) or x.get("user") in (None, label)}
+            v = {sid: ({f: y for f, y in x.items() if f != "user"} if isinstance(x, dict) else x)
+                 for sid, x in v.items() if not isinstance(x, dict) or x.get("user") in (None, label)}
         if k == "folder_markers":      # (each to the user whose space it is)
             for vol in v or []:
                 who = next((u for u, cfg in users.items() if cfg["volume"] == vol), None)
@@ -116,4 +118,4 @@ def migrate(st, label, users):
     for k in DROPPED_KEYS:
         st.pop(k, None)
     st.pop("fp", None)                 # (the next run is a full one)
-    return keys
+    return [k for k in keys if k != "warned"], [k for k in keys if k == "warned"]

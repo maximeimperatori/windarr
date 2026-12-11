@@ -133,10 +133,15 @@ def route_requests(A, shared, st, dry):
     override rules only run when a request is made). Only tv and movie requests, not 4K, of a
     windarr user with an instance for the type. A tv request's body carries its own seasons
     (SeerrNG refuses one without: "Missing seasons"); one with no seasons can only be refused, so
-    it isn't sent: pushed as a refusal. With a default server for the type it's left alone too.
-    Routed: Seerr's answer is the request, approved, at that server; it's updated in place in the
-    run's request list (status, serverId, updatedAt: the users' data holds the same objects), so
-    its requester keeps their share in the title (apps.who_has) while Seerr sends it on. Any other
+    it isn't sent: pushed as a refusal, and so is one that asks for single episodes (SeerrNG's partial
+    requests: sending its seasons would make them whole). With a default server for the type it's
+    left alone too. Seerr answering with a 5xx (e.g. "Try again later"): tried again next full run,
+    no push.
+    Routed: Seerr's answer is the request, approved, at that server. It stays in the run's request
+    list as gathered (failed: still open, so its requester keeps their share in the title,
+    apps.who_has, and nothing this run takes it as approved: Seerr sends it to Sonarr/Radarr only
+    after answering, so a search now would come before its seasons are monitored); the next run
+    sees it approved. Any other
     answer is a refusal: one push per request (st["route_pushed"], request ids, kept while they're
     still failed without a destination), tried again every full run. A run-level step, on full
     runs only. A dry run says what it would send. Returns the routed request ids."""
@@ -160,6 +165,8 @@ def route_requests(A, shared, st, dry):
             body["seasons"] = sorted({x["seasonNumber"] for x in r.get("seasons") or [] if "seasonNumber" in x})
             if not body["seasons"]:
                 why = "it has no seasons"
+            elif any(x.get("episodeNumbers") for x in r.get("seasons") or []):
+                why = "it asks for single episodes, which windarr's routing would turn into whole seasons"
         util.log(f"send Seerr {what} to {who}'s {app.capitalize()}: it has no destination"
                  + (f" (not sent: {why})" if why else ""), dry)
         if dry:
@@ -168,20 +175,28 @@ def route_requests(A, shared, st, dry):
             try:
                 ans = A["seerr"].call("PUT", f"/request/{r['id']}", body=body)
             except util.ApiError as e:
+                if isinstance(e.status, int) and 500 <= e.status < 600:   # (e.g. "Try again later": not a refusal)
+                    util.log(f"  Seerr couldn't take it now, tried again next full run: {str(e)[:150]}")
+                    continue
                 ans, why = None, str(e)[:120]
             else:
                 ok = isinstance(ans, dict) and ans.get("status") == 2 and ans.get("serverId") == sid
                 if not ok:             # (a 2xx that didn't approve it, e.g. "No seasons available to request")
                     why = (ans.get("message") if isinstance(ans, dict) else None) or "Seerr didn't approve it"
+                elif r["type"] == "tv":    # (approved, but another request covers some of its seasons)
+                    got = {x.get("seasonNumber") for x in ans.get("seasons") or []}
+                    left = [n for n in body["seasons"] if n not in got]
+                    if got and left:
+                        util.log(f"  (Seerr left out season(s) {', '.join(map(str, left))}: another request "
+                                 f"covers them)")
             if why is not None:
                 util.log(f"  Seerr refused it: {why[:150]}")
-            else:                      # (the run's data: what Seerr made of it)
-                r.update(status=2, serverId=sid, updatedAt=ans.get("updatedAt") or util.utc_iso(time.time()))
         if why is not None:
             stuck.add(r["id"])
             if r["id"] not in pushed:
                 msgs.append(f"Seerr {what} failed and has no destination, and windarr couldn't send it to {who}'s "
-                            f"{app.capitalize()} ({why}). Pick a destination for it in Seerr: Requests, edit.")
+                            f"{app.capitalize()}: {why}. Look at it in Seerr (Requests): give it a destination, or "
+                            f"delete it.")
             continue
         routed.add(r["id"])
     if msgs:
@@ -477,18 +492,23 @@ def tidy_seerr_deleted(A, d, dry, others):
     Only TV rows with a Sonarr of theirs, movie rows with a Radarr, and never a row another user's
     instance or request has a share in (others_have). Entries Seerr touched in the last hour are
     skipped: a request approved during this run isn't in the Radarr/Sonarr data fetched at its start
-    and would look like a leftover."""
+    and would look like a leftover. A row without its own updatedAt (SeerrNG's media list) was
+    touched when the newest of its requests was (row_touched)."""
     media = apps.seerr_media(A, d)
     recent = datetime.now(timezone.utc).timestamp() - 3600
+    touched_by = row_touched(d.get("all_requests") or d.get("requests") or [])
     tv = {s["tvdbId"]: s for s in d["series"] if s.get("tvdbId")}
     mv = {m["tmdbId"]: m for m in d["movies"] if m.get("tmdbId")}
     gone = set()
     for m in media:
         if m.get("status") not in (3, 7):   # 3 = processing, 7 = deleted (the whole title)
             continue
-        touched = util.parse_ts(m.get("updatedAt"))
-        if touched is None or touched.timestamp() > recent:
-            continue                        # possibly a request from this very minute: next time
+        if "updatedAt" in m:                # (stock Seerr: the row's own)
+            touched = util.parse_ts(m.get("updatedAt"))
+            if touched is None or touched.timestamp() > recent:
+                continue                    # possibly a request from this very minute: next time
+        elif touched_by.get(m.get("id"), 0) > recent:
+            continue                        # (SeerrNG: a request of it changed this last hour)
         if m.get("mediaType") not in apps.MEDIA_APPS:
             continue                        # (music, books, ...: SeerrNG's, never windarr's)
         is_tv = m["mediaType"] == "tv"
@@ -522,6 +542,20 @@ def tidy_seerr_deleted(A, d, dry, others):
         gone.add(m["id"])
     if gone:                                # (gone from the run's list: a later user mustn't clear it again)
         d["_seerr_media"] = [x for x in d["_seerr_media"] if x["id"] not in gone]
+
+
+def row_touched(requests):
+    """When each Seerr media row last changed, by its requests (every user's: the run's request list):
+    media id -> the newest of their updatedAt and their media's updatedAt (SeerrNG's media list has
+    no updatedAt of its own; its request list carries the full media). A row without a request has
+    nothing recent to protect: not in it."""
+    out = {}
+    for r in requests:
+        media = r.get("media") or {}
+        for ts in (util.parse_ts(r.get("updatedAt")), util.parse_ts(media.get("updatedAt"))):
+            if ts is not None and media.get("id") is not None:
+                out[media["id"]] = max(out.get(media["id"], 0), ts.timestamp())
+    return out
 
 
 def prune_empty(A, d, st, dry, others):

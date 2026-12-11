@@ -106,8 +106,10 @@ def gather_shared(A, st):
     """What every user's run shares, fetched once: Seerr's requests, the users' played files in
     Jellyfin (and the memory of them), and the torrent list. Each user's data takes it by reference
     (gather_user), and share_back() keeps it in line with what a user's steps changed."""
+    requests = util.paged(A["seerr"], "/request", sort="modified", filter="all")
     d = {
-        "requests": util.paged(A["seerr"], "/request", sort="modified", filter="all"),
+        "requests": requests,
+        "all_requests": requests,  # (every user's: what the users' data takes along, for Seerr's media rows)
         "played": {},
         "arr_owners": downloads.arr_owners(st),   # (from the setup check: what marks a torrent as Sonarr's/Radarr's)
     }
@@ -164,7 +166,8 @@ def gather_shared(A, st):
 
 # what a user's data takes from the shared data by reference, and gives back after their steps
 # (share_back): a step that drops entries reassigns these lists (deleted torrents, cleared media)
-SHARED = ("played", "played_seen", "arr_owners", "_torrents", "_tfiles", "_seerr_media", "_stall_stuck", "_progress")
+SHARED = ("played", "played_seen", "arr_owners", "_torrents", "_tfiles", "_seerr_media", "_stall_stuck", "_progress",
+          "all_requests")
 
 
 def share(shared, d):
@@ -329,9 +332,11 @@ def fingerprint(shared, users, down=()):
 
 
 def seerr_media(A, d):
-    """Seerr's media list, fetched once per run (callers that delete entries update the cache)."""
+    """Seerr's media list, fetched once per run (callers that delete entries update the cache).
+    Everything, sorted by when it changed: no filter (SeerrNG refuses "all", stock Seerr's default is
+    everything), and a sort both know (SeerrNG refuses a query without one)."""
     if "_seerr_media" not in d:
-        d["_seerr_media"] = util.paged(A["seerr"], "/media", filter="all")
+        d["_seerr_media"] = util.paged(A["seerr"], "/media", sort="modified")
     return d["_seerr_media"]
 
 

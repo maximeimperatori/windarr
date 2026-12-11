@@ -21,6 +21,7 @@ import argparse
 import ast
 import contextlib
 import fcntl
+import glob
 import importlib.machinery
 import importlib.util
 import io
@@ -2597,6 +2598,8 @@ def t_jf(aw, ver):
     d, err, _ = run_quiet(gather, aw, A, st)
     check(ver, "gather: stale Jellyfin user id is refetched", err is None and st["jf_uids"]["alice"] == "new"
           and d["played"]["alice"], f"err={err!r}")
+    check(ver, "gather: a user's data carries every user's Seerr requests (for Seerr's media rows)",
+          err is None and "all_requests" in d, f"err={err!r} keys={sorted(d or {})}")
 
 
 # ------------------------------------------------------------------ review 10 (2026-11-30)
@@ -5141,7 +5144,10 @@ def _t_instances(aw, ver, now, old):
     def not_approved(p, b, f):          # (SeerrNG: every season covered by another active request)
         return {"message": "No seasons available to request"}
     results = {}
-    for name, answer in (("error", no), ("202", not_approved)):
+    other_server = lambda p, b, f: {"status": 2, "serverId": 99}          # (approved, but somewhere else)
+    not_status2 = lambda p, b, f: {"status": 1, "serverId": b["serverId"]}   # (at that server, but pending)
+    for name, answer in (("error", no), ("202", not_approved), ("other server", other_server),
+                         ("not approved", not_status2)):
         sent, tries = [], 0
         aw.notify = lambda title, body, urgent=False: sent.append(body) or True
         try:
@@ -5157,10 +5163,48 @@ def _t_instances(aw, ver, now, old):
             aw.notify = lambda title, body, urgent=False: None
         mine = [b for b in sent if "#11" in b and "no destination" in b]
         results[name] = (err, err2, tries, len(mine), pushed, st.get("route_pushed"),
-                         name != "202" or "No seasons available" in "".join(mine))
-    check(ver, "C4: a request Seerr won't route (an error, or an answer that doesn't approve it) is pushed once, "
-               "tried again every full run, forgotten once gone",
+                         (name != "202" or "No seasons available" in "".join(mine))
+                         and "Look at it in Seerr (Requests): give it a destination, or delete it" in "".join(mine))
+    check(ver, "C4: a request Seerr won't route (an error, an answer that doesn't approve it, or approves it at another "
+               "server) is pushed once, saying what Seerr answered, tried again every full run, forgotten once gone",
           all(r[:6] == (None, None, 2, 1, [11], None) and r[6] for r in results.values()), f"{results}")
+    # a 5xx answer ("Try again later") isn't a refusal: tried again next full run, no push, not remembered
+    def busy(p, b, f):
+        e = ApiErr("Seerr PUT /request/11: HTTP 503 b'Unable to verify all unavailable seasons. Try again later.'")
+        e.status = 503
+        raise e
+    sent, tries = [], 0
+    aw.notify = lambda title, body, urgent=False: sent.append(body) or True
+    try:
+        st = {}
+        for _ in range(2):
+            st.pop("fp", None)
+            _, st, err, _ = whole_run(reqs=requests + failed[:1], tweak=refusing(busy), st=st)
+            tries += sum(1 for c in aw.make_apis()["seerr"].calls if c[:2] == ("PUT", "/request/11"))
+    finally:
+        aw.notify = lambda title, body, urgent=False: None
+    check(ver, "C4: Seerr answering 5xx to the routing is tried again next full run, without a push or a memory",
+          err is None and tries == 2 and not [b for b in sent if "#11" in b] and "route_pushed" not in st,
+          f"{err!r} tries={tries} sent={sent} st={st.get('route_pushed')}")
+    # a request for single episodes (SeerrNG's partial requests) isn't routed: its seasons would become
+    # whole; one Seerr approves with fewer seasons than sent says which were left out
+    partial = req(27, None, 2, media={"tvdbId": 500}, status=4, updatedAt=old,
+                  seasons=[{"seasonNumber": 1, "episodeNumbers": [1, 2]}], **nosrv)
+    two = dict(failed[1], seasons=seasons(1, 2))
+
+    def fewer(own, A):
+        alice_radarr(own, A)
+        A["seerr"].routes[("PUT", "/request/12")] = lambda p, b, f: dict(approve(p, b, f), seasons=seasons(1))
+    sent = []
+    aw.notify = lambda title, body, urgent=False: sent.append(body) or True
+    try:
+        _, st, err, out = whole_run(reqs=requests + [partial, two], tweak=fewer)
+    finally:
+        aw.notify = lambda title, body, urgent=False: None
+    puts = [c[1] for c in aw.make_apis()["seerr"].calls if c[0] == "PUT"]
+    check(ver, "C4: a partial (single episodes) request isn't routed but pushed; seasons Seerr left out are logged",
+          err is None and puts == ["/request/12"] and len([b for b in sent if "#27" in b and "single episodes" in b]) == 1
+          and "left out season(s) 2" in out, f"{err!r} puts={puts} sent={sent}\n{out}")
     # a non-ApiError inside it (a bug) is the run's failure, alerted
     def buggy(p, b, f):
         raise ValueError("a bug while routing")
@@ -5201,18 +5245,19 @@ def _t_instances(aw, ver, now, old):
     found = {}
     for name, answer in (("routed", approve), ("refused", no)):
         st = {"users": {u: {"baseline_done": True, "requests_done": [1, 2, 3]} for u in ("alice", "bob", "carol")}}
-        searches, outs = [], ""
+        searched = lambda own: [c[3] for c in own["bob"]["sonarr"].calls if c[:2] == ("POST", "/command")
+                                and c[3]["name"] == "SeriesSearch"]
         own, st, e1, o1 = whole_run(reqs=requests + failed[1:], tweak=bobs_no_window(answer), st=st)
-        searches += [c[3] for c in own["bob"]["sonarr"].calls if c[:2] == ("POST", "/command")
-                     and c[3]["name"] == "SeriesSearch"]
+        first = searched(own)
         approved = [dict(failed[1], status=2, serverId=2, failureReason=None)]
         own, st, e2, o2 = whole_run(reqs=requests + approved, tweak=bobs_no_window(answer), st=st)
-        searches += [c[3] for c in own["bob"]["sonarr"].calls if c[:2] == ("POST", "/command")
-                     and c[3]["name"] == "SeriesSearch"]
-        found[name] = (e1, e2, searches, "#12" in o1 + o2)
-    # (routed: approved in this run's data already, so searched in this run when the series is there)
-    check(ver, "C4: a request for a no-window series is searched once Seerr shows it approved (routed or refused)",
-          all(f == (None, None, [{"name": "SeriesSearch", "seriesId": 10}], True) for f in found.values()), f"{found}")
+        found[name] = (e1, e2, first, searched(own), "#12" in o2)
+    # (routed: not searched in the run that routes it: Seerr sends it to Sonarr only after answering,
+    # and a search then would come before its seasons are monitored)
+    check(ver, "C4: a request for a no-window series is searched once Seerr shows it approved (the run after routing "
+               "it, or a refusal), not in the run that routes it",
+          all(f == (None, None, [], [{"name": "SeriesSearch", "seriesId": 10}], True) for f in found.values()),
+          f"{found}")
 
     # a title stored outside its user's space: left alone, pushed once (not a setup problem), pushed
     # again only if it strays again; a dry run says it and remembers nothing
@@ -5317,6 +5362,31 @@ def t_seerr_rows(aw, ver):
     check(ver, "seerr rows: other media types (music, books) are left alone: no clearing, no owner, no share",
           e6 is None and not A["seerr"].calls and owner is None and shares == {},
           f"{e6!r} calls={A['seerr'].calls} owner={owner} shares={shares}")
+    # SeerrNG's media list: "filter=all" and a missing sort are refused (400), its rows have no
+    # updatedAt. The tidy step still works: what it should is reset or cleared, and a row whose only
+    # sign of a recent change is a request updated a minute ago is left alone
+    def ng_media(p, b, f):
+        if p.get("filter") not in (None, "available", "partial", "allavailable", "processing", "pending") \
+                or p.get("sort") not in ("modified", "mediaAdded"):
+            raise ApiErr("Seerr GET /media: HTTP 400 b'Filter must be valid.'")
+        rows = [{"id": 81, "mediaType": "tv", "tvdbId": 600, "status": 7, "tmdbId": 1},
+                {"id": 82, "mediaType": "movie", "tmdbId": 920, "status": 7},
+                {"id": 83, "mediaType": "movie", "tmdbId": 930, "status": 7}]
+        return {"results": [dict(x, mediaAddedAt=old, status4k=1) for x in rows], "pageInfo": {"results": 3}}
+    A = apis(aw, seerr={("GET", "/media"): ng_media, ("POST", "/media/81/unknown"): None,
+                        ("DELETE", "/media/82"): None, ("DELETE", "/media/83"): None})
+    now_iso = iso(time.time() - 60)
+    reqs = [{"id": 9, "type": "movie", "status": 5, "serverId": 1, "updatedAt": old,          # (completed: no share)
+             "media": {"id": 82, "tmdbId": 920, "status": 7, "updatedAt": now_iso}},
+            {"id": 10, "type": "movie", "status": 5, "serverId": 1, "updatedAt": old,
+             "media": {"id": 83, "tmdbId": 930, "status": 7, "updatedAt": old}}]
+    d = {"user": "alice", "movies": [], "requests": reqs, "all_requests": reqs,
+         "series": [{"id": 1, "tvdbId": 600, "title": "Y", "path": "/Volumes/Alice/Series/Y", "statistics": {}}]}
+    _, e7, out7 = tidy(A, d, {})
+    calls = sorted(c[:2] for c in A["seerr"].calls if c[0] != "GET")
+    check(ver, "seerr rows: SeerrNG's media list (no 'all' filter, a sort, no updatedAt): reset and cleared as they "
+               "should be; a row whose request changed a minute ago is left alone",
+          e7 is None and calls == [("DELETE", "/media/83"), ("POST", "/media/81/unknown")], f"{e7!r} calls={calls}\n{out7}")
     # a pruned title another user has too keeps its Seerr row (and every user's requests on it)
     A = apis(aw, seerr=dict(routes))
     d = {"user": "alice", "_seerr_media": [row(91, "movie", 900)]}
@@ -5541,6 +5611,16 @@ def _t_state_users(aw, ver):
     rc5, _, o5 = main("--migrate-state", "alice")
     check(ver, "state users: a refused --migrate-state exits 1 and changes nothing",
           rc5 == 1 and store.get("deferred") == [1] and store["users"]["alice"] == {"deferred": [5]}, f"rc={rc5} {o5}")
+    # 0.6's warned is dropped, not moved, and a user who has warned already isn't a reason to refuse;
+    # the follows and drops moved lose 0.6's "user" field
+    store.clear()
+    store.update({"warned": [4], "following": {"5": {"user": "alice", "after": 1}, "6": {"user": "bob", "after": 2}},
+                  "users": {"alice": {"warned": [3]}}})
+    rc6, _, o6 = main("--migrate-state", "alice")
+    check(ver, "state users: --migrate-state drops warned (says so, refuses nothing for it) and strips the old user field",
+          rc6 == 0 and "dropped: warned" in o6 and "warned" not in o6.split("dropped")[0]
+          and store["users"]["alice"].get("following") == {"5": {"after": 1}} and "warned" not in store,
+          f"rc={rc6} {o6} {store}")
     # --release: one user's Sonarr down doesn't stop the others'; by hand it says who was left out
     def down(p, b, f):
         raise aw.Outage("Sonarr (alice) unreachable: ConnectionRefusedError")
@@ -5916,27 +5996,56 @@ def _t_setup_errors(aw, ver, sent):
           isinstance(err, aw.SetupProblem) and isinstance(getattr(err, "windarr_outage", None), aw.Outage),
           f"{err!r} {getattr(err, 'windarr_outage', None)!r}")
 
-    # main() remembers setup problems and errors apart: a setup problem and an error answer from its
-    # user's instance in turn push once each, not every run
+    # main() remembers setup problems and errors apart, through the real run(): a setup problem and an
+    # error answer from its user's instance in turn push once each, not every run; a setup problem from
+    # anywhere (make_apis, the state, the check) is pushed again once it went (the setup check passed)
+    # and came back, also with only outages (or other errors) in between; "recovered" once
     problem = aw.SetupProblem(dict(known))
+    real = {k: getattr(aw, k) for k in ("check_setup", "gather_shared", "gather_user")}
 
     def runs(*seq, store=None):
         store = {} if store is None else store
         for what in seq:
-            def run(args, st, what=what):
+            F, own = setup()
+
+            def make(what=what):
+                if what == "M":
+                    raise aw.SetupProblem({"state:legacy": "y"})
+                if what == "Ebefore":
+                    raise ValueError("Seerr's settings.json half written")
+                return F
+
+            def check_fn(A, st, dry, *a, what=what):
                 if what == "setup":
-                    raise problem
+                    st["setup_problems"] = dict(known)
+                    return dict(known)
                 if what == "401":
+                    st["setup_problems"] = dict(known)
                     raise ApiErr("Sonarr (alice) GET /config/mediamanagement: HTTP 401", app="Sonarr (alice)",
                                  status=401) if "app" in ApiErr.__init__.__code__.co_varnames else ApiErr("x")
+                st["setup_problems"] = {}
+                return {}
+
+            def requests(p, b, f, what=what):
                 if what == "bug":
-                    raise ValueError("a bug")
-            aw.run = run
-            if what == "bug":
-                store.pop("setup_problems", None)   # (the setup check found nothing wrong this time)
-            elif what == "setup":
-                store["setup_problems"] = dict(known)
-            outs.append(main(store)[2])
+                    raise ValueError("a bug after the setup check")
+                if what == "O":
+                    raise aw.Outage("Seerr unreachable: ConnectionRefusedError")
+                return {"results": [], "pageInfo": {"results": 0}}
+            F["seerr"].routes.update({("GET", "/request"): requests,
+                                      ("GET", "/media"): {"results": [], "pageInfo": {"results": 0}}})
+            aw.make_apis, aw.check_setup = make, check_fn
+            # (a clean run: nothing in anyone's instances)
+            aw.gather_shared = lambda A, st: dict(zip(("requests", "all_requests"), [aw.paged(A["seerr"], "/request")] * 2),
+                                                  played={}, played_seen={}, arr_owners=None, torrents_fp=None)
+            aw.gather_user = lambda A, shared, label: dict(
+                {"user": label, "series": [], "movies": [], "queue": [], "rqueue": [], "roots": [], "tags": {},
+                 "rtags": {}, "requests": [], "tv_requests": {}}, **{k: shared[k] for k in aw.SHARED if k in shared})
+            try:
+                outs.append(main(store)[2])
+            finally:
+                for k, v in real.items():
+                    setattr(aw, k, v)
         return store
     outs = []
     sent.clear()
@@ -5948,6 +6057,12 @@ def _t_setup_errors(aw, ver, sent):
     sent.clear()
     runs("setup", "bug", "setup")
     back = list(sent)
+    sent.clear()
+    runs("setup", "O", "O", "setup")
+    back_outage = list(sent)
+    sent.clear()
+    runs("M", "Ebefore", "M", "Ebefore", "M")
+    before = list(sent)
     outs.clear()
     runs("setup", None, None)
     check(ver, "setup errors: a setup problem and an error in turn push once each, not every run",
@@ -5955,8 +6070,12 @@ def _t_setup_errors(aw, ver, sent):
     check(ver, "setup errors: an old state's pushed setup problem isn't pushed again; one that went and came back is",
           upgraded == [] and back == ["windarr: setup problem", "windarr failed", "windarr: setup problem"],
           f"upgraded={upgraded} back={back}")
+    check(ver, "setup errors: a setup problem back after only outage runs is pushed again; one from make_apis or the "
+               "state isn't pushed again for an error before the setup check",
+          back_outage == ["windarr: setup problem", "windarr: setup problem"]
+          and before == ["windarr: setup problem", "windarr failed"], f"outage={back_outage} before={before}")
     check(ver, "setup errors: 'recovered' is said once after a setup problem",
-          "recovered" in outs[1] and "recovered" not in outs[2], f"{outs}")
+          "recovered" in outs[1] and "recovered" not in outs[2], f"{[o[-900:] for o in outs]}")
 
     # the fingerprint leaves out media types windarr doesn't handle (a music request coming or changing)
     shared = {"played": {}, "requests": [{"id": 1, "type": "tv", "status": 2, "updatedAt": "a"}]}
@@ -6259,6 +6378,30 @@ def t_split(aw, ver):
           err is None and rc == 1 and "stopped" in out and 101 not in f["old-sonarr"].items
           and 301 in f["old-radarr"].items and list((after or {}).get("users", {}).get("chess", {}).get("following", {}))
           == [str(next(iter(f["new-sonarr"].items)))], f"rc={rc} {after}\n{out}")
+
+    # anything else stopping it midway (Ctrl-C, a bug): the series already moved keep their re-keyed
+    # records in the state file, and the lock is let go
+    f = instances()
+    f["new-radarr"].fail[("POST", "/movie")] = KeyboardInterrupt()
+    state = {"following": {"101": {"user": "chess", "after": 1, "title": "A"}}}
+    try:
+        rc, err, out, after, spath = run(f, state=state)
+    except KeyboardInterrupt:
+        rc, err, out, after, spath = "interrupted", None, "", None, None
+    if spath is None:                   # (run() didn't get to read the state: find it)
+        spath = sorted(glob.glob(os.path.join(base, "state-*", "state.json")))[-1]
+        after = json.load(open(spath))
+    lock_free = True
+    try:
+        with open(spath + ".lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_free = False
+    check(ver, "split: stopped midway by anything (Ctrl-C here), the moved series' records are still written, the "
+               "lock let go",
+          101 not in f["old-sonarr"].items and lock_free
+          and list((after or {}).get("users", {}).get("chess", {}).get("following", {}))
+          == [str(next(iter(f["new-sonarr"].items)))], f"rc={rc} {after}")
 
     # a title whose scan doesn't find its files stays in the old instance; exit 1
     f = instances(missing=("/Volumes/Chess/Series/A",))

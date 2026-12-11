@@ -272,10 +272,11 @@ def migrate_state(st, label, dry, source=None):
         print("nothing to migrate: the state holds no records of a shared Sonarr/Radarr")
         return
     try:
-        state.migrate(st, label, settings.USERS)
+        moved, dropped = state.migrate(st, label, settings.USERS)
     except ValueError as e:
         raise Refused(f"not migrated: {e}") from None
-    util.log(f"moved to {label}'s part of the state: {', '.join(keys)}"
+    util.log(f"moved to {label}'s part of the state: {', '.join(moved) or 'nothing'}"
+             + (f"; dropped: {', '.join(dropped)}" if dropped else "")
              + (" (a dry run: not saved)" if dry else ""), dry)
 
 
@@ -414,6 +415,9 @@ def run(args, st):
         check_error, problems = carrying(e), {}   # nothing was wrong: the run goes on, alerted after it
     if problems:
         raise carrying(util.SetupProblem(problems))   # (a dry run: main() prints it, exit 1)
+    # no setup problem holds, from any source (make_apis, the state, the check): one that comes back
+    # is pushed again (main()'s memory of the set last pushed goes)
+    cleared = bool(st.pop("setup_alerted", None)) if not args.dry_run else False
     clients.client_adapters(A, st)   # A["torrent"], A["usenet"]: the extras for the clients in use
     shared = apps.gather_shared(A, st)   # (Seerr, Jellyfin: everyone's; one down stops the run)
     # each user's own instances: one that can't be read leaves that user out of this run, not the others
@@ -435,11 +439,12 @@ def run(args, st):
             failure = worse(check_error, down) if down is not None else check_error
             mark(failure, [label for label in settings.USERS if label not in data], [])
             raise failure
-        return
+        return cleared
     rest = check_error                  # the run's failure apart from the users left out (`down`)
     step, box = steps()
-    # failed requests with no destination go to their requester's instance (updated in the run's data,
-    # before who_has: the requester keeps a share in the title while Seerr sends it on)
+    # failed requests with no destination go to their requester's instance (left in the run's data as
+    # gathered, failed: still a share for the requester in who_has, and not searched before the next
+    # run sees them approved)
     step(titles.route_requests, A, shared, st, args.dry_run)
     step(titles.misrouted_requests, A, shared, data, st, args.dry_run)   # (requests in another user's instance)
     step(checks.check_shared_space, {"roots": [r for d in data.values() for r in d["roots"]]}, st, args.dry_run)
@@ -557,6 +562,7 @@ def run(args, st):
             st.pop("fp", None)   # next run is a full one (a movie just looked up gets planned)
     if failure is not None:
         raise failure            # main() alerts (once per distinct error)
+    return cleared
 
 
 def steps(label=None):
@@ -738,8 +744,8 @@ def main():
                        f"Sonarr for shows missing their next episodes.")
                 alert("windarr: its state file was unreadable", msg)
                 st.pop("state_lost")       # (once pushed)
-            run(args, st)
-            if st.get("last_error") or st.get("setup_alerted") or st.get("outage_alerted"):
+            cleared = run(args, st)        # (True: run() let go of a pushed setup problem)
+            if st.get("last_error") or st.get("setup_alerted") or st.get("outage_alerted") or cleared is True:
                 util.log("recovered")
             st.pop("last_error", None)
             st.pop("setup_alerted", None)
@@ -803,12 +809,9 @@ def main():
             # setup problems and errors are remembered apart (an instance erring on and off between two
             # runs with the same setup problem mustn't push both every run): "setup_alerted" the set last
             # pushed (before it existed: last_error), "last_error" the error
-            if isinstance(e, util.SetupProblem):
-                memory = "setup_alerted" if "setup_alerted" in st else "last_error"
-            else:
-                memory = "last_error"
-                if not st.get("setup_problems"):
-                    st.pop("setup_alerted", None)   # (the setup problem went: a later one is pushed again)
+            # (setup_alerted goes once run() is past every setup problem: run(), after the check)
+            memory = ("setup_alerted" if "setup_alerted" in st else "last_error") \
+                if isinstance(e, util.SetupProblem) else "last_error"
             if by_hand:                              # (always said; not remembered, so the scheduled job alerts it)
                 util.log(msg)
                 rc = 1
