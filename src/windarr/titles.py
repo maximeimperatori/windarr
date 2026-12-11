@@ -138,10 +138,68 @@ def undo_rewatch_monitoring(A, d, s, req_seasons):
            if e["seasonNumber"] in req_seasons and e["monitored"] and not e["hasFile"] and e["id"] in deleted]
     if ids:
         A["sonarr"].call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})
-        for e in apps.episodes(A, d, s["id"]):
-            if e["id"] in ids:
-                e["monitored"] = False   # later steps read the cached list
+        apps.set_monitored(d, ids, False)   # later steps read the cached list
         util.log(f"  unmonitored {len(ids)} already-watched episodes of {s['title']} again")
+
+
+def undo_request_monitoring(A, d, st, it, is_tv, req_seasons, dry):
+    """Seerr monitored what a request asked for in the owner's library. When check_shared leaves
+    the request there (the requester can't watch it), switch off what wasn't monitored before it,
+    so nothing downloads for it: a movie not in the mon_movies snapshot; a show's episodes of the
+    requested seasons without a file that weren't monitored (mon_eps) or kept by the window, and
+    then the flag of a requested season with nothing monitored, nothing on disk and nothing kept.
+    Both snapshots are from the previous full run, before the request; without one: nothing
+    (as owner_waiting: assume the owner wanted it). Returns whether it changed something."""
+    if not is_tv:
+        snap = st.get("mon_movies")
+        if snap is None or it["id"] in snap or not it.get("monitored"):
+            return False
+        util.log(f"  unmonitor movie {it['title']} again: only the request that was left monitored it", dry)
+        if not dry:
+            A["radarr"].call("PUT", "/movie/editor", body={"movieIds": [it["id"]], "monitored": False})
+        it["monitored"] = False
+        return True
+    snap = (st.get("mon_eps") or {}).get(str(it["id"]))
+    if snap is None:
+        return False
+    kept = util.kept_ids(st)
+    before = set(snap) | kept
+    eps = apps.episodes(A, d, it["id"])
+    ids = [e["id"] for e in eps if e["seasonNumber"] in req_seasons and e["seasonNumber"] > 0 and e["monitored"]
+           and not e.get("hasFile") and e["id"] not in before]
+    if ids:
+        util.log(f"  unmonitor {len(ids)} episodes of {it['title']} again: only the request that was left "
+                 f"monitored them", dry)
+        if not dry:
+            A["sonarr"].call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})
+            apps.set_monitored(d, ids, False)
+    off = sorted(n for n in req_seasons if n > 0 and any(e["seasonNumber"] == n for e in eps)
+                 and not any(e["seasonNumber"] == n and (e["monitored"] and e["id"] not in ids or e.get("hasFile")
+                                                         or e["id"] in kept) for e in eps)
+                 and any(x["seasonNumber"] == n and x.get("monitored") for x in it.get("seasons", [])))
+    if off and not dry:
+        full = A["sonarr"].get(f"/series/{it['id']}")
+        for x in full["seasons"]:
+            if x["seasonNumber"] in off:
+                x["monitored"] = False
+        A["sonarr"].call("PUT", f"/series/{it['id']}", body=full)
+    for x in it.get("seasons", []):
+        if x["seasonNumber"] in off:
+            x["monitored"] = False
+    return bool(ids or off)
+
+
+def snapshot_monitoring(d, st):
+    """What's monitored at the end of a full run, for undo_request_monitoring next run: movies
+    (mon_movies) and, per show in a user's space whose episodes this run read, its monitored
+    episodes (mon_eps; the others keep theirs). Run once every request was looked at."""
+    st["mon_movies"] = sorted(m["id"] for m in d["movies"] if m.get("monitored"))
+    snap = dict(st.get("mon_eps") or {})
+    mine = {s["id"] for s in d["series"] if util.owner_of(s.get("path")) in settings.USERS}
+    for sid, eps in (d.get("_eps") or {}).items():
+        if sid in mine:
+            snap[str(sid)] = sorted(e["id"] for e in eps if e.get("monitored") and e["seasonNumber"] > 0)
+    st["mon_eps"] = {k: v for k, v in snap.items() if int(k) in mine}
 
 
 def episode_history(A, d, sid):
@@ -432,11 +490,13 @@ def check_shared(A, d, st, dry):
 
         def leave(msg, undo=True):
             """Not moved: tell, run no search for the request (handle_requests), and undo Seerr's
-            re-monitoring of what the owner already watched."""
+            monitoring for it: what wasn't monitored before it, and what the owner already watched."""
             msgs.append(msg)
             st.setdefault("requests_done", []).append(r["id"])
-            if undo and is_tv and not dry:
-                undo_rewatch_monitoring(A, d, it, req_seasons)
+            if undo:
+                undo_request_monitoring(A, d, st, it, is_tv, req_seasons, dry)
+                if is_tv and not dry:
+                    undo_rewatch_monitoring(A, d, it, req_seasons)
 
         if (is_tv, it["id"]) in moved:
             # two users asked for it at once: the first one got it. No undo_rewatch_monitoring: the

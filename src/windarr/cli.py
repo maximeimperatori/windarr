@@ -333,7 +333,7 @@ def run(args, st):
     # what was monitored before the next request comes in (owner_waiting); only once check_shared
     # looked at every request, or a request it didn't get to would be baked into the snapshot
     if not args.dry_run and d.get("_shared_done"):
-        st["mon_movies"] = sorted(m["id"] for m in d["movies"] if m.get("monitored"))
+        titles.snapshot_monitoring(d, st)
     # cleanup keeps a download whose Sonarr/Radarr lookup failed (it's retried every full run): if
     # that happens in LOOKUP_ALERT_RUNS full runs in a row that tried, leftovers would pile up
     # unseen: push once. Runs that looked nothing up (e.g. windows postponed) don't count either way

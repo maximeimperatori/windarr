@@ -183,6 +183,17 @@ def episodes(A, d, sid, fresh=False):
     return cache[sid]
 
 
+def set_monitored(d, ids, value):
+    """Keep the run's cached episodes in line with a monitoring change just sent to Sonarr: later
+    steps read them, and so does the end-of-run snapshot of what's monitored (titles.snapshot_monitoring)."""
+    ids = set(ids)
+    for key in ("_eps", "_eps_fresh"):
+        for eps in (d.get(key) or {}).values():
+            for e in eps:
+                if e["id"] in ids:
+                    e["monitored"] = value
+
+
 def file_on_disk(f):
     """A Sonarr/Radarr file record whose file is really there: they notice a deleted one only at
     their next rescan."""

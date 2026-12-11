@@ -815,6 +815,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
                    and not apps.ep_on_disk(e)]
             if ids:
                 S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})
+                apps.set_monitored(d, ids, False)
             S.call("POST", "/command", body={"name": "RescanSeries", "seriesId": sid})
         rescanned[str(sid)] = time.time()
     for sid in list(rescanned):
@@ -838,6 +839,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
         ids = [it["e"]["id"] for _, it in lst if it["e"]["monitored"]]
         if ids and not dry:
             S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})
+            apps.set_monitored(d, ids, False)
     if early_dequeued and not dry:
         # their files are deleted in the background: plan this user next run, with real numbers
         st["deferred"] = sorted(deferred)
@@ -1194,6 +1196,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
         ids = [it["e"]["id"] for _, it in acts["pause"]]
         if not dry:
             S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})
+            apps.set_monitored(d, ids, False)
         paused.update(ids)
         save_paused()     # right away: a failing call below mustn't lose what's unmonitored now
     if acts["resume"]:
@@ -1201,6 +1204,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
         ids = [it["e"]["id"] for _, it in acts["resume"]]
         if not dry:
             S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": True})
+            apps.set_monitored(d, ids, True)
         paused.difference_update(ids)
     save_paused()
     if acts["unmonitor"]:
@@ -1209,14 +1213,16 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
         ids = [it["e"]["id"] for _, it in off]
         if not dry:
             S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})
+            apps.set_monitored(d, ids, False)
         for i in ids:
             searched.pop(str(i), None)
             season_searched.pop(str(i), None)
     if acts["monitor"]:
         util.log(f"{label}: monitor (entered window): {names(acts['monitor'])}", dry)
         if not dry:
-            S.call("PUT", "/episode/monitor",
-                   body={"episodeIds": [it["e"]["id"] for _, it in acts["monitor"]], "monitored": True})
+            ids = [it["e"]["id"] for _, it in acts["monitor"]]
+            S.call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": True})
+            apps.set_monitored(d, ids, True)
     if acts["search"]:
         # a whole season in the window, aired and missing (nothing of it on disk or queued): a
         # season search, so Sonarr can pick a season pack; whatever it doesn't find gets an

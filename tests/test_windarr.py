@@ -3172,7 +3172,7 @@ def t_whole(aw, ver):
         check(ver, "whole seasons: a pack that doesn't fit now is reserved (the preferred one that fits the whole space)",
               r1["err"] is None and rec.get("size") == 18e9 and not rec.get("grabbed") and not r1["grabs"]
               and not r1["sent"] and r2["err"] is None and not r2["deleted"] and r2["lookups"] == 0
-              and set(sids[3:]) <= r2["unmonitored"] and not (set(sids) & r2["searched_eps"])
+              and set(sids[3:]) <= r1["unmonitored"] | r2["unmonitored"] and not (set(sids) & r2["searched_eps"])
               and "S1 whole season (18.0 GB): waiting for room" in r2["out"] and "does not fit" in r2["out"],
               f"1: {r1['err']!r} rec={rec} grabs={r1['grabs']} sent={r1['sent']}\n{r1['out']}\n"
               f"2: {r2['err']!r} deleted={r2['deleted']} unmon={sorted(r2['unmonitored'])} searched={r2['searched_eps']}\n{r2['out']}")
@@ -4370,6 +4370,77 @@ def t_final_review(aw, ver):
           f"hup={seen_hup} rc={rc2} err={e2!r} store={store}")
 
 
+def t_left_requests(aw, ver):
+    """A request left in another user's library: what Seerr monitored for it is switched off again."""
+    if not hasattr(aw, "undo_request_monitoring"):
+        return check(ver, "left requests: Seerr's monitoring undone", False, "not in this version")
+
+    def eps(mon2, file1=True):
+        return [{"id": 1, "seasonNumber": 1, "episodeNumber": 1, "monitored": True, "hasFile": file1},
+                {"id": 2, "seasonNumber": 2, "episodeNumber": 1, "monitored": mon2, "hasFile": False},
+                {"id": 3, "seasonNumber": 2, "episodeNumber": 2, "monitored": mon2, "hasFile": False}]
+
+    def setup(st, ep_list):
+        show = {"id": 50, "tvdbId": 500, "title": "X", "year": 2020, "path": "/Volumes/Alice/Series/X", "tags": [],
+                "statistics": {"episodeFileCount": 1}, "status": "ended", "seriesType": "standard",
+                "seasons": [{"seasonNumber": 1, "monitored": True}, {"seasonNumber": 2, "monitored": True}]}
+        r = {"id": 7, "type": "tv", "status": 2, "media": {"tvdbId": 500}, "requestedBy": {"id": 2},
+             "seasons": [{"seasonNumber": 2}], "rootFolder": "/Volumes/Bob/Series", "profileId": 9}
+        d = {"series": [show], "movies": [], "tags": {"alice": 1, "bob": 2}, "rtags": {"alice": 1, "bob": 2},
+             "queue": [], "rqueue": [], "requests": [r], "_eps": {50: ep_list}, "tv_requests": {}}
+        A = apis(aw, sonarr={("GET", "/series/50"): lambda p, b, f: json.loads(json.dumps(show)),
+                             ("PUT", "/series/50"): None, ("PUT", "/series/editor"): None,
+                             ("GET", "/history/series"): [], ("PUT", "/episode/monitor"): None})
+        sent = []
+        aw.notify = lambda title, body, urgent=False: sent.append(body)
+        try:
+            _, err, out = run_quiet(aw.check_shared, A, d, st, False)
+        finally:
+            aw.notify = lambda title, body, urgent=False: None
+        offs = [c[3]["episodeIds"] for c in A["sonarr"].calls
+                if c[:2] == ("PUT", "/episode/monitor") and c[3]["monitored"] is False]
+        flags = [{x["seasonNumber"]: x["monitored"] for x in c[3]["seasons"]} for c in A["sonarr"].calls
+                 if c[:2] == ("PUT", "/series/50")]
+        return err, offs, flags, sent, out
+
+    # bob asks for S2 of alice's show (S1 on her disk): S2 wasn't monitored before, so it's switched
+    # off again, episodes and flag; the push still goes out
+    err, offs, flags, sent, out = setup({"shared_seen": [], "mon_eps": {"50": [1]}}, eps(True))
+    check(ver, "left requests: a show's episodes and season Seerr monitored for it are switched off again",
+          err is None and offs == [[2, 3]] and flags == [{1: True, 2: False}] and sent and "nothing downloaded" in sent[0],
+          f"err={err!r} offs={offs} flags={flags} sent={sent}\n{out}")
+    # what the owner had monitored, or the window held back, stays
+    err, offs, flags, sent, _ = setup({"shared_seen": [], "mon_eps": {"50": [1, 2]}, "deferred": [3]}, eps(True))
+    check(ver, "left requests: what the owner had monitored or held back stays",
+          err is None and offs == [] and flags == [], f"err={err!r} offs={offs} flags={flags}")
+    # no snapshot yet (the first run after the update): nothing undone
+    err, offs, flags, sent, _ = setup({"shared_seen": []}, eps(True))
+    check(ver, "left requests: without a snapshot nothing is undone", err is None and offs == [] and flags == [],
+          f"err={err!r} offs={offs} flags={flags}")
+
+    # a movie: unmonitored again unless it was monitored before (the mon_movies snapshot)
+    for snap, want in (([], True), ([60], False), (None, False)):
+        m = {"id": 60, "title": "M", "monitored": True}
+        A = apis(aw, radarr={("PUT", "/movie/editor"): None})
+        st = {} if snap is None else {"mon_movies": snap}
+        res, err, _ = run_quiet(aw.undo_request_monitoring, A, {}, st, m, False, set(), False)
+        calls = [c[3] for c in A["radarr"].calls if c[:2] == ("PUT", "/movie/editor")]
+        check(ver, f"left requests: a movie {'not ' if want else ''}monitored before "
+                   f"{'(no snapshot) ' if snap is None else ''}is {'unmonitored again' if want else 'left'}",
+              err is None and bool(calls) == want and (not want or calls[0] == {"movieIds": [60], "monitored": False}),
+              f"err={err!r} calls={calls}")
+
+    # the snapshot: what's monitored at the end of the run, the window's own changes included
+    d = {"movies": [{"id": 60, "monitored": True}, {"id": 61, "monitored": False}],
+         "series": [{"id": 50, "path": "/Volumes/Alice/Series/X"}, {"id": 51, "path": "/Volumes/Other/Y"}],
+         "_eps": {50: eps(False), 51: eps(True)}}
+    aw.set_monitored(d, [2], True)               # (as after the window's "monitor (entered window)")
+    st = {"mon_eps": {"50": [9], "52": [8]}}
+    aw.snapshot_monitoring(d, st)
+    check(ver, "left requests: the snapshot holds the run's own changes, shows in a user's space only",
+          st["mon_movies"] == [60] and st["mon_eps"] == {"50": [1, 2]}, f"st={st}")
+
+
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
 
 # ------------------------------------------------------------------ ahead_hours (2026-12-08)
@@ -4498,7 +4569,7 @@ def t_ahead_hours(aw, ver):
             setattr(aw, k, v)
 
 
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review, t_left_requests)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")
