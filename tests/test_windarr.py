@@ -590,6 +590,7 @@ def _t_setup(aw, ver):
     got["on, no enabled key"] = recovery({"schedule": "0 */5 * * * *"})
     got["on, one user"] = recovery(on, users=("alice",))
     got["on, only block_fakes"] = recovery(on, stall=0, blocked=0, fakes=True)
+    got["on, a job that isn't a dict"] = recovery("0 */5 * * * *")
     got["on, only blocked imports"] = recovery(on, stall=0, fakes=False)
     got["stock Seerr"] = recovery(None)
     got["off"] = recovery({"schedule": "0 */5 * * * *", "enabled": False})
@@ -601,12 +602,14 @@ def _t_setup(aw, ver):
     A["cfg"].pop("jobs")
     for k, v in saved_dl.items():
         setattr(aw, k, v)
-    check(ver, "setup: SeerrNG's Download Recovery job on while windarr cleans the queues is a problem (one key); "
-               "not on stock Seerr, with the job off, or windarr's cleaning off",
-          got == {"on": key, "on, no enabled key": key, "on, one user": key, "on, only block_fakes": key,
+    check(ver, "setup: SeerrNG's Download Recovery job on while windarr removes stalled downloads or blocked imports "
+               "is a problem (one key); not on stock Seerr, with the job off, or with only block_fakes on",
+          got == {"on": key, "on, no enabled key": key, "on, one user": key, "on, only block_fakes": [],
+                  "on, a job that isn't a dict": key,
                   "on, only blocked imports": key, "stock Seerr": [], "off": [], "windarr's off": []}
           and "Settings > Jobs & Cache > Download Recovery" in msg and "stall_hours = 0" in msg
-          and "blocked_import_hours = 0" in msg and "block_fakes" in msg and "[downloads]" in msg, f"{got}\n{msg}")
+          and "blocked_import_hours = 0" in msg and "block_fakes" not in msg and "[downloads]" in msg,
+          f"{got}\n{msg}")
     cfg.update(hard=False, path="/Volumes/Media/Downloads", search_off=False)
     st["setup_checked"] -= aw.SETUP_CHECK_EVERY   # an hour later: due
     probs, err, _ = run_check(st)
@@ -6229,10 +6232,13 @@ class FakeArr:
     /command/ID); it does its work and is completed at the next. `fail_commands`: {command name: {"message": ..., "exception": ...}}, a command
     that ends failed, saying so. `client`: the downloads of a client whose folder the instance
     watches ({"path": the title's, "keys": [(season, episode)] or None for a movie, "downloadId",
-    "status", "state", "sizeleft", "messages"}): RefreshMonitoredDownloads puts each one in the queue
-    (one record per episode; a title it doesn't have: an unknown item) unless it's there already or
-    was set aside (DELETE /queue/ID: its params recorded in `queue_deletes`; Sonarr then ignores
-    it). calls: every (method, path, params, body); `events` (shared): the same, in one list across
+    "status", "state", "sizeleft", "messages", "per": {(season, episode): fields of that record
+    only}, "grabbed": True when this instance grabbed it}): RefreshMonitoredDownloads puts each one
+    in the queue (one record per episode; a title it doesn't have: an unknown item, returned only
+    with includeUnknown*Items) unless it's there already or was set aside. DELETE /queue/ID, as
+    Sonarr does: the whole download (every record of it) leaves the queue, its params recorded in
+    `queue_deletes`; Sonarr then ignores it (a downloadIgnored event); an id not in the queue: 404.
+    GET /history?downloadId=: that download's events (a grab, for one it grabbed). calls: every (method, path, params, body); `events` (shared): the same, in one list across
     instances."""
 
     class NotFound(Exception):
@@ -6254,7 +6260,7 @@ class FakeArr:
         self.importlists, self.collections = list(importlists), list(collections)
         self.commands, self.refreshing = {}, {}   # id -> command; command id -> title id refreshing
         self.fail_commands = {}
-        self.client, self.ignored, self.queue_deletes = [], set(), []
+        self.client, self.ignored, self.queue_deletes, self.history = [], set(), [], {}
         for t in titles:
             self.add(dict(t), monitored_eps=t.get("_mon"), scanned=True)
 
@@ -6328,8 +6334,10 @@ class FakeArr:
                       "trackedDownloadState": d.get("state", "downloading"), "sizeleft": d.get("sizeleft", 0),
                       "protocol": "torrent", "downloadClient": "Transmission",
                       "statusMessages": [{"title": d.get("title", ""), "messages": d.get("messages", [])}]}
+            if d.get("grabbed") and not self.history.get(d["downloadId"]):
+                self.history[d["downloadId"]] = [{"eventType": "grabbed"}]
             for k in (d.get("keys") or [None]):
-                r = dict(common, id=self.new_id())
+                r = dict(common, id=self.new_id(), **(d.get("per") or {}).get(k, {}))
                 if t is not None:
                     r[key] = t["id"]
                     if k is not None:
@@ -6376,14 +6384,24 @@ class FakeArr:
         if path == "/collection":
             return self.collections
         if path == "/queue":
-            return {"records": json.loads(json.dumps(self.queue))}
+            unknown = (params or {}).get("includeUnknownSeriesItems" if self.app == "Sonarr"
+                                         else "includeUnknownMovieItems") == "true"
+            key = "seriesId" if self.app == "Sonarr" else "movieId"
+            return {"records": json.loads(json.dumps([r for r in self.queue if unknown or key in r]))}
+        if path == "/history":
+            dl = (params or {}).get("downloadId")
+            recs = [dict(h, downloadId=dl) for h in self.history.get(dl, [])]
+            return {"totalRecords": len(recs), "records": recs}
         if parts[0] == "queue" and method == "DELETE":
             i = int(parts[1])
             self.queue_deletes.append((i, dict(params)))
-            gone = [r for r in self.queue if r.get("id") == i]
-            self.queue = [r for r in self.queue if r.get("id") != i]
-            if params.get("removeFromClient") == "false":
-                self.ignored |= {r["downloadId"] for r in gone}   # (downloadIgnored: it stays out)
+            hit = next((r for r in self.queue if r.get("id") == i), None)
+            if hit is None:
+                raise self.NotFound(f"FakeArr {self.app} DELETE {path}: HTTP 404")
+            self.queue = [r for r in self.queue if r.get("downloadId") != hit["downloadId"]]
+            if params.get("removeFromClient") == "false":     # (downloadIgnored: it stays out)
+                self.ignored.add(hit["downloadId"])
+                self.history.setdefault(hit["downloadId"], []).append({"eventType": "downloadIgnored"})
             return None
         if path == "/command":
             if method == "POST":
@@ -7349,6 +7367,71 @@ def t_split(aw, ver):
           and "left in the new Sonarr's queue: A S01E01 blocked (importBlocked: Not an upgrade for existing" in out, out)
     check(ver, "split: a pack whose episodes don't all have a file is left in the new queue (all its records)",
           nine_ok and left_ids.count("pack") == 2, f"{left_ids}")
+
+    # a download the new instance grabbed itself (after step 7, an upgrade a warning keeps from
+    # importing) is the user's to import: left and listed; the nine leftovers next to it go
+    f = instances()
+    f["new-sonarr"].client = nine + [{"path": A_, "keys": [(1, 1)], "downloadId": "own", "grabbed": True,
+                                      "title": "A S01E01 upgrade",
+                                      "messages": ["Found matching series via grab history, but release was matched "
+                                                   "to series by ID. Automatic import is not possible."]}]
+    rc, err, out, _, _ = run(f, radarr=False)
+    check(ver, "split: a download the new instance grabbed itself is left and listed; the leftovers next to it go",
+          err is None and rc == 0 and [r["downloadId"] for r in f["new-sonarr"].queue] == ["own"]
+          and len(f["new-sonarr"].queue_deletes) == 9
+          and "left in the new Sonarr's queue: A S01E01 upgrade (grabbed by the new Sonarr itself: Found matching" in out,
+          f"rc={rc}\n{out}")
+
+    def leftover_run(client, **kw):
+        f = instances()
+        f["new-sonarr"].client = client
+        rc, err, out, _, _ = run(f, radarr=False, **kw)
+        return f, rc, err, out
+
+    # one DELETE per download: a seeding pack whose episodes both have a file leaves with one, exit 0
+    f, rc, err, out = leftover_run([{"path": A_, "keys": [(1, 1), (1, 2)], "downloadId": "pack2", "title": "A S01"}])
+    check(ver, "split: a seeding two-episode pack is set aside with one DELETE (the whole download), exit 0",
+          err is None and rc == 0 and len(f["new-sonarr"].queue_deletes) == 1 and not f["new-sonarr"].queue
+          and "set aside 1 finished download(s)" in out and "NOT set aside" not in out, f"rc={rc}\n{out}")
+
+    # a finished download that's neither set aside nor in an import state (a tracker error: status
+    # warning) is listed with its status and messages; the run still ends done (exit 0), saying how
+    # many were left for the user to look at, and a dry run says the same
+    unreg = [{"path": A_, "keys": [(1, 1)], "downloadId": "unreg", "title": "A S01E01 unregistered",
+              "status": "warning", "messages": ["Unregistered torrent"]}]
+    f, rc, err, out = leftover_run(unreg)
+    f["new-sonarr"].queue_deletes.clear()
+    rc2, err2, out2, _, _ = run(f, radarr=False, apply=False)
+    check(ver, "split: a finished download with another status (a tracker error) is listed, left; the run ends done "
+               "(exit 0) saying it was left for the user, and a dry run says the same",
+          err is None and rc == 0 and [r["downloadId"] for r in f["new-sonarr"].queue] == ["unreg"]
+          and "left in the new Sonarr's queue: A S01E01 unregistered (warning: Unregistered torrent)" in out
+          and "no title left. 1 finished download(s) left in the new instances' queues" in out
+          and "WITHOUT removing it from the client" in out and "nothing left" not in out
+          and err2 is None and rc2 == 0 and not f["new-sonarr"].queue_deletes
+          and "1 finished download(s) would be left in the new instances' queues" in out2, f"rc={rc}\n{out}\n{out2}")
+
+    # every record of a download counts: only some complete, or only some with a file, and it's left
+    f, rc, err, out = leftover_run([{"path": A_, "keys": [(1, 1), (1, 2)], "downloadId": "half",
+                                     "per": {(1, 2): {"sizeleft": 5}}}])
+    some_complete = err is None and rc == 0 and not f["new-sonarr"].queue_deletes and len(f["new-sonarr"].queue) == 2
+    f, rc, err, out = leftover_run([{"path": A_, "keys": [(1, 2), (1, 3)], "downloadId": "half", "title": "A pack"}])
+    some_files = (err is None and rc == 0 and not f["new-sonarr"].queue_deletes and len(f["new-sonarr"].queue) == 2
+                  and "left in the new Sonarr's queue: A pack (an episode of it has no file)" in out)
+    check(ver, "split: a download only some of whose records are complete, or have a file, is left",
+          some_complete and some_files, out)
+    # status completed with something left to fetch: not finished, left alone
+    f, rc, err, out = leftover_run([{"path": A_, "keys": [(1, 1)], "downloadId": "more", "sizeleft": 1000}])
+    check(ver, "split: a download with something left to fetch is left alone, though its status says completed",
+          err is None and rc == 0 and not f["new-sonarr"].queue_deletes and len(f["new-sonarr"].queue) == 1, out)
+    # a failed refresh of the downloads: said, counted, exit 1
+    f = instances()
+    f["new-sonarr"].client = nine
+    f["new-sonarr"].fail_commands["RefreshMonitoredDownloads"] = {"message": "Download client unavailable"}
+    rc, err, out, _, _ = run(f, radarr=False)
+    check(ver, "split: a failed refresh of the new instance's downloads is said, and the run ends NOT done (exit 1)",
+          err is None and rc == 1 and "RefreshMonitoredDownloads ended failed: Download client unavailable" in out
+          and not f["new-sonarr"].queue_deletes and "NOT done" in out, f"rc={rc}\n{out}")
 
     # a dry run only counts (the queue as it shows now); a later run with nothing to move sets them aside
     f = instances()

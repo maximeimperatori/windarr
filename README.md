@@ -261,8 +261,9 @@ space, which is set up in the apps themselves:
    - **Download Recovery** (Settings > Jobs & Cache), on by default: it removes downloads that
      stall for 2 hours and searches again. windarr does this itself, with its own rules, and the
      two would each remove and re-search the same downloads. Switch the job off. (Or keep it and
-     switch windarr's off: `stall_hours = 0`, `blocked_import_hours = 0` and `block_fakes` off
-     under `[downloads]`.)
+     switch windarr's off: `stall_hours = 0` and `blocked_import_hours = 0` under `[downloads]`.
+     windarr then still gives up on a season pack it grabbed itself once that has stalled for 3
+     days.)
    - **Episode Queue**, off by default: it requests a show's next episodes as someone watches,
      which is what windarr's window does. Leave it off.
 
@@ -308,7 +309,7 @@ every run.
   - Each user's server has a Request Button Label.
   - The first non-4K server in Seerr's list for each app is an admin's.
 - In Seerr, whatever the number of users: SeerrNG's Download Recovery job is off, unless
-  windarr's own handling of stalled, fake and blocked downloads is switched off.
+  windarr's own handling of stalled and blocked downloads is switched off.
 - For qBittorrent: it accepts windarr's login, "Use Category paths in Manual Mode" (or
   Automatic Torrent Management) is on, and each category's folders, unfinished ones too, are in
   its user's download folders.
@@ -436,11 +437,19 @@ Rolling back is possible (see the end), so do the steps in this order:
      of the same name is set up differently, and when the old instance has import lists that
      could add a moved title back there.
    - Downloads the old instance had already imported and that are still seeding show up in the
-     new instance's queue, which didn't grab them. The script sets those aside there (they stay
-     in the download client), so windarr can remove them once their files are watched and
-     deleted.
+     new instance's queue, which didn't grab them. With `--apply`, the script sets those aside
+     there (they stay in the download client), so windarr can remove them once their files are
+     watched and deleted. That works for a download client entry without a category (one with a
+     Directory, as Transmission can have): Sonarr and Radarr skip such downloads. With a
+     category they try to import them and show them as blocked. The script lists those and
+     leaves them, and windarr removes them from the client after `blocked_import_hours`, so they
+     stop seeding earlier. The library's files are unaffected either way.
+   - Anything the script lists as left in the new queue is for you to look at. An old import
+     that turns up there later, after step 7, can be removed in that instance's queue by hand:
+     not from the download client, and without blocklisting.
 
-   Go on to the next steps only when the script has ended with "nothing left" for every user who
+   Go on to the next steps only when the script has ended with "nothing left" (or "no title
+   left", when it listed downloads for you to look at) for every user who
    moves out. `windarr --migrate-state` in step 7 drops whatever records of theirs are still
    waiting for a title to move.
 

@@ -126,10 +126,11 @@ in their instance, or a request for it is still open): Seerr keeps one entry for
 Hourly it checks the settings of other apps it relies on (hardlinks and "unmonitor deleted" in
 Sonarr/Radarr, completed download handling; in each user's instances a root folder in their space and
 a download client; qBittorrent's and Transmission's login, and the qBittorrent/Transmission/SABnzbd
-folders in each user's space; Seerr's Sonarr automatic search off and its user ids; with several
-users, Seerr's routing: no default servers, each user's request destinations their own servers,
-each labelled, an admin's server first; SeerrNG's Download Recovery job off while windarr cleans the
-queues itself; the users' servers in Seerr, none two users', on every run): while one is wrong, every run stops before changing anything, and the problem is pushed
+folders in each user's space; Seerr's Sonarr automatic search off and its user ids; SeerrNG's
+Download Recovery job off while windarr removes stalled downloads or blocked imports itself; with
+several users, Seerr's routing: no default servers, each user's request destinations their own
+servers, each labelled, an admin's server first; the users' servers in Seerr, none two users', on
+every run): while one is wrong, every run stops before changing anything, and the problem is pushed
 once (check_setup).
 
 It also runs the search Seerr used to run on new TV requests of series no window manages

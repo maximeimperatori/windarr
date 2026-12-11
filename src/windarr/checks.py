@@ -23,7 +23,7 @@ def check_setup(A, st, dry, outages=None):
     known, or alerts it after the run when nothing was wrong.
     With two or more users, Seerr's routing too (check_routing, from the Seerr users this check
     asks for anyway). Whatever the number of users, SeerrNG's Download Recovery job off while
-    windarr cleans the queues itself (check_recovery).
+    windarr removes stalled downloads or blocked imports itself (check_recovery).
     Per user, in their own Sonarr and Radarr (A["users"]): any download client those support will
     do, and every enabled one is the user's; a client with an adapter (CLIENTS) has its folders
     checked ahead of time against the user's space (misplaced_downloads looks at every download in
@@ -149,23 +149,24 @@ def check_recovery(A):
     """SeerrNG's Download Recovery job (Seerr's settings: jobs["download-recovery"]; on unless its
     "enabled" is false; stock Seerr has none) removes downloads with no progress for 2 hours, and
     failed ones, from the client, blocklists them and searches the whole series or movie again:
-    windarr's own queue cleaning (stalls, fakes, blocked imports) with other rules, the two removing
-    and searching for the same downloads. A problem while both are on. Returns {key: message}."""
+    windarr's own stall and blocked-import handling with other rules, the two removing
+    and searching for the same downloads. A problem while both are on: the job, and windarr's
+    stall_hours or blocked_import_hours (block_fakes alone isn't an overlap). Returns {key: message}."""
     jobs = A["cfg"].get("jobs") or {}
     if "download-recovery" not in jobs:
         return {}
     job = jobs["download-recovery"]
     if isinstance(job, dict) and job.get("enabled") is False:
         return {}
-    mine = [name for name, on in (("stall_hours", settings.STALL > 0), ("blocked_import_hours", settings.BLOCKED > 0),
-                                  ("block_fakes", settings.BLOCK_FAKES)) if on]
+    mine = [name for name, on in (("stall_hours", settings.STALL > 0), ("blocked_import_hours", settings.BLOCKED > 0))
+            if on]                     # (block_fakes has no counterpart in the job: no overlap)
     if not mine:
         return {}
     return {"seerr:download-recovery": (
         f"Seerr's Download Recovery job removes stalled and failed downloads, blocklists them and searches the "
         f"whole title again; windarr does that itself ({', '.join(mine)}). Switch the job off in Seerr (Settings > "
-        f"Jobs & Cache > Download Recovery), or windarr's: stall_hours = 0, blocked_import_hours = 0, "
-        f"block_fakes = false under [downloads]")}
+        f"Jobs & Cache > Download Recovery), or windarr's: stall_hours = 0 and blocked_import_hours = 0 under "
+        f"[downloads]")}
 
 
 def check_routing(A, seerr_users):

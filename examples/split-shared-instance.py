@@ -85,10 +85,17 @@ move): finished downloads the old instance imported long ago, still seeding in a
 folder the new one watches, show up in the new one's queue for good ("wasn't grabbed by Sonarr"):
 to windarr, downloads in progress whose torrents are never removed. With --apply the new instance
 refreshes its downloads, and each download whose records are all complete, of titles it has, every
-episode (or the movie) with a file there, is set aside: removed from its queue only
-(removeFromClient=false, blocklist=false, skipRedownload=true: it keeps seeding, and windarr
-removes it once its files are watched and deleted). One whose import is due or blocked is left
-alone and listed. A dry run counts what the queue shows now.
+episode (or the movie) with a file there, that the new instance didn't grab itself (its history),
+is set aside: removed from its queue only, with one call (removeFromClient=false, blocklist=false,
+skipRedownload=true: it keeps seeding, and windarr removes it once its files are watched and
+deleted). Any other finished download of those titles (one whose import is due or blocked, one the
+new instance grabbed, a tracker error, an episode without a file) is left alone and listed, for
+the user to look at; that doesn't fail the run. A dry run counts what the queue shows now. This
+applies fully to a download client entry WITHOUT a category (a Directory, as Transmission can
+have): Sonarr skips those ("wasn't grabbed ... and not in a category"). With a category, Sonarr
+tries to import them, rejects them as no upgrade, and they show as import-blocked: listed, not set
+aside; windarr's own blocked-import handling then removes them from the client after
+blocked_import_hours (the library copies are unaffected; their seeding ends earlier).
 
 At the end, windarr's records of USER's series still at the state's top level (following,
 dropped) are looked at: one of this run's titles is said with it; one for a series the old Sonarr
@@ -351,6 +358,7 @@ class Split:
         self.moved, self.failed, self.refused = [], [], []   # (title, new id) / (title, why) / (title, why)
         self.current = None            # (the title being moved, while it is: {"what", "copy"})
         self.queue_errors = 0          # (leftovers in the new queue that couldn't be set aside)
+        self.queue_left = 0            # (finished downloads in the new queue listed, left for the user)
         self.queued_ids = set()
         self.new_tags = None
 
@@ -612,11 +620,15 @@ class Split:
         imported long ago (still seeding in a client whose folder the new one watches) show up there
         for good, each "downloading" with a warning ("wasn't grabbed by Sonarr"). For windarr they're
         downloads in progress, and their torrents are never removed. With --apply: the new instance
-        refreshes its downloads (waited for), then each such download (all its records: complete; of
-        a title in the new instance; every episode it's for with a file there, or the movie with its
-        file; none in a state where an import is due or blocked: those are listed, left alone) is
-        removed from the queue only, never from the client, never blocklisted (Sonarr then ignores it:
-        it stays out after a restart). A dry run counts what the queue shows now."""
+        refreshes its downloads (waited for), then each such download is removed from its queue
+        only, never from the client, never blocklisted (Sonarr then ignores it: it stays out after a
+        restart): every record of it complete (status completed, nothing left to fetch), of a title
+        the new instance has, for an episode with a file there (or the movie with its file), none in
+        a state where an import is due or blocked, and the new instance's history has no grab of it
+        (one it grabbed itself, an upgrade a warning keeps from importing, is the user's to import).
+        One DELETE per download: Sonarr ignores the whole download (all its records) at once. Any
+        other finished download of a title there is listed, left alone (self.queue_left counts
+        them). A dry run counts what the queue shows now."""
         titles = {t["id"]: t for t in self.new.get(f"/{self.kind}") or []}
         if not any(under(t.get("path"), self.vol) for t in titles.values()):
             return
@@ -636,33 +648,45 @@ class Split:
             if t["id"] not in eps:
                 eps[t["id"]] = {e["id"]: e for e in self.episodes(self.new, t["id"])}
             return bool((eps[t["id"]].get(r.get("episodeId")) or {}).get("hasFile"))
+
+        def grabbed(dl):
+            hist = (self.new.get("/history", downloadId=dl, pageSize=50) or {}).get("records") or []
+            return any(str(h.get("eventType") or "").lower() == "grabbed" and h.get("downloadId", dl) == dl
+                       for h in hist)
         due = ("importpending", "importing", "importblocked", "failedpending", "failed", "imported")
-        aside, held = [], []
+        aside, left = [], []           # (records of one download) / (records, why it's left)
         for dl, rs in groups.items():
-            if not all(r.get("sizeleft") == 0 and str(r.get("status") or "").lower() == "completed"
-                       and r.get(self.idkey) in titles for r in rs):
-                continue               # (a download still going, or not of a title here: not ours to judge)
-            if any(str(r.get("trackedDownloadState") or "").lower() in due for r in rs):
-                held += rs
-                continue
-            if all(has_file(r) for r in rs):
+            if not all(r.get(self.idkey) in titles and r.get("sizeleft") == 0 for r in rs):
+                continue               # (still going, or not of a title here: not ours to judge)
+            state = next((r.get("trackedDownloadState") for r in rs
+                          if str(r.get("trackedDownloadState") or "").lower() in due), None)
+            status = next((r.get("status") for r in rs if str(r.get("status") or "").lower() != "completed"), None)
+            if state or status:
+                left.append((rs, str(state or status)))
+            elif not all(has_file(r) for r in rs):
+                left.append((rs, "an episode of it has no file" if self.tv else "the movie has no file"))
+            elif not rs[0].get("downloadId"):
+                left.append((rs, "no download id"))
+            elif grabbed(dl):
+                left.append((rs, f"grabbed by the new {self.new.app} itself"))
+            else:
                 aside.append(rs)
-        for r in held:
-            why = "; ".join(m for x in r.get("statusMessages") or [] for m in x.get("messages") or [])
-            self.say(f"  left in the new {self.new.app}'s queue: {r.get('title')} ({r.get('trackedDownloadState')}"
-                     f"{': ' + why[:200] if why else ''})")
+        for rs, why in left:
+            msgs = "; ".join(dict.fromkeys(m for r in rs for x in r.get("statusMessages") or []
+                                           for m in x.get("messages") or []))
+            self.say(f"  left in the new {self.new.app}'s queue: {rs[0].get('title')} ({why}"
+                     f"{': ' + msgs[:200] if msgs else ''})")
+        self.queue_left = len(left)
         if not aside:
             return
-        n = len(aside)
         if not self.apply:
-            self.say(f"  would set aside {n} finished download(s) in the new {self.new.app}'s queue, as it shows them "
-                     f"now: already imported by the old instance")
+            self.say(f"  would set aside {len(aside)} finished download(s) in the new {self.new.app}'s queue, as it "
+                     f"shows them now: already imported by the old instance")
             return
         done = 0
         for rs in aside:
             try:
-                for r in rs:
-                    self.new.call("DELETE", f"/queue/{r['id']}", {"removeFromClient": "false", "blocklist": "false",
+                self.new.call("DELETE", f"/queue/{rs[0]['id']}", {"removeFromClient": "false", "blocklist": "false",
                                                                   "skipRedownload": "true"})
                 done += 1
             except AppError as e:
@@ -1061,18 +1085,24 @@ def main(argv=None):
     moved = sum(len(s.moved) for s in splits)
     if not stopped:
         left += records_left(state["st"], args, vol, next((s for s in splits if s.tv), None), say)
+    qleft = sum(s.queue_left for s in splits)
+    # (downloads listed as left in a new queue: information, the titles' result stays as it is)
+    look = (f" {qleft} finished download(s) {'would be ' if not args.apply else ''}left in the new instances' "
+            f"queues (listed above) are for you to look at there: one that's an old import still seeding, remove it "
+            f"from the queue WITHOUT removing it from the client, and without blocklisting." if qleft else "")
     if not args.apply:
         say("dry run: nothing was changed (run with --apply to do it)"
-            + (f"; {left} would be left (see above)" if left else ""))
+            + (f"; {left} would be left (see above)" if left else "") + ("." + look if look else ""))
     elif stopped or left:
         say(f"NOT done: {moved} title(s) moved, " + (f"{left} left (see above)" if left else "stopped before the end")
             + ". Run this again once that's sorted out. Do NOT run windarr --migrate-state until a run of this "
               "script ends with nothing left, for every user: it drops the other users' records that are still "
-              "in the state")
+              "in the state." + look)
     else:
-        say(f"done: {moved} title(s) moved, nothing left. Next: run this for the next user. Once every user's run "
-            f"ended with nothing left: go on with the README's migration steps (Seerr, the config, then windarr "
-            f"--migrate-state KEEPER, who keeps the old instances)")
+        say(f"done: {moved} title(s) moved, " + ("no title left." + look if qleft else "nothing left.")
+            + " Next: run this for the next user. Once every user's run ended with no title left: go on with the "
+              "README's migration steps (Seerr, the config, then windarr --migrate-state KEEPER, who keeps the old "
+              "instances)")
     return 1 if (left or stopped) else 0
 
 
