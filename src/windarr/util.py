@@ -19,6 +19,11 @@ class Outage(Exception):
     pass
 
 
+class ApiError(RuntimeError):
+    """An app or download client answered with an error (an HTTP error, a failed RPC): a RuntimeError,
+    so everything that handles those still does; told apart from a bug where that matters."""
+
+
 class SetupProblem(Exception):
     """A setting in another app windarr relies on is wrong (check_setup): the run stops before
     changing anything. main() logs the problems (no traceback) and alerts once per distinct set."""
@@ -58,7 +63,7 @@ class Api:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 raw = r.read()
         except urllib.error.HTTPError as e:
-            raise RuntimeError(f"{self.name} {method} {path}: HTTP {e.code} {error_body(e)!r}")
+            raise ApiError(f"{self.name} {method} {path}: HTTP {e.code} {error_body(e)!r}")
         except (OSError, http.client.HTTPException) as e:  # refused, timeouts, an answer cut off (a restart)
             raise Outage(f"{self.name} unreachable: {type(e).__name__}: {e}")
         return answer_json(self.name, raw)

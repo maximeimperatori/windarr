@@ -46,7 +46,7 @@ class Session(util.Api):
                 answer = r.read().decode(errors="replace").strip()
                 cookies = [c.split(";", 1)[0].strip() for c in r.headers.get_all("Set-Cookie") or []]
         except urllib.error.HTTPError as e:   # 403: this address is banned for now (wrong logins)
-            raise RuntimeError(f"qBittorrent POST /auth/login: HTTP {e.code} {util.error_body(e)!r}")
+            raise util.ApiError(f"qBittorrent POST /auth/login: HTTP {e.code} {util.error_body(e)!r}")
         except (OSError, http.client.HTTPException) as e:
             raise util.Outage(f"qBittorrent unreachable: {type(e).__name__}: {e}")
         if answer != "Ok.":

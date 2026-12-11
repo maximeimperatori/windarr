@@ -4218,6 +4218,17 @@ def t_final_review(aw, ver):
     check(ver, "final review: a ghost pack imports its monitored and deferred episodes, not watched ones",
           err is None and got == [4, 5, 6, 7, 8, 9, 10], f"err={err!r} got={got}\n{out}")
 
+    # one whose wanted episodes are all deferred is imported too (it would never settle otherwise)
+    eps2 = [dict(e, monitored=False) for e in eps]
+    d = {"series": [{"id": 9, "path": "/Volumes/Alice/Series/X"}], "queue": [dict(q, episodeId=i) for i in (7, 8)],
+         "rqueue": [], "_eps": {9: eps2}}
+    A = apis(aw, sonarr={("GET", "/manualimport"): cands, ("POST", "/command"): None})
+    _, err, out = run_quiet(aw.unblock_imports, A, d, {"deferred": [7, 8]}, "/Volumes/Alice/", False, "alice")
+    posts = [c[3] for c in A["sonarr"].calls if c[:2] == ("POST", "/command")]
+    got = sorted(f["episodeIds"][0] for f in posts[0]["files"]) if posts else None
+    check(ver, "final review: a ghost whose wanted episodes are all deferred is imported",
+          err is None and got == [7, 8], f"err={err!r} got={got}\n{out}")
+
     # a ghost given up on mid-loop doesn't make the next download be skipped
     gq = [dict(q, episodeId=1), dict(q, episodeId=2)]
     other = {"id": 5, "downloadId": "C" * 40, "seriesId": 9, "outputPath": "/Volumes/Alice/Downloads/complete/Y",
@@ -4331,6 +4342,27 @@ def t_final_review(aw, ver):
         signal.signal(signal.SIGHUP, real_hup)
         for k, v in saved.items():
             setattr(aw, k, v)
+    # an early exit (a config problem by hand) puts the signal handlers back
+    names = ("STATE_PATH", "load_state", "save_state", "load_config")
+    saved = {k: getattr(aw, k) for k in names}
+    before_term = signal.getsignal(signal.SIGTERM)
+    real_argv = sys.argv
+    try:
+        aw.STATE_PATH = os.path.join(base, "s3.json")
+        aw.load_state, aw.save_state = (lambda *a: {}), (lambda st: None)
+
+        def broken(p):
+            raise aw.ConfigError("broken")
+        aw.load_config = broken
+        sys.argv = ["windarr", "--release"]              # by hand
+        rc3, e3, _ = run_quiet(aw.main)
+        after_term = signal.getsignal(signal.SIGTERM)
+    finally:
+        sys.argv = real_argv
+        for k, v in saved.items():
+            setattr(aw, k, v)
+    check(ver, "final review: an early exit puts the signal handlers back",
+          e3 is None and rc3 == 1 and after_term == before_term, f"rc={rc3} err={e3!r} {before_term} -> {after_term}")
     check(ver, "final review: a stop during an alert's push leaves it unalerted (pushed again next run)", flag_ok,
           f"rc={rc1} err={e1!r} store={store}")
     check(ver, "final review: nohup's ignored SIGHUP stays ignored; a second Ctrl-C doesn't escape the save",

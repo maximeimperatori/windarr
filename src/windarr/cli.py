@@ -290,11 +290,8 @@ def run(args, st):
         nonlocal failure
         try:
             fn(*a)
-        except RuntimeError as e:      # an app's error answer: logged, tried again later
-            if isinstance(e, (NotImplementedError, RecursionError)):
-                failure = failure if failure is not None and not isinstance(failure, util.Outage) else e
-                return                 # (a bug, not an answer: alerted)
-            util.log(f"{what} failed, trying again later: {str(e)[:150]}", args.dry_run)
+        except util.ApiError as e:     # an app's error answer: logged, tried again later (anything else,
+            util.log(f"{what} failed, trying again later: {str(e)[:150]}", args.dry_run)   # a bug: alerted)
         except Exception as e:
             if failure is None or (isinstance(failure, util.Outage) and not isinstance(e, util.Outage)):
                 failure = e
@@ -306,8 +303,9 @@ def run(args, st):
     # the first two hours (season_packs gives up on one after an hour); one for a series gone from
     # Sonarr is forgotten
     packs, sids, now = st.get("packs", {}), {s["id"] for s in d["series"]}, time.time()
-    for k in [k for k in packs if k.split(":")[0].isdigit() and int(k.split(":")[0]) not in sids]:
-        packs.pop(k)                   # (any record of a series gone from Sonarr)
+    if failure is None and not again and A.get("sonarr") is not None and sids:   # (a full, clean list)
+        for k in [k for k in packs if k.split(":")[0].isdigit() and int(k.split(":")[0]) not in sids]:
+            packs.pop(k)               # (any record of a series gone from Sonarr)
     again |= any(pk.get("result") == "grabbed" and not pk.get("dl") and now - (pk.get("ts") or 0) < 7200
                  for pk in packs.values())
     # a young ghost's import or removal waits until it's GHOST_MIN_AGE old, and nothing in the
@@ -442,6 +440,7 @@ def main():
         raise Stopped(signum)
     for sig in stops:
         signal.signal(sig, stop)
+    settled = False                    # (past the run: the state gets saved, then the handlers go back)
     try:
         try:
             settings.load_config(args.config)      # a problem in it alerts once, like any other error (below)
@@ -517,12 +516,18 @@ def main():
                 util.log(msg)
                 rc = alert("windarr: setup problem" if isinstance(e, util.SetupProblem) else "windarr failed", msg)
                 st["last_error"] = sig
+        for sig in stops:              # (inside the try: a signal before this is still caught below)
+            signal.signal(sig, signal.SIG_IGN)
+        settled = True
     except Stopped as e:               # (also one that came while an error above was being handled)
         signum = e.args[0] if e.args else signal.SIGTERM
         util.log(f"stopped ({signal.Signals(signum).name}): saving what this run did so far")
         rc = 128 + int(signum)
-    for sig in stops:
-        signal.signal(sig, signal.SIG_IGN)   # (the state gets saved, then it exits)
+        settled = True                 # (stop() ignores the signals from here on)
+    finally:
+        if not settled:                # an early exit (a config problem by hand, a dry run's problem):
+            for sig, h in before_handlers.items():   # nothing to save, the handlers go back now
+                signal.signal(sig, h if h is not None else signal.SIG_DFL)
     if util.UNSENT:                              # pushes no notifier got: last in the output (notify-on-fail
         util.log("not pushed (no notifier got them):")   # pushes its last 15 lines), and exit 1
         for title, body in util.UNSENT[-7:]:

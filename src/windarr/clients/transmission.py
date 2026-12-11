@@ -64,9 +64,9 @@ class Rpc:
                     self.refused = True
                     raise LoginFailed(refused) from None
                 if e.code == 403:
-                    raise RuntimeError("Transmission refused this address (Settings > Remote: only allow "
+                    raise util.ApiError("Transmission refused this address (Settings > Remote: only allow "
                                        "these addresses)") from None
-                raise RuntimeError(f"Transmission {(body or {}).get('method')}: HTTP {e.code} "
+                raise util.ApiError(f"Transmission {(body or {}).get('method')}: HTTP {e.code} "
                                    f"{util.error_body(e)!r}") from None
             except (OSError, http.client.HTTPException) as e:
                 raise util.Outage(f"Transmission unreachable: {type(e).__name__}: {e}") from None
@@ -105,7 +105,7 @@ class Transmission:
         answer = self.api.call("POST", "/rpc", body={"method": method, "arguments": arguments or {}})
         if not isinstance(answer, dict) or answer.get("result") != "success":
             what = answer.get("result") if isinstance(answer, dict) else answer
-            raise RuntimeError(f"Transmission {method}: {what!r}"[:300])
+            raise util.ApiError(f"Transmission {method}: {what!r}"[:300])
         return answer.get("arguments") or {}
 
     def session_settings(self):

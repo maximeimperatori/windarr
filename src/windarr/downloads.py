@@ -680,13 +680,13 @@ def unblock_imports(A, d, st, vol, dry, label):
             if q.get("ghost"):
                 # finished, and the window wants it (monitored): Sonarr won't import it by itself
                 wanted = {r.get("episodeId") for r in recs if r.get("downloadId") == dl}
-                eps = apps.episodes(A, d, q["seriesId"])
-                if q.get("sizeleft") or q.get("young") or not any(e["id"] in wanted and e["monitored"] for e in eps):
-                    continue
                 # what it brings in: what's still wanted of it (monitored, or deferred or paused by the
                 # window: what add_ghost_downloads waits for), not what was watched and deleted
                 kept = util.kept_ids(st)
-                want_now = {e["id"] for e in eps if e["id"] in wanted and (e["monitored"] or e["id"] in kept)}
+                want_now = {e["id"] for e in apps.episodes(A, d, q["seriesId"])
+                            if e["id"] in wanted and (e["monitored"] or e["id"] in kept)}
+                if q.get("sizeleft") or q.get("young") or not want_now:
+                    continue
             elif q.get("trackedDownloadState") not in ("importPending", "importBlocked") or not space_only(msgs):
                 continue
             if time.time() - tried.get(dl, 0) < 1800:

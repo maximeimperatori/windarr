@@ -5,10 +5,10 @@ again until one of them changes. See qbittorrent.py and transmission.py."""
 
 import hashlib
 import os
-from .. import state
+from .. import util, state
 
 
-class LoginFailed(RuntimeError):
+class LoginFailed(util.ApiError):
     """A download client refused the username and password (now, or in an earlier run)."""
 
 
