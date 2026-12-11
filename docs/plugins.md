@@ -22,7 +22,7 @@ notes:
 | --- | --- |
 | 0.3.0 | added `check_client()`, in place of `check()`; the `labels` torrent key |
 | 0.5.2 | added `remove(path)` for usenet adapters |
-| next release | the client's error answers are `windarr.util.ApiError`; any other exception, a plain `RuntimeError` included, is a bug |
+| 0.6.0 | the client's error answers are `windarr.util.ApiError`; any other exception, a plain `RuntimeError` included, is a bug |
 
 Only what this page describes is part of the interface: the methods and attributes below, and
 from windarr itself `windarr.util.Outage`, `windarr.util.ApiError` and `windarr.util.client_at`.
