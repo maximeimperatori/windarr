@@ -678,13 +678,21 @@ def t_shared(aw, ver):
               err is None and len(moves) == 1 and moves[0][3]["path"] == "/Volumes/Bob/Series/X"
               and bool(sent) == want_push and (not want_push or "override rules" in sent[0]),
               f"err={err!r} moves={[m[3]['path'] for m in moves]} pushes={sent}")
+    # several root folders in the requester's space, none named like the stored one: left, with a push
+    show, d, A, sent = setup("/Volumes/Alice/Series/X", [dict(req(2, 2, 2), rootFolder="/Volumes/Bob/Elsewhere")])
+    A["sonarr"].routes[("GET", "/rootfolder")] = [{"path": "/Volumes/Bob/Anime"}, {"path": "/Volumes/Bob/Shows"},
+                                                  {"path": "/Volumes/Alice/Series/"}]
+    _, err, out = run_quiet(aw.check_shared, A, d, {"shared_seen": []}, False)
+    moves = [c for c in A["sonarr"].calls if c[0] == "PUT" and c[1] == "/series/50"]
+    check(ver, "shared: several root folders in the requester's space, none named alike: left, with a push",
+          err is None and not moves and sent and "can't tell which" in sent[0], f"err={err!r} moves={len(moves)} pushes={sent}")
     # a requester whose space holds no root folder: left, with a push
     show, d, A, sent = setup("/Volumes/Alice/Series/X", [dict(req(2, 2, 2), rootFolder="/Volumes/Bob/Elsewhere")])
     A["sonarr"].routes[("GET", "/rootfolder")] = [{"path": "/Volumes/Alice/Series/"}]
     _, err, out = run_quiet(aw.check_shared, A, d, {"shared_seen": []}, False)
     moves = [c for c in A["sonarr"].calls if c[0] == "PUT" and c[1] == "/series/50"]
     check(ver, "shared: no root folder in the requester's space: left, with a push",
-          err is None and not moves and sent and "knows none there" in sent[0], f"err={err!r} moves={len(moves)} pushes={sent}")
+          err is None and not moves and sent and "can't tell which" in sent[0], f"err={err!r} moves={len(moves)} pushes={sent}")
     # 10: alice and bob both request carol's empty show in one run
     show, d, A, sent = setup("/Volumes/Media/Series/X", [req(3, 3, 2), req(4, 2, 2)])
     st = {"shared_seen": []}
@@ -4381,19 +4389,6 @@ def t_final_review(aw, ver):
           f"hup={seen_hup} rc={rc2} err={e2!r} store={store}")
 
 
-def t_left_requests(aw, ver):
-    """The movie snapshot owner_waiting goes by: a movie newer than it counts as wanted by its owner."""
-    if not hasattr(aw, "snapshot_monitoring"):
-        return check(ver, "movie snapshot: newer movies count as wanted", False, "not in this version")
-    d = {"movies": [{"id": 60, "monitored": True}, {"id": 61, "monitored": False}]}
-    st = {}
-    aw.snapshot_monitoring(d, st)
-    w_new, e1, _ = run_quiet(aw.owner_waiting, apis(aw), {}, st, {"id": 70}, False, "alice", set())
-    w_old, e2, _ = run_quiet(aw.owner_waiting, apis(aw), {}, st, {"id": 61}, False, "alice", set())
-    check(ver, "movie snapshot: monitored ones and the highest id; a newer movie counts as wanted, an older unmonitored one doesn't",
-          st == {"mon_movies": [60], "mon_movies_max": 61} and e1 is None and w_new is True and e2 is None and w_old is False,
-          f"st={st} new={w_new} {e1!r} old={w_old} {e2!r}")
-
 def t_blocked_imports(aw, ver):
     """A finished download Sonarr/Radarr won't import is replaced after BLOCKED, unless it's a setup problem."""
     if not hasattr(aw, "blocked_imports"):
@@ -4456,6 +4451,16 @@ def t_blocked_imports(aw, ver):
     res, err, dels, d, st, *_ = case([rec()], st={})
     check(ver, "blocked imports: the clock starts when it's first seen blocked",
           err is None and not dels and abs(st["blocked_since"]["D1"] - now) < 60, f"st={st}")
+    # a just-aired episode held for its TBA title waits 54 h, not 6; an access problem late in a long
+    # message is still one
+    res, err, dels, *_ = case([rec(msg="Episode has a TBA title and recently aired")], since_h=7)
+    res2, err2, dels2, *_ = case([rec(msg="Episode has a TBA title and recently aired")], since_h=55)
+    check(ver, "blocked imports: a TBA-title hold waits 54 h", err is None and not dels and err2 is None and dels2,
+          f"{dels} {dels2}")
+    long_msg = "; ".join(["Not an upgrade for existing episode file(s)"] * 8 + ["Access to the path is denied"])
+    res, err, dels, d, st, sent, _ = case([rec(msg=long_msg)])
+    check(ver, "blocked imports: an access problem late in a long message is a setup problem",
+          err is None and not dels and sent, f"dels={dels} sent={sent}")
     # forgotten once it isn't blocked any more
     q = dict(rec(), trackedDownloadState="importPending")
     res, err, dels, d, st, *_ = case([q], st={"blocked_since": {"D1": now - 3600}})
@@ -4628,7 +4633,7 @@ def t_ahead_hours(aw, ver):
             setattr(aw, k, v)
 
 
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review, t_left_requests, t_blocked_imports, t_api_errors)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review, t_blocked_imports, t_api_errors)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")

@@ -413,7 +413,11 @@ def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset()
             f"they go)", dry)
     out = [t for t, _ in gone] + [t for t, *_ in early]
     if out and not dry:
-        A["torrent"].delete([t["hash"] for t in out])
+        try:
+            A["torrent"].delete([t["hash"] for t in out])
+        except util.ApiError as e:     # (the client said no: nothing freed, tried again next run)
+            util.log(f"{label}: removing those torrents didn't work, trying again next run: {str(e)[:150]}")
+            return remove_leftovers(A, st, folders, dry, label)
         deleted = {t["hash"] for t in out}
         d["_torrents"] = [t for t in d["_torrents"] if t["hash"] not in deleted]
         for t in out:
@@ -434,7 +438,7 @@ def remove_leftovers(A, st, folders, dry, label):
         return 0
     try:
         paths = ad.leftovers(folders)
-    except util.Outage as e:
+    except (util.Outage, util.ApiError) as e:
         util.log(f"{label}: {ad.name} leftovers not checked this run: {e}", dry)
         return 0
     all_stuck = st.setdefault("stuck_leftovers", {})
@@ -450,7 +454,7 @@ def remove_leftovers(A, st, folders, dry, label):
             size = 0 if os.path.islink(p) else util.tree_bytes(p)   # (a link frees nothing)
             if not dry and not (ad.remove(p) if callable(getattr(ad, "remove", None)) else util.remove_whole(p)):
                 continue               # (declined: not now)
-        except util.Outage as e:
+        except (util.Outage, util.ApiError) as e:
             util.log(f"{label}: {ad.name} leftovers not removed this run: {e}", dry)
             break
         except FileNotFoundError:
@@ -986,74 +990,83 @@ def blocked_imports(A, d, st, vol, dry, label, sids, mids):
     if not settings.BLOCKED:
         return False
     removed, alerts, setup_msgs = [], [], []
-    for app, recs_all, ids, idkey in (("sonarr", d["queue"], sids, "seriesId"), ("radarr", d["rqueue"], mids, "movieId")):
-        if A.get(app) is None:
-            continue
-        dls = {}
-        for q in recs_all:
-            if not q.get("ghost") and q.get(idkey) in ids and q.get("trackedDownloadState") == "importBlocked":
-                dls.setdefault(str(dl_key(q)), []).append(q)
-        for key, recs in dls.items():
-            q = recs[0]
-            msgs = [m for sm in q.get("statusMessages") or [] for m in sm.get("messages") or []]
-            out = q.get("outputPath") or ""
-            if space_only(msgs) or q.get("sizeleft") or not out.startswith(vol):
-                continue               # (free space: unblock_imports; another user's space: their window)
-            first = since.setdefault(key, now)
-            if now - first < settings.BLOCKED:
+    try:
+        for app, recs_all, ids, idkey in (("sonarr", d["queue"], sids, "seriesId"), ("radarr", d["rqueue"], mids, "movieId")):
+            if A.get(app) is None:
                 continue
-            why = ("; ".join(msgs) or q.get("errorMessage") or "no reason given")[:200]
-            title = (q.get("title") or key)[:70]
-            about_access = any(w in why.lower() for w in ("access", "permission", "denied", "does not exist",
-                                                          "not exist", "read-only", "readonly"))
-            can_read = readable(out)
-            if about_access or not can_read:
-                if key not in pushed:  # a setup problem, not a bad release: said once, left alone
-                    pushed[key] = int(now)
-                    seen_here = "its folder can't be read here either" if not can_read else \
-                        "that's about access, not the release"
-                    setup_msgs.append(f"{app.capitalize()} won't import {title} ({why}); {seen_here} ({out}), "
-                                      f"so it's left alone: check that {app.capitalize()} can reach its "
-                                      f"download folder.")
-                continue
-            util.log(f"{label}: remove {title}: {app.capitalize()} has refused to import it for "
-                     f"{(now - first) / 3600:.0f} h ({why}); blocklisted so another release gets picked", dry)
-            if dry:
-                continue
-            try:
-                if app == "radarr":
-                    dequeue(A["radarr"], q["id"], blocklist=True)
-                    res = None
-                else:
-                    res = remove_download(A, d, q, label, blocklist=True)
-            except (util.ApiError, util.Outage) as e:
-                util.log(f"{label}: removing it didn't work, looking again next run: {str(e)[:150]}", dry)
-                continue
-            removed.append(key)
-            since.pop(key, None)
-            alerts += count_fake(A, d, st, app, recs, q.get("indexer") or "an unknown indexer", now)
-            if app == "radarr":
-                st.setdefault("movie_lookup", {}).pop(str(q.get("movieId")), None)   # looked up again, then searched
-            else:
+            dls = {}
+            for q in recs_all:
+                if not q.get("ghost") and q.get(idkey) in ids and q.get("trackedDownloadState") == "importBlocked":
+                    dls.setdefault(str(dl_key(q)), []).append(q)
+            for key, recs in dls.items():
+                q = recs[0]
+                msgs = [m for sm in q.get("statusMessages") or [] for m in sm.get("messages") or []]
+                out = q.get("outputPath") or ""
+                if space_only(msgs) or q.get("sizeleft") or not out.startswith(vol):
+                    continue           # (free space: unblock_imports; another user's space: their window)
+                full = "; ".join(msgs + ([q["errorMessage"]] if q.get("errorMessage") else [])) or "no reason given"
+                # (a block that clears by itself: Sonarr holds a just-aired episode with a TBA title
+                # for up to 48 h)
+                limit = max(settings.BLOCKED, settings.BLOCKED_TEMP) if settings.TEMP_BLOCK_RE.search(full) \
+                    else settings.BLOCKED
+                first = since.setdefault(key, now)
+                if now - first < limit:
+                    continue
+                why, title = full[:200], (q.get("title") or key)[:70]
+                about_access = any(w in full.lower() for w in ("access", "permission", "denied", "does not exist",
+                                                               "not exist", "read-only", "readonly"))
+                can_read = readable(out)
+                if about_access or not can_read:
+                    if key not in pushed:   # a setup problem, not a bad release: said once, left alone
+                        pushed[key] = int(now)
+                        seen_here = "its folder can't be read here either" if not can_read else \
+                            "that's about access, not the release"
+                        setup_msgs.append(f"{app.capitalize()} won't import {title} ({why}); {seen_here} ({out}), "
+                                          f"so it's left alone: check that {app.capitalize()} can reach its "
+                                          f"download folder.")
+                    continue
+                util.log(f"{label}: remove {title}: {app.capitalize()} has refused to import it for "
+                         f"{(now - first) / 3600:.0f} h ({why}); blocklisted so another release gets picked", dry)
+                if dry:
+                    continue
                 try:
-                    waiting = pack_gone(A, d, st, key.upper(), recs, "would not import")   # (a whole season's pack)
-                    after_removal(A, d, st, q, recs, res, keep=waiting)
+                    if app == "radarr":
+                        dequeue(A["radarr"], q["id"], blocklist=True)
+                        res = None
+                    else:
+                        res = remove_download(A, d, q, label, blocklist=True)
                 except (util.ApiError, util.Outage) as e:
-                    util.log(f"{label}: removed {title}, but its follow-up (searching its episodes again) "
+                    util.log(f"{label}: removing it didn't work, looking again next run: {str(e)[:150]}", dry)
+                    continue
+                removed.append(key)        # gone: what follows is bookkeeping, recorded even if a step fails
+                since.pop(key, None)
+                try:
+                    alerts += count_fake(A, d, st, app, recs, q.get("indexer") or "an unknown indexer", now)
+                    if app == "radarr":
+                        st.setdefault("movie_lookup", {}).pop(str(q.get("movieId")), None)   # looked up again
+                    else:
+                        waiting = pack_gone(A, d, st, key.upper(), recs, "would not import")   # (a whole season's pack)
+                        after_removal(A, d, st, q, recs, res, keep=waiting)
+                except (util.ApiError, util.Outage) as e:
+                    util.log(f"{label}: removed {title}, but its follow-up (counting it, searching again) "
                              f"didn't work: {str(e)[:150]}", dry)
-    if removed:
-        gone = set(removed)
-        d["queue"][:] = [q for q in d["queue"] if str(dl_key(q)) not in gone]
-        d["rqueue"][:] = [q for q in d["rqueue"] if str(dl_key(q)) not in gone]
-    for m in setup_msgs:
-        util.log(f"{label}: {m}", dry)
-    if setup_msgs and not dry:
-        util.notify("windarr: a download can't be imported", "\n".join(setup_msgs))
-    if alerts and not dry:
-        msg = "\n".join(alerts) + ("\nwindarr removed and blocklisted each one. If they keep coming from one "
-                                   "indexer, turn it off in Prowlarr.")
-        util.log(f"{label}: {msg}")
-        util.notify("windarr: bad releases keep coming", msg)
+    finally:
+        if removed:
+            gone = set(removed)
+            d["queue"][:] = [q for q in d["queue"] if str(dl_key(q)) not in gone]
+            d["rqueue"][:] = [q for q in d["rqueue"] if str(dl_key(q)) not in gone]
+            if d.get("_torrents"):
+                gone_up = {k.upper() for k in gone}
+                d["_torrents"] = [t for t in d["_torrents"] if t["hash"].upper() not in gone_up]
+        for m in setup_msgs:
+            util.log(f"{label}: {m}", dry)
+        if setup_msgs and not dry:
+            util.notify("windarr: a download can't be imported", "\n".join(setup_msgs))
+        if alerts and not dry:
+            msg = "\n".join(alerts) + ("\nwindarr removed and blocklisted each one. If they keep coming from one "
+                                       "indexer, turn it off in Prowlarr.")
+            util.log(f"{label}: {msg}")
+            util.notify("windarr: bad releases keep coming", msg)
     return bool(removed)
 
 

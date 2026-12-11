@@ -65,6 +65,9 @@ FAKE_EXT = (".exe", ".lnk", ".scr", ".bat", ".cmd", ".com", ".msi", ".pif", ".vb
 BLOCKED = 6 * 3600             # a finished download Sonarr/Radarr refuse to import (for anything but free
                                # space) this long is removed and blocklisted ([downloads]
                                # blocked_import_hours; 0: never)
+BLOCKED_TEMP = 54 * 3600       # an import block that clears by itself (TEMP_BLOCK_RE: Sonarr holds a just-aired
+                               # episode with a TBA title for up to 48 h) waits this long instead
+TEMP_BLOCK_RE = re.compile(r"\bTBA\b|recently aired", re.I)
 STALL = 24 * 3600              # a queued torrent downloading with no progress this long is removed and
                                # blocklisted ([downloads] stall_hours; 0: never). Packs: PACK_STALL at least
 # size estimate for missing episodes when a series has no files yet: bytes per minute of runtime by

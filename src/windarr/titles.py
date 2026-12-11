@@ -115,10 +115,8 @@ def owner_waiting(A, d, st, it, is_tv, owner, req_seasons):
     Movies: it was monitored before this request (snapshot from the previous full run, because
     Seerr sets a requested movie to monitored); without a snapshot, assume waiting."""
     if not is_tv:
-        snap, top = st.get("mon_movies"), st.get("mon_movies_max")
-        if snap is None or (top is not None and it["id"] > top):
-            return True                # (no snapshot, or newer than it: assume waiting)
-        return it["id"] in snap
+        snap = st.get("mon_movies")
+        return True if snap is None else it["id"] in snap
     if it.get("status") in ("continuing", "upcoming") and followed_after(d, it, owner) is not None:
         return True                    # (follows it: whatever Sonarr's new-season setting)
     eps = apps.episodes(A, d, it["id"])
@@ -147,29 +145,30 @@ def undo_rewatch_monitoring(A, d, s, req_seasons):
 
 def requester_root(roots, space, stored, srv, anime):
     """The app's root folder in the requester's `space` for a request whose stored folder can't be
-    used: the one named like the stored folder, else like the server's default (anime or not),
-    else the first. None when their space isn't known or holds no root folder."""
+    used: their only one, else the one named like the stored folder, else like the server's default
+    (anime or not). None when their space isn't known, holds no root folder, or several none of
+    which is named alike."""
     if not space:
         return None
     mine = sorted(x for x in roots if util.in_folders(x, space))
     if not mine:
         return None
+    if len(mine) == 1:
+        return mine[0]
     names = [os.path.basename((x or "").rstrip("/")) for x in
              (stored, (anime and srv.get("activeAnimeDirectory")) or srv.get("activeDirectory"))]
     for n in names:
         for x in mine:
             if n and os.path.basename(x) == n:
                 return x
-    return mine[0]
+    return None                        # (several, none named alike: which one isn't windarr's guess)
 
 
 def snapshot_monitoring(d, st):
-    """The movies monitored at the start of this full run (d["movies"] is read before the requests),
-    with the highest movie id then: owner_waiting tells next run whether a requested movie was
-    already wanted by its owner (Seerr monitors it with the request); one newer than the snapshot
-    counts as wanted."""
+    """The movies monitored at the start of this full run (d["movies"] is read before the requests):
+    owner_waiting tells next run whether a requested movie was already wanted by its owner (Seerr
+    monitors it with the request)."""
     st["mon_movies"] = sorted(m["id"] for m in d["movies"] if m.get("monitored"))
-    st["mon_movies_max"] = max((m["id"] for m in d["movies"]), default=0)
 
 
 
@@ -503,8 +502,8 @@ def check_shared(A, d, st, dry):
             if not pick:
                 leave(f"{name} requested {it['title']} ({it.get('year')}), which is in {o}'s library with "
                       f"nothing on disk, but the folder Seerr stored with the request ({root}) isn't one of "
-                      f"{app_name}'s root folders in {name}'s space, and windarr knows none there, so it "
-                      f"wasn't moved. Move it by hand, or check {name}'s override rules in Seerr.")
+                      f"{app_name}'s root folders in {name}'s space, and windarr can't tell which of theirs "
+                      f"to use, so it wasn't moved. Move it by hand, or check {name}'s override rules in Seerr.")
                 continue
             msgs.append(f"Seerr stored {root} with {name}'s request for {it['title']} ({it.get('year')}), "
                         f"which isn't one of {app_name}'s root folders in {name}'s space, so windarr used "
