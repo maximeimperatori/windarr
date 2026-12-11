@@ -1,11 +1,14 @@
 # windarr
 
-windarr is a download and import manager for the *arr stack: Sonarr, Radarr and Seerr, with
-Jellyfin or Emby, and qBittorrent, Transmission or SABnzbd. It decides what Sonarr and Radarr
-may download and when, imports what they won't, replaces downloads that go bad, and cleans up
-after them. It's made for a small home media server shared by a few people, each with their own
-Jellyfin account, Seerr requests and space: a volume of their own, or a folder with a size cap.
-It runs every minute, on macOS and Linux.
+windarr is a download and import manager for the *arr stack. It sits between Seerr and
+Sonarr/Radarr: Seerr says what each user wants, and windarr decides what Sonarr and Radarr may
+download and when, imports what they won't, replaces downloads that go bad, and cleans up after
+them. It's made for a small home media server shared by a few people, each with their own
+requests and their own space: a volume of their own, or a folder with a size cap.
+
+It learns what's been watched from Jellyfin or Emby, and works with qBittorrent, Transmission and
+SABnzbd out of the box. A plugin system adds other download clients and push services. It runs
+every minute, on macOS and Linux.
 
 **The problem it solves.** Sonarr downloads everything that's monitored, as soon as it can. With
 limited space, one big request fills the disk, and a season pack lands where only one episode

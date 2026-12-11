@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "windarr"
-description = "A download and import manager for the *arr stack: keeps each user's next hours of TV and their requested movies within their own space, imports what Sonarr and Radarr won't, and replaces stalled or fake downloads"
+description = "A download and import manager between Seerr and Sonarr/Radarr: decides what each user's requests may download and when, within their own space, imports what Sonarr and Radarr won't, and replaces stalled or fake downloads"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
