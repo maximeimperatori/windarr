@@ -1,18 +1,43 @@
 # windarr
 
-windarr makes Sonarr download each user's shows a few episodes at a time, in order, within that
-user's own space: a volume of their own, or a folder with a size cap. Movies requested in Radarr
-get the room that's left after every show's next episodes. It's meant for a small home media
-server shared by a few people, each with their own Jellyfin (or Emby) account and Seerr
-requests. It runs on macOS and Linux.
+windarr is a download and import manager for the *arr stack: Sonarr, Radarr and Seerr, with
+Jellyfin or Emby, and qBittorrent, Transmission or SABnzbd. It decides what Sonarr and Radarr
+may download and when, imports what they won't, replaces downloads that go bad, and cleans up
+after them. It's made for a small home media server shared by a few people, each with their own
+Jellyfin account, Seerr requests and space: a volume of their own, or a folder with a size cap.
+It runs every minute, on macOS and Linux.
 
 **The problem it solves.** Sonarr downloads everything that's monitored, as soon as it can. With
 limited space, one big request fills the disk, and a season pack lands where only one episode
 was wanted. Meanwhile seeding copies of watched episodes keep taking up room.
 
-**What windarr does instead.** It runs every minute and decides what Sonarr may download right
-now: the next few unwatched episodes of every show you're watching, and the movies you
-requested, as long as they fit. As you watch, the next episodes come in.
+## Features
+
+- **Downloads in viewing order.** Every show a user is watching keeps its next 3 hours of
+  unwatched episodes on disk or downloading. As they watch, the next ones come in. Nothing
+  further ahead is downloaded, so free space stays free.
+- **Requested movies** get the room that's left after every show's next episodes, and are
+  searched once it's really free.
+- **Seerr requests decide what's wanted,** per user. Optionally, new seasons keep coming for
+  shows they follow, the way Sonarr's "monitor new seasons" would (`follow_new_seasons`).
+- **Season packs** for shows that only come out as whole seasons (common for anime): the season
+  waits for room as one item, and the pack is grabbed once it fits.
+- **Room is made from what's furthest ahead.** Unwatched episodes far past the window are deleted
+  first, and never one whose space wouldn't come back because a torrent still seeds it.
+- **Imports Sonarr and Radarr refuse:** downloads they block only for their free-space check (a
+  hardlink takes no space), and Sonarr's re-grabs it won't import by itself.
+- **Bad downloads replaced:** stalled torrents, and optionally fakes (an executable, or no video
+  at all), are removed and blocklisted, and another release is searched for.
+- **Cleanup:** finished torrents once their episodes are watched and deleted (a season pack as
+  soon as its first episode goes), failed and empty SABnzbd leftovers, titles that stayed empty
+  in Sonarr/Radarr, and stale entries in Seerr.
+- **Each user's space is kept apart:** titles, tags and downloads follow whose space they're in,
+  and a download landing in the wrong place gets a push.
+- **Checks and pushes:** every hour it checks the settings it relies on in the other apps, and it
+  sends a push (ntfy, or a notifier plugin) only when something needs you.
+- **Plugins** add other download clients and push services.
+
+The details of each are below.
 
 ## How it works
 

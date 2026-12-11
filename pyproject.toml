@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "windarr"
-description = "Keeps every user's TV a few hours ahead in Sonarr, and their requested movies in Radarr, within their own space: a volume or a capped folder"
+description = "A download and import manager for the *arr stack: keeps each user's next hours of TV and their requested movies within their own space, imports what Sonarr and Radarr won't, and replaces stalled or fake downloads"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -12,7 +12,7 @@ authors = [{ name = "Maxime Imperatori" }]
 requires-python = ">=3.11"
 dependencies = []
 dynamic = ["version"]
-keywords = ["sonarr", "radarr", "seerr", "jellyfin", "emby", "media-server"]
+keywords = ["sonarr", "radarr", "seerr", "jellyfin", "emby", "media-server", "arr", "qbittorrent", "transmission", "sabnzbd", "usenet", "torrent"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
