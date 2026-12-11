@@ -605,6 +605,10 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
     # user's window waits for the next run, with real numbers (their episodes get searched then)
     if downloads.bad_torrents(A, d, st, dry, label, {s["id"] for s in mine}, {m["id"] for m in movies}):
         return True
+    # finished downloads Sonarr/Radarr won't import (for anything but free space): the same, after BLOCKED
+    if downloads.blocked_imports(A, d, st, vol, dry, label, {s["id"] for s in mine}, {m["id"] for m in movies}) \
+            and not dry:
+        return True
     cats = downloads.arr_owners(st)          # (what marks a torrent as Sonarr's/Radarr's)
     if downloads.cleanup_downloads(A, d, st, vol, dry, label, cats, managed={s["id"] for s in mine},
                          folders=cfg.get("downloads", ()), mount=cfg.get("mount", True)) and not dry:

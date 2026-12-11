@@ -3581,7 +3581,7 @@ def t_bad(aw, ver):
         body = first[0][1] if first else ""
         check(ver, "bad torrents: the 3rd fake for an episode within a week pushes once, naming the indexers; "
               "older ones don't count",
-              len(first) == 1 and len(pushes) == 1 and "Show S1E1:" in body and "3 fake releases" in body
+              len(first) == 1 and len(pushes) == 1 and "Show S1E1:" in body and "3 bad releases" in body
               and "LimeTorrents (Prowlarr) (2)" in body and "TorrentDownload (Prowlarr) (1)" in body
               and len(st["fakes"]["ep:102"]) == 2, f"pushes={pushes} fakes={st['fakes']}")
 
@@ -4441,6 +4441,75 @@ def t_left_requests(aw, ver):
           st["mon_movies"] == [60] and st["mon_eps"] == {"50": [1, 2]}, f"st={st}")
 
 
+def t_blocked_imports(aw, ver):
+    """A finished download Sonarr/Radarr won't import is replaced after BLOCKED, unless it's a setup problem."""
+    if not hasattr(aw, "blocked_imports"):
+        return check(ver, "blocked imports: replaced after a while", False, "not in this version")
+    now = time.time()
+    vol = os.path.join(WORK, ver, "blocked") + "/"
+    out = vol + "Downloads/complete/Show.S01E05"
+    os.makedirs(out, exist_ok=True)
+
+    def rec(qid="11", dl="D1", msg="No files found are eligible for import", path=out, app="sonarr", left=0):
+        q = {"id": int(qid), "downloadId": dl, "trackedDownloadState": "importBlocked", "sizeleft": left,
+             "outputPath": path, "statusMessages": [{"messages": [msg]}], "title": "Show.S01E05", "indexer": "IdxA"}
+        q.update({"seriesId": 10, "episodeId": 5} if app == "sonarr" else {"movieId": 20})
+        return q
+
+    def case(queue=(), rqueue=(), since_h=7, st=None, blocked=6 * 3600):
+        d = {"series": [{"id": 10, "title": "Show", "path": vol + "Series/Show"}], "movies": [{"id": 20, "title": "M"}],
+             "queue": list(queue), "rqueue": list(rqueue),
+             "_eps": {10: [{"id": 5, "seasonNumber": 1, "episodeNumber": 5, "monitored": True}]}}
+        st = st if st is not None else {"blocked_since": {q["downloadId"]: now - since_h * 3600
+                                                         for q in list(queue) + list(rqueue)}}
+        A = apis(aw, sonarr={("DELETE", "/queue/11"): None}, radarr={("DELETE", "/queue/21"): None})
+        sent = []
+        saved_b, aw.BLOCKED = aw.BLOCKED, blocked
+        aw.notify = lambda title, body, urgent=False: sent.append(title)
+        try:
+            res, err, out_ = run_quiet(aw.blocked_imports, A, d, st, vol, False, "alice", {10}, {20})
+        finally:
+            aw.BLOCKED = saved_b
+            aw.notify = lambda title, body, urgent=False: None
+        dels = [(app, c[1], c[2]) for app in ("sonarr", "radarr") for c in A[app].calls if c[0] == "DELETE"]
+        return res, err, dels, d, st, sent, out_
+
+    # blocked 7 h: removed and blocklisted; its episode searched again; out of the run's queue
+    res, err, dels, d, st, sent, out_ = case([rec()])
+    check(ver, "blocked imports: a download Sonarr refuses to import for 6+ h is removed and blocklisted",
+          err is None and res is True and dels == [("sonarr", "/queue/11", {"removeFromClient": "true",
+                                                    "blocklist": "true", "skipRedownload": "true"})]
+          and not d["queue"] and "5" not in st.get("searched", {}) and "D1" not in st["blocked_since"]
+          and st.get("fakes", {}).get("ep:5"), f"err={err!r} res={res} dels={dels} st={st}\n{out_}")
+    # blocked 1 h: waits; a free-space block is unblock_imports'; still downloading isn't blocked
+    for name, q, h in (("not long enough", rec(), 1), ("free space", rec(msg="Not enough free space"), 7),
+                       ("still downloading", rec(left=1000), 7)):
+        res, err, dels, *_ = case([q], since_h=h)
+        check(ver, f"blocked imports: left alone ({name})", err is None and not res and not dels, f"err={err!r} dels={dels}")
+    # its folder can't be read, or the reason is about access: a setup problem, pushed once, left alone
+    for q in (rec(path=vol + "Downloads/complete/gone"), rec(msg="Access to the path is denied")):
+        st = {"blocked_since": {"D1": now - 7 * 3600}}
+        res, err, dels, d, st, sent, _ = case([q], st=st)
+        res2, err2, dels2, _, st, sent2, _ = case([q], st=st)
+        check(ver, f"blocked imports: a setup problem ({q['statusMessages'][0]['messages'][0][:25]}) is pushed once",
+              err is None and not dels and not dels2 and sent == ["windarr: a download can't be imported"] and not sent2,
+              f"err={err!r} dels={dels} sent={sent} sent2={sent2}")
+    # a movie the same way; off with blocked_import_hours = 0; the clock starts when first seen
+    res, err, dels, *_ = case(rqueue=[rec(qid="21", dl="D2", app="radarr")])
+    check(ver, "blocked imports: a movie Radarr refuses to import is removed too",
+          err is None and res is True and dels and dels[0][:2] == ("radarr", "/queue/21"), f"err={err!r} dels={dels}")
+    res, err, dels, *_ = case([rec()], blocked=0)
+    check(ver, "blocked imports: off with blocked_import_hours = 0", err is None and not res and not dels, f"{dels}")
+    res, err, dels, d, st, *_ = case([rec()], st={})
+    check(ver, "blocked imports: the clock starts when it's first seen blocked",
+          err is None and not dels and abs(st["blocked_since"]["D1"] - now) < 60, f"st={st}")
+    # forgotten once it isn't blocked any more
+    q = dict(rec(), trackedDownloadState="importPending")
+    res, err, dels, d, st, *_ = case([q], st={"blocked_since": {"D1": now - 3600}})
+    check(ver, "blocked imports: the clock is forgotten once it's no longer blocked",
+          err is None and st["blocked_since"] == {}, f"st={st}")
+
+
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
 
 # ------------------------------------------------------------------ ahead_hours (2026-12-08)
@@ -4569,7 +4638,7 @@ def t_ahead_hours(aw, ver):
             setattr(aw, k, v)
 
 
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review, t_left_requests)
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_shared, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review, t_left_requests, t_blocked_imports)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")

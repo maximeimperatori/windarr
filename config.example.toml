@@ -98,13 +98,16 @@ settings = "~/.config/seerr/settings.json"   # Seerr's settings.json: Sonarr/Rad
                                   # others keep their library copy, and each frees its space as soon as it's
                                   # deleted. false: it seeds until every one is gone, and holds their space
 
-# Queued torrents that go bad (with the torrent client adapter, for the titles in a user's space):
-# removed with their files and blocklisted, so another release gets picked and searched for. If
-# another tool (Cleanuparr, decluttarr) cleans your queue, set stall_hours = 0 and leave block_fakes off.
+# Queued downloads that go bad (for the titles in a user's space): removed with their files and
+# blocklisted, so another release gets picked and searched for. Stalls and fakes need the torrent
+# client adapter; blocked imports work with any client. If another tool (Cleanuparr, decluttarr)
+# cleans your queue, set stall_hours = 0 and blocked_import_hours = 0, and leave block_fakes off.
 # [downloads]
 # stall_hours = 24                # a torrent with no progress this long is stalled (a pack: 3 days at least; a
                                   # magnet fetching its file list: 6 h at most). Paused, queued and full-disk
                                   # torrents don't count. 0: off
+# blocked_import_hours = 6        # a finished download Sonarr/Radarr refuse to import (for anything but free
+                                  # space) this long is removed and blocklisted. 0: off
 # block_fakes = false             # true: a fake goes once its file list is known (it holds an executable, or
                                   # no video). A push when one episode or movie gets 3 fakes in a week,
                                   # naming the indexers

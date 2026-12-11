@@ -62,6 +62,9 @@ BLOCK_FAKES = False            # a queued torrent holding an executable, or no v
                                # blocklisted as soon as its file list is known ([downloads] block_fakes)
 FAKE_EXT = (".exe", ".lnk", ".scr", ".bat", ".cmd", ".com", ".msi", ".pif", ".vbs", ".js", ".jar", ".ps1",
             ".hta", ".wsf", ".apk")   # what makes a torrent a fake ([downloads] fake_extensions)
+BLOCKED = 6 * 3600             # a finished download Sonarr/Radarr refuse to import (for anything but free
+                               # space) this long is removed and blocklisted ([downloads]
+                               # blocked_import_hours; 0: never)
 STALL = 24 * 3600              # a queued torrent downloading with no progress this long is removed and
                                # blocklisted ([downloads] stall_hours; 0: never). Packs: PACK_STALL at least
 # size estimate for missing episodes when a series has no files yet: bytes per minute of runtime by
@@ -73,7 +76,7 @@ SKIP_TAG = "no-window"
 CONFIG_DEFAULTS = {k: globals()[k] for k in (
     "SEERR_URL", "JELLYFIN_URL", "QBIT_URL", "TRANSMISSION_URL", "LOW_SPACE_ALERT", "LOW_SPACE_CLEAR", "MARGIN", "AHEAD",
     "AHEAD_HOURS", "NEXT_SEASON_AT", "FUTURE_DAYS", "PRUNE_AFTER", "PACK_AFTER", "WHOLE_SEASON_PACKS", "WHOLE_SEASON_ALERT",
-    "FREE_PACKS_EARLY", "FOLLOW_SEASONS", "BLOCK_FAKES", "FAKE_EXT", "STALL", "EST_PER_MIN_DEFAULT")}
+    "FREE_PACKS_EARLY", "FOLLOW_SEASONS", "BLOCK_FAKES", "FAKE_EXT", "STALL", "BLOCKED", "EST_PER_MIN_DEFAULT")}
 TOO_BIG = 1.5                  # a dropped release this much above a series' usual episode size is blocklisted
 KEEP_SLACK = 2e9               # of that margin, episodes already on disk, queued or searched may
                                # use this much before being dropped (stops flip-flopping when a
@@ -264,7 +267,7 @@ def load_config(path):
             raise ConfigError(f"{path}: [clients.{name}] username and password go together")
     win = section("window", ("ahead", "ahead_hours", "next_season_at", "margin_gb", "future_days", "season_pack_after_days",
                              "whole_season_packs", "whole_season_alert_days", "free_packs_early"))
-    dsec = section("downloads", ("block_fakes", "fake_extensions", "stall_hours"))
+    dsec = section("downloads", ("block_fakes", "fake_extensions", "stall_hours", "blocked_import_hours"))
     fake_ext = dsec.get("fake_extensions", D["FAKE_EXT"])
     if not isinstance(fake_ext, (list, tuple)) or any(not isinstance(x, str) or not x.strip().lstrip(".")
                                                        for x in fake_ext):
@@ -326,6 +329,7 @@ def load_config(path):
            "BLOCK_FAKES": flag(dsec, "downloads", "block_fakes", D["BLOCK_FAKES"]),
            "FAKE_EXT": fake_ext,
            "STALL": num(dsec, "downloads", "stall_hours", D["STALL"], 3600),
+           "BLOCKED": num(dsec, "downloads", "blocked_import_hours", D["BLOCKED"], 3600),
            "PRUNE_AFTER": num(prune, "prune", "after_days", D["PRUNE_AFTER"], 86400),
            "EST_PER_MIN": {int(k): v * 1e6 for k, v in profiles.items()},
            "EST_PER_MIN_DEFAULT": num(sizes, "size_estimates", "default_mb_per_min", D["EST_PER_MIN_DEFAULT"], 1e6,

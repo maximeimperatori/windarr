@@ -973,6 +973,101 @@ def after_removal(A, d, st, q, recs, res, keep=frozenset()):
     research_marks(st, eids, res, mon)
 
 
+def blocked_imports(A, d, st, vol, dry, label, sids, mids):
+    """Finished downloads Sonarr/Radarr won't import (importBlocked: only a sample, the wrong
+    episode, packed files nothing unpacks, not an upgrade, ...) for anything but free space (that's
+    unblock_imports'), for this user's series `sids` and movies `mids`, saved in their space: once
+    blocked for BLOCKED (st["blocked_since"]), removed with their files and blocklisted, and their
+    episodes or movie searched again, as a stalled torrent; each counts with the fakes (count_fake).
+    Only when windarr can read the download's folder and the reason isn't about access: otherwise
+    it's a setup problem (a folder Sonarr can't reach), not a bad release, so one push and nothing
+    removed (st["blocked_pushed"]). Returns True when something was removed (the window waits)."""
+    since, pushed = st.setdefault("blocked_since", {}), st.setdefault("blocked_pushed", {})
+    now = time.time()
+    blocked_now = {str(dl_key(q)) for q in d["queue"] + d["rqueue"] if q.get("trackedDownloadState") == "importBlocked"}
+    for mem in (since, pushed):        # (forgotten once it isn't blocked any more: imported, or gone)
+        for k in [k for k in mem if k not in blocked_now]:
+            mem.pop(k)
+    if not settings.BLOCKED:
+        return False
+    removed, alerts, setup_msgs = [], [], []
+    for app, recs_all, ids, idkey in (("sonarr", d["queue"], sids, "seriesId"), ("radarr", d["rqueue"], mids, "movieId")):
+        if A.get(app) is None:
+            continue
+        dls = {}
+        for q in recs_all:
+            if not q.get("ghost") and q.get(idkey) in ids and q.get("trackedDownloadState") == "importBlocked":
+                dls.setdefault(str(dl_key(q)), []).append(q)
+        for key, recs in dls.items():
+            q = recs[0]
+            msgs = [m for sm in q.get("statusMessages") or [] for m in sm.get("messages") or []]
+            out = q.get("outputPath") or ""
+            if space_only(msgs) or q.get("sizeleft") or not out.startswith(vol):
+                continue               # (free space: unblock_imports; another user's space: their window)
+            first = since.setdefault(key, now)
+            if now - first < settings.BLOCKED:
+                continue
+            why = ("; ".join(msgs) or q.get("errorMessage") or "no reason given")[:200]
+            title = (q.get("title") or key)[:70]
+            if any(w in why.lower() for w in ("access", "permission", "denied", "does not exist", "not exist",
+                                             "read-only", "readonly")) or not readable(out):
+                if key not in pushed:  # a setup problem, not a bad release: said once, left alone
+                    pushed[key] = int(now)
+                    setup_msgs.append(f"{app.capitalize()} won't import {title} ({why}), and its folder {out} "
+                                      f"can't be read here either, so it's left alone: check that "
+                                      f"{app.capitalize()} can reach its download folder.")
+                continue
+            util.log(f"{label}: remove {title}: {app.capitalize()} has refused to import it for "
+                     f"{(now - first) / 3600:.0f} h ({why}); blocklisted so another release gets picked", dry)
+            if dry:
+                continue
+            try:
+                if app == "radarr":
+                    dequeue(A["radarr"], q["id"], blocklist=True)
+                    res = None
+                else:
+                    res = remove_download(A, d, q, label, blocklist=True)
+            except (RuntimeError, util.Outage) as e:
+                util.log(f"{label}: removing it didn't work, looking again next run: {str(e)[:150]}", dry)
+                continue
+            removed.append(key)
+            since.pop(key, None)
+            alerts += count_fake(A, d, st, app, recs, q.get("indexer") or "an unknown indexer", now)
+            if app == "radarr":
+                st.setdefault("movie_lookup", {}).pop(str(q.get("movieId")), None)   # looked up again, then searched
+            else:
+                try:
+                    after_removal(A, d, st, q, recs, res)
+                except (RuntimeError, util.Outage) as e:
+                    util.log(f"{label}: removed {title}, but its follow-up (searching its episodes again) "
+                             f"didn't work: {str(e)[:150]}", dry)
+    if removed:
+        gone = set(removed)
+        d["queue"][:] = [q for q in d["queue"] if str(dl_key(q)) not in gone]
+        d["rqueue"][:] = [q for q in d["rqueue"] if str(dl_key(q)) not in gone]
+    for m in setup_msgs:
+        util.log(f"{label}: {m}", dry)
+    if setup_msgs and not dry:
+        util.notify("windarr: a download can't be imported", "\n".join(setup_msgs))
+    if alerts and not dry:
+        msg = "\n".join(alerts) + ("\nwindarr removed and blocklisted each one. If they keep coming from one "
+                                   "indexer, turn it off in Prowlarr.")
+        util.log(f"{label}: {msg}")
+        util.notify("windarr: bad releases keep coming", msg)
+    return bool(removed)
+
+
+def readable(path):
+    """Can windarr read `path` (a file, or a folder it can list)?"""
+    try:
+        if os.path.isdir(path):
+            os.listdir(path)
+            return True
+        return os.access(path, os.R_OK)
+    except OSError:
+        return False
+
+
 def count_fake(A, d, st, app, recs, indexer, now):
     """Count a fake for the episodes or movie of its download (st["fakes"]: {"ep:<id>"|"movie:<id>":
     [[when, indexer], ...]}). Returns a line for the push for the ones that got FAKE_ALERT within
@@ -1000,7 +1095,8 @@ def count_fake(A, d, st, app, recs, indexer, now):
         what = f"{title} {util.ep_label(nums)}"
     n = max(len(hits) for _, hits in due)
     by = Counter(ix for _, ix in due[0][1])         # (a pack's episodes share their fakes)
-    return [f"{what}: {n} fake releases in {settings.FAKE_ALERT_WINDOW // 86400} days, from "
+    return [f"{what}: {n} bad releases (fakes, or ones that wouldn't import) in "
+            f"{settings.FAKE_ALERT_WINDOW // 86400} days, from "
             + ", ".join(f"{ix} ({c})" for ix, c in by.most_common())]
 
 

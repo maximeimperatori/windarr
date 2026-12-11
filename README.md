@@ -102,10 +102,18 @@ The details of each are below.
   (`.rar`, `.zip`, ...) don't count as fakes, since an unpacker may extract them. That's before
   most of it has downloaded. You get a push when one episode or movie gets 3 fakes in a
   week, with the indexers they came from: that's when an indexer should go.
+- **Downloads that won't import.** A finished download that Sonarr or Radarr refuse to import,
+  for any reason other than free space (only a sample, the wrong episode, packed files nothing
+  unpacks, not an upgrade after all), would otherwise sit in the queue for good, holding its
+  episode's place. After 6 hours (`blocked_import_hours`) it's removed and blocklisted the same
+  way, with any client, and counts with the fakes for that push. If windarr can't read the
+  download's folder either, or the reason is about access, that's a setup problem, not a bad
+  release: you get one push and nothing is removed.
 
-  Both settings go under `[downloads]`, and only touch the titles in a user's space. If another
-  tool (Cleanuparr, decluttarr) already cleans your queue, set `stall_hours = 0` and leave
-  `block_fakes` off, so the two don't both act on the same downloads.
+  These settings go under `[downloads]`, and only touch the titles in a user's space. If another
+  tool (Cleanuparr, decluttarr) already cleans your queue, set `stall_hours = 0` and
+  `blocked_import_hours = 0` and leave `block_fakes` off, so the two don't both act on the same
+  downloads.
 - **Dropped shows.** If someone deletes everything a show has on disk while some of it is still
   unwatched, windarr treats the show as dropped and fetches nothing more of it. A new Seerr
   request for it by that user undoes that, and so does `windarr --undrop TITLE`.
@@ -370,8 +378,9 @@ windarr pushes only when something needs a look, and each problem once:
   space
 - a whole season that has waited 14 days for its season pack
 - the torrent client downloading nothing at all for 24 hours (`stall_hours`)
-- an episode or movie that got 3 fake releases in a week (with `block_fakes` on; with the
-  indexers they came from)
+- an episode or movie that got 3 bad releases in a week (fakes, or downloads that wouldn't
+  import; with the indexers they came from)
+- a finished download that can't be imported because its folder can't be read
 - the drive in `[shared_volume]` running low on space
 - a plugin that can't be used
 - lookups for leftover downloads failing for a while
