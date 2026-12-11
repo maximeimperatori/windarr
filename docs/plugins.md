@@ -15,9 +15,14 @@ example: [`src/windarr/clients/`](../src/windarr/clients/) and
 ## Compatibility
 
 A plugin written for one windarr version keeps working with later ones. New abilities arrive as
-optional methods that windarr uses only when a plugin has them (as `check_client` did in 0.3.0).
-Nothing a plugin must provide, and nothing windarr passes to it, is removed or changes meaning.
-The interface has not changed since plugins arrived in 0.1.0, apart from that one addition.
+optional methods and fields that windarr uses only when a plugin has them, and nothing a plugin
+must provide, or that windarr passes to it, is removed or changes meaning. The required interface
+is the same as when plugins arrived in 0.1.0. The optional additions so far:
+
+| version | added |
+| --- | --- |
+| 0.3.0 | `check_client()`, in place of `check()`; the `labels` torrent key |
+| 0.5.2 | `remove(path)` for usenet adapters |
 
 Only what this page describes is part of the interface: the methods and attributes below, and
 from windarr itself `windarr.util.Outage` and `windarr.util.client_at`. Anything else in windarr
@@ -145,13 +150,13 @@ when an adapter has it. `client` is a dict:
 | --- | --- | --- |
 | `hash` | str | the info hash (any case: windarr compares hashes case-insensitively) |
 | `name` | str | the torrent's name |
-| `category` | str | its category or label, `""` for none. That's how windarr tells Sonarr's and Radarr's torrents apart (their clients' Category setting). |
+| `category` | str | its category or label, `""` for none. A torrent in the category of one of Sonarr's or Radarr's download clients is theirs. |
 | `labels` | list of str | optional: every label, for clients that allow several (any one can match) |
 | `state` | str | one of the states below |
 | `progress` | float | 0 to 1, where 1 is finished. 0 for a magnet still fetching its file list. |
 | `size` | int | bytes of the files being downloaded |
 | `amount_left` | int | bytes still to download |
-| `save_path` | str | the folder the torrent is saved in |
+| `save_path` | str | the folder the torrent is saved in. A torrent saved in the Directory of one of Sonarr's or Radarr's download clients is theirs too, so report the real folder. |
 | `content_path` | str | its file, or its top folder for several files, where the finished data is |
 | `download_path` | str | the folder unfinished data is in when the client uses a separate one, else `""` |
 | `added_on` | int | when it was added (Unix time) |
@@ -185,7 +190,8 @@ client whose states and fields differ from qBittorrent's.
 
 | member | what it does |
 | --- | --- |
-| `leftovers(folders)` | paths (folders or files) that windarr should remove from a user's download folders: what the client left behind and won't use again, such as failed jobs. `folders` is that user's download folders. windarr logs each one with its size and removes it: a folder holding no files (macOS's `.DS_Store` and `._*` aside) folder by folder, so anything written into it meanwhile stops the removal, and anything else whole. Return only what's safe to delete. A job the client may still be working on must not be in the list. |
+| `leftovers(folders)` | paths (folders or files) that windarr should remove from a user's download folders: what the client left behind and won't use again, such as failed jobs. `folders` is that user's download folders. Return only what's safe to delete: a job the client may still be working on must not be in the list. windarr logs each one with its size, and removes it with `remove()` when the adapter has one, else whole (a link: just the link). |
+| `remove(path)` | optional (0.5.2): remove one of those leftovers. Return `True` once it's gone, or `False` to leave it for now (the client started using it again since `leftovers()` looked). Raise `OSError` when it can't be removed: windarr pushes once and tries again every run. SABnzbd's removes an `_UNPACK_` folder only while it's empty, folder by folder, and a `_FAILED_` one whole. |
 
 ## Notifiers
 

@@ -58,6 +58,11 @@ class SABnzbd:
                 path = os.path.join(c, n)
                 if not n.startswith(("_FAILED_", "_UNPACK_")) or os.path.islink(path):
                     continue
+                try:                       # (young at the top: young, no walk needed)
+                    if time.time() - os.lstat(path).st_mtime <= settings.FAILED_AGE:
+                        continue
+                except OSError:
+                    continue
                 newest, files = util.tree_state(path)
                 if newest is None or time.time() - newest <= settings.FAILED_AGE:
                     continue               # (unreadable somewhere, or changed lately)
@@ -65,6 +70,15 @@ class SABnzbd:
                     continue               # (files in it: unpacking, or not ours to judge)
                 found.append(path)
         return found
+
+
+    def remove(self, path):
+        """Remove one leftover: an _UNPACK_ folder only folder by folder (util.remove_empty_tree), so
+        one SABnzbd started using since leftovers() looked stays; a _FAILED_ one whole. Returns
+        whether it's gone (False: not now); raises OSError when it can't be removed."""
+        if os.path.basename(path).startswith("_UNPACK_"):
+            return util.remove_empty_tree(path)
+        return util.remove_whole(path)
 
 
 def sab_category_dirs():

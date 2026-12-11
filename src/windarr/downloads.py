@@ -407,25 +407,47 @@ def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset()
         d["_torrents"] = [t for t in d["_torrents"] if t["hash"] not in deleted]
         for t in out:
             (linked or {}).pop(t["hash"].upper(), None)
-    for p in A["usenet"].leftovers(folders) if A.get("usenet") else []:   # failed jobs, empty unpacks
+    freed += remove_leftovers(A, st, folders, dry, label)
+    return freed
+
+
+def remove_leftovers(A, st, folders, dry, label):
+    """What the usenet client left behind in a user's download folders (its adapter's leftovers()):
+    each removed by the adapter's remove(path) when it has one (it knows what may only go when
+    empty), else whole. One that can't be measured or removed is logged and pushed once
+    (st["stuck_leftovers"]) and tried again every run; one the adapter declines (remove() returns
+    False: the client is using it again) waits quietly. The client being down skips it all for
+    this run. Returns the bytes freed."""
+    ad = A.get("usenet")
+    if ad is None:
+        return 0
+    try:
+        paths = ad.leftovers(folders)
+    except util.Outage as e:
+        util.log(f"{label}: {ad.name} leftovers not checked this run: {e}", dry)
+        return 0
+    stuck = st.setdefault("stuck_leftovers", {})
+    for p in [p for p in stuck if p.startswith(tuple(folders)) and not os.path.lexists(p)]:
+        stuck.pop(p)                   # (gone since)
+    freed = 0
+    for p in paths:
         try:
-            size = util.tree_bytes(p)
-            empty = os.path.isdir(p) and not os.path.islink(p) and not util.tree_state(p)[1]
-        except OSError:
-            continue                   # (can't be read: left alone, tried again next run)
-        if not dry:
-            try:
-                if empty:              # folder by folder: one the client starts using meanwhile stays
-                    if not util.remove_empty_tree(p):
-                        continue
-                elif os.path.isdir(p) and not os.path.islink(p):
-                    shutil.rmtree(p)
-                else:
-                    os.remove(p)
-            except OSError:
-                continue
-        util.log(f"{label}: remove {A['usenet'].name} leftover {os.path.basename(p)[:80]}"
-                 f"{' (empty)' if empty else f' ({size / 1e9:.1f} GB)'}", dry)
+            size = 0 if os.path.islink(p) else util.tree_bytes(p)   # (a link frees nothing)
+            if not dry and not (ad.remove(p) if callable(getattr(ad, "remove", None)) else util.remove_whole(p)):
+                continue               # (declined: in use again)
+        except util.Outage as e:
+            util.log(f"{label}: {ad.name} leftovers not removed this run: {e}", dry)
+            break
+        except OSError as e:
+            why = f"{type(e).__name__}: {e}"[:200]
+            if stuck.get(p) != why and not dry:
+                stuck[p] = why
+                msg = f"{label}: can't remove {ad.name} leftover {p} ({why}); it keeps its space until it's removed"
+                util.log(msg)
+                util.notify("windarr: a download leftover can't be removed", msg)
+            continue
+        stuck.pop(p, None)
+        util.log(f"{label}: remove {ad.name} leftover {os.path.basename(p)[:80]} ({size / 1e9:.1f} GB)", dry)
         freed += size
     return freed
 

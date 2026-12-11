@@ -27,8 +27,8 @@ or, in its place (used instead of check() when an adapter has it)
 and for kind "torrent": torrents(), files(hash), delete(hashes), resume(hash) and partial_suffix,
 with torrents in qBittorrent's shape (see QBittorrent; Transmission maps its own to it); for kind
 "usenet": leftovers(folders),
-what the client left behind to remove (failed jobs, empty unpack folders). docs/plugins.md is the
-spec for plugin authors. When the client can't be reached, these raise util.Outage (the run
+what the client left behind to remove (failed jobs, empty unpack folders), and optionally
+remove(path) to remove one (else removed whole). docs/plugins.md is the spec for plugin authors. When the client can't be reached, these raise util.Outage (the run
 then goes on without the extras, or stops for a user whose space can't be measured).
 
 One adapter per kind is used: the first (built-ins first) that covers a client Sonarr/Radarr use

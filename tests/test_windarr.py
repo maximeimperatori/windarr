@@ -1540,7 +1540,7 @@ def t_clients(aw, ver):
                             os.path.join(WORK, ver) + "/", False, "alice", set(), frozenset(), (top,))
     left = sorted(os.listdir(top + "complete"))
     check(ver, "clients: empty old _UNPACK_ folders are removed; one with files, or young, stays",
-          err is None and left == ["_UNPACK_busy", "_UNPACK_young"] and "_UNPACK_empty (empty)" in out,
+          err is None and left == ["_UNPACK_busy", "_UNPACK_young"] and "leftover _UNPACK_empty (0.0 GB)" in out,
           f"err={err!r} left={left}\n{out}")
     # from the review: Finder's files don't count (and go with it); a change deep inside makes it
     # young; an unreadable one and a link are left alone, and nothing raises
@@ -1572,6 +1572,71 @@ def t_clients(aw, ver):
     gone, err, _ = run_quiet(aw.remove_empty_tree, c + "_UNPACK_race")
     check(ver, "clients: removing an empty folder stops at a file written into it meanwhile",
           err is None and gone is False and os.path.exists(p + "/part.mkv"), f"err={err!r} gone={gone}")
+    # second review: SABnzbd's remove() never deletes an _UNPACK_ folder whole, even one leftovers()
+    # judged empty before a file arrived; a _FAILED_ one goes whole
+    os.makedirs(c + "_FAILED_job/x", exist_ok=True)
+    open(c + "_FAILED_job/x/a.rar", "w").close()
+    sab = aw.SABnzbd()
+    r1, e1, _ = run_quiet(sab.remove, c + "_UNPACK_race")
+    r2, e2, _ = run_quiet(sab.remove, c + "_FAILED_job")
+    check(ver, "clients: SABnzbd's remove(): an _UNPACK_ folder with a file stays, a _FAILED_ one goes whole",
+          e1 is None and r1 is False and os.path.exists(p + "/part.mkv") and e2 is None and r2 is True
+          and not os.path.exists(c + "_FAILED_job"), f"{e1!r} {r1} {e2!r} {r2}")
+
+    # a plugin's leftovers(): Outage skips the cleanup (the window goes on); one that can't be removed
+    # is pushed once; one remove() declines waits quietly; without remove() it goes whole; a link
+    # counts as nothing freed
+    class Plug:
+        kind, name = "usenet", "Plug"
+
+        def __init__(self, paths, down=False, has_remove=True):
+            self.paths, self.down = paths, down
+            if not has_remove:
+                self.remove = None
+
+        def leftovers(self, folders):
+            if self.down:
+                raise aw.Outage("Plug unreachable")
+            return list(self.paths)
+
+        def remove(self, path):
+            if path.endswith("busy"):
+                return False
+            if path.endswith("stuck"):
+                raise PermissionError("denied")
+            return aw.remove_whole(path)
+
+    top = os.path.join(WORK, ver, "plug") + "/"
+    os.makedirs(top + "busy", exist_ok=True)
+    os.makedirs(top + "stuck", exist_ok=True)
+    os.makedirs(top + "whole/sub", exist_ok=True)
+    with open(top + "whole/sub/f", "w") as f:
+        f.write("x" * 1000)
+    os.makedirs(top + "target", exist_ok=True)
+    with open(top + "target/big", "w") as f:
+        f.write("x" * 5000)
+    os.symlink(top + "target", top + "link")
+    whole_bytes = aw.tree_bytes(top + "whole")
+    sent = []
+    aw.notify = lambda title, body, urgent=False: sent.append(title)
+    try:
+        A = {"usenet": Plug([top + "busy", top + "stuck", top + "whole", top + "link"])}
+        st = {}
+        f1, e1, out1 = run_quiet(aw.remove_leftovers, A, st, (top,), False, "alice")
+        f2, e2, out2 = run_quiet(aw.remove_leftovers, {"usenet": Plug([top + "stuck"])}, st, (top,), False, "alice")
+        f3, e3, out3 = run_quiet(aw.remove_leftovers, {"usenet": Plug([], down=True)}, st, (top,), False, "alice")
+        os.makedirs(top + "plain/sub", exist_ok=True)
+        f4, e4, _ = run_quiet(aw.remove_leftovers, {"usenet": Plug([top + "plain"], has_remove=False)}, st, (top,),
+                              False, "alice")
+    finally:
+        aw.notify = lambda title, body, urgent=False: None
+    left = sorted(os.listdir(top))
+    check(ver, "clients: leftovers: declined waits, stuck pushed once, whole and links removed (a link frees 0)",
+          e1 is None and e2 is None and left == ["busy", "stuck", "target"] and f1 == whole_bytes > 0 and len(sent) == 1
+          and "busy" not in out1 and "can't remove" in out1 and "can't remove" not in out2,
+          f"{e1!r} {e2!r} left={left} f1={f1} sent={sent}\n{out1}\n{out2}")
+    check(ver, "clients: leftovers: the client down skips the cleanup without failing the run; no remove(): whole",
+          e3 is None and f3 == 0 and "not checked this run" in out3 and e4 is None, f"{e3!r} {e4!r}\n{out3}")
 
 
 # ------------------------------------------------------------------ client adapters (2026-11-29)

@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -355,6 +356,16 @@ def remove_empty_tree(path):
         return not os.path.exists(path)
     except OSError:
         return False
+
+
+def remove_whole(path):
+    """Remove a file, a link (not what it points to) or a whole folder. Returns True; raises OSError
+    when it can't."""
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.remove(path)
+    return True
 
 
 def tree_bytes(path):
