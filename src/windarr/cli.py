@@ -303,8 +303,8 @@ def worse(failure, e):
     """The failure a run reports: the first, but a real error wins over an outage (it's alerted
     right away; an outage only after a while). The outage it outranks goes along with it
     (e.windarr_outage): main() keeps its own bookkeeping going (its alert after a while)."""
-    if failure is None:
-        return e
+    if failure is None or e is None:
+        return e if failure is None else failure
     if isinstance(failure, util.Outage) and isinstance(e, util.Outage):
         return failure                 # (two outages: the first)
     real, other = (e, failure) if isinstance(failure, util.Outage) else (failure, e)
@@ -397,19 +397,23 @@ def run(args, st):
     # first, before anything is fetched or changed: a wrong setting elsewhere stops the run (pushed
     # once by main()). A check that fails keeps the last result and is alerted after the run
     check_error, outages = None, []
+
+    def carrying(e):
+        """What leaves the setup check carries an outage it contained (a user's instance down
+        meanwhile), so main() keeps that outage's clock."""
+        if outages and not isinstance(e, util.Outage) and getattr(e, "windarr_outage", None) is None:
+            e.windarr_outage = outages[0]
+        return e
     try:
         problems = checks.check_setup(A, st, args.dry_run, outages)
     except util.Outage:
         raise                           # (only while a problem is known: nothing runs, outage alert)
     except Exception as e:
         if st.get("setup_problems"):
-            raise                       # a problem is known and its fix can't be checked: alert this
-        check_error, problems = e, {}   # nothing was wrong: the run goes on, this is alerted after it
+            raise carrying(e)           # a problem is known and its fix can't be checked: alert this
+        check_error, problems = carrying(e), {}   # nothing was wrong: the run goes on, alerted after it
     if problems:
-        e = util.SetupProblem(problems)     # (a dry run: main() prints it, exit 1)
-        if outages:                     # (a user's instance down meanwhile: main() keeps its outage clock)
-            e.windarr_outage = outages[0]
-        raise e
+        raise carrying(util.SetupProblem(problems))   # (a dry run: main() prints it, exit 1)
     clients.client_adapters(A, st)   # A["torrent"], A["usenet"]: the extras for the clients in use
     shared = apps.gather_shared(A, st)   # (Seerr, Jellyfin: everyone's; one down stops the run)
     # failed requests with no destination go to their requester's instance, before anyone's data is
@@ -738,9 +742,10 @@ def main():
                 alert("windarr: its state file was unreadable", msg)
                 st.pop("state_lost")       # (once pushed)
             run(args, st)
-            if st.get("last_error") or st.get("outage_alerted"):
+            if st.get("last_error") or st.get("setup_alerted") or st.get("outage_alerted"):
                 util.log("recovered")
             st.pop("last_error", None)
+            st.pop("setup_alerted", None)
             st.pop("outage_since", None)
             st.pop("outage_alerted", None)
         except Stopped:
@@ -792,16 +797,29 @@ def main():
                 sig, msg = f"{kind} in {where}", "error:\n" + traceback.format_exc()
                 # an app's error answer: which app (whose) and its HTTP status (never its path or body,
                 # which can differ every run): another instance's error is another alert
+                # (a 5xx status as one class: an app restarting answers 502, 503, 500 in turn)
                 app, status = getattr(e, "app", None), getattr(e, "status", None)
+                if isinstance(status, int) and 500 <= status < 600:
+                    status = "5xx"
                 if isinstance(e, util.ApiError) and (app or status):
                     sig += f" ({app or '?'}: HTTP {status or '?'})"
+            # setup problems and errors are remembered apart (an instance erring on and off between two
+            # runs with the same setup problem mustn't push both every run): "setup_alerted" the set last
+            # pushed (before it existed: last_error), "last_error" the error
+            if isinstance(e, util.SetupProblem):
+                memory = "setup_alerted" if "setup_alerted" in st else "last_error"
+            else:
+                memory = "last_error"
+                if not st.get("setup_problems"):
+                    st.pop("setup_alerted", None)   # (the setup problem went: a later one is pushed again)
             if by_hand:                              # (always said; not remembered, so the scheduled job alerts it)
                 util.log(msg)
                 rc = 1
-            elif st.get("last_error") != sig:        # alert once per distinct error
+            elif st.get(memory) != sig:              # alert once per distinct error, or set of setup problems
                 util.log(msg)
                 rc = alert("windarr: setup problem" if isinstance(e, util.SetupProblem) else "windarr failed", msg)
-                st["last_error"] = sig
+            if not by_hand:
+                st["setup_alerted" if isinstance(e, util.SetupProblem) else "last_error"] = sig
             if out is not None:
                 rc = max(rc, outage(out))
         for sig in stops:              # (inside the try: a signal before this is still caught below)

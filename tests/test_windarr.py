@@ -575,7 +575,8 @@ def _t_setup(aw, ver):
     probs3, _, _ = run_check(st)        # (fine and not due: not checked)
     want = {"sonarr:alice:hardlinks", "radarr:alice:hardlinks", "sonarr:bob:hardlinks", "radarr:bob:hardlinks",
             "seerr:search:alice", "seerr:search:bob"}
-    check(ver, "setup: wrong settings found in both apps of every user's, rechecked every run while wrong",
+    check(ver, "setup: wrong settings found in both apps of every user's, rechecked every run while wrong; an outage "
+               "meanwhile keeps the problems and is handed over",
            err is None and len(probs) == 8 and want <= set(probs) and probs2 == probs and probs3 == {}
            and err_out is None and probs_out == probs and down_after == ["alice", "bob"]
            and len(outs) == 2 and all(isinstance(x, aw.Outage) for x in outs)
@@ -4906,6 +4907,18 @@ def _t_instances(aw, ver, now, old):
     own, _, _, out = whole_run(st={"users": {"bob": {"deferred": [999]}}}, tweak=alice_out_bob_bug, main="tty")
     check(ver, "instances: by hand, only users left out for their own outage are named",
           season_searches(own, "bob") == [1] and "left out: alice; the run went on for bob, carol" in out, out)
+    # ... and a user whose window an outage stopped stays "left out" when a later step of theirs hits a
+    # real error (stuck_regrabs here)
+    def alice_out_then_bug(own, A):
+        def hist(p, b, f):
+            if str(p.get("eventType")) == "1":
+                raise ValueError("a bug in a later step")
+            raise aw.Outage("Sonarr (alice) unreachable: timed out")
+        own["alice"]["sonarr"].routes[("GET", "/history/since")] = hist
+    _, _, _, out = whole_run(st={"torrent_clients_without_adapter": ["sonarr:T"]}, tweak=alice_out_then_bug,
+                             main="tty")
+    check(ver, "instances: by hand, a user stopped by an outage is named even after a later error of theirs",
+          "left out: alice; the run went on for bob, carol" in out, out)
     own, st, err, out = whole_run(down=("carol",), unmounted=("bob",))
     users = st.get("users", {})
     check(ver, "instances: a real error in one user's window outranks another's outage; the rest still run",
@@ -5044,7 +5057,8 @@ def _t_instances(aw, ver, now, old):
     puts = {c[1]: c[3] for c in seerr_calls}
     check(ver, "C4: a failed request with no destination goes to its requester's own server (movie and tv)",
           err is None and puts == {"/request/11": {"mediaType": "movie", "serverId": 1},
-                                   "/request/12": {"mediaType": "tv", "serverId": 2}}, f"{err!r} puts={puts}\n{out}")
+                                   "/request/12": {"mediaType": "tv", "serverId": 2, "seasons": [1]}},
+          f"{err!r} puts={puts}\n{out}")
 
     def with_default(own, A):
         alice_radarr(own, A)
@@ -5056,6 +5070,24 @@ def _t_instances(aw, ver, now, old):
     check(ver, "C4: with a default server for its type a failed request is left alone; a dry run sends nothing",
           err is None and puts == ["/request/12"] and err_dry is None and not dry_puts and "#11" in out_dry,
           f"{err!r} puts={puts} dry={dry_puts}")
+    # a tv request with no seasons: SeerrNG refuses one (Missing seasons): not sent, pushed as a refusal
+    def seasonless(own, A):
+        alice_radarr(own, A)
+
+        def missing(p, b, f):
+            raise ApiErr("Seerr PUT /request/19: HTTP 400 b'Missing seasons'")
+        A["seerr"].routes[("PUT", "/request/19")] = missing
+    sent = []
+    aw.notify = lambda title, body, urgent=False: sent.append(body) or True
+    try:
+        _, st, err, _ = whole_run(reqs=requests + [req(19, None, 2, media={"tvdbId": 500}, status=4, seasons=[],
+                                                       updatedAt=old)], tweak=seasonless)
+    finally:
+        aw.notify = lambda title, body, urgent=False: None
+    puts = [c[1] for c in aw.make_apis()["seerr"].calls if c[0] == "PUT"]
+    check(ver, "C4: a tv request with no seasons isn't sent (Seerr can only refuse it): pushed once instead",
+          err is None and puts == [] and len([b for b in sent if "#19" in b and "no seasons" in b]) == 1
+          and st.get("route_pushed") == [19], f"{err!r} puts={puts} sent={sent}")
 
     # Seerr refusing: one push across two runs, tried again each run
     def refuses(own, A):
@@ -5507,6 +5539,10 @@ def t_failures(aw, ver):
     got["real with outage, real"] = str(w) == "first" and w.windarr_outage is out
     w = aw.worse(out, out2)
     got["outage, outage"] = w is out and getattr(w, "windarr_outage", None) is None
+    try:
+        got["real, None"] = aw.worse(out, None) is out and str(aw.worse(RuntimeError("r"), None)) == "r"
+    except Exception as e:
+        got["real, None"] = repr(e) and False
     check(ver, "failures: worse() keeps every outage it outranks, between two real errors too",
           all(got.values()), f"{got}")
 
@@ -5546,6 +5582,29 @@ def t_failures(aw, ver):
     check(ver, "failures: two instances' error answers push twice; the same one again doesn't",
           sent == ["windarr failed", "windarr failed"] and "Radarr (bob)" in store.get("last_error", "")
           and "401" in store.get("last_error", ""), f"sent={sent} last_error={store.get('last_error')}")
+    # an app restarting answers 502, then 503: one push (5xx as one); 401 then 404 are two problems
+    store.clear()
+    sent.clear()
+    aw.load_state = lambda *a: json.loads(json.dumps(store))
+    aw.save_state = lambda x: store.clear() or store.update(json.loads(json.dumps(x)))
+    aw.load_config = lambda p: None
+    aw.notify = lambda title, body, urgent=False: sent.append(title) or True
+    urllib.request.urlopen = urlopen
+    sys.argv = ["windarr"]
+    try:
+        for code in (502, 503, 401, 404):
+            answers["http://alice:8989"] = code
+            aw.run = failing("Sonarr (alice)", "http://alice:8989")
+            aw.STATE_PATH = os.path.join(WORK, f"{ver}-fail5-{time.time()}", "state.json")
+            run_quiet(aw.main)
+    finally:
+        urllib.request.urlopen = real_urlopen
+        sys.argv = real_argv
+        aw.notify = lambda title, body, urgent=False: None
+        for k, v in saved.items():
+            setattr(aw, k, v)
+    check(ver, "failures: an app's 5xx answers are one problem (502 then 503: one push); 401 then 404 are two",
+          sent == ["windarr failed"] * 3, f"sent={sent}")
 
 
 
@@ -5625,7 +5684,156 @@ def t_routing(aw, ver):
           f"{e_shared!r} {e_missing!r}")
 
 
-TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review, t_blocked_imports, t_api_errors, t_instances, t_seerr_rows, t_setup_users, t_state_users, t_rename, t_failures, t_routing)
+
+def t_setup_errors(aw, ver):
+    """Errors and outages around the setup check, and how main() remembers what it pushed."""
+    if not hasattr(aw, "user_state"):
+        return check(ver, "setup errors: per user", False, "not in this version")
+    names = ("make_apis", "run", "STATE_PATH", "load_state", "save_state", "load_config")
+    saved = {k: getattr(aw, k) for k in names}
+    sent = []
+    aw.notify = lambda title, body, urgent=False: sent.append(title) or True
+    try:
+        with only_users(aw, "alice", "bob"):
+            _t_setup_errors(aw, ver, sent)
+    finally:
+        aw.notify = lambda title, body, urgent=False: None
+        for k, v in saved.items():
+            setattr(aw, k, v)
+
+
+def _t_setup_errors(aw, ver, sent):
+    good = {"copyUsingHardlinks": True, "autoUnmonitorPreviouslyDownloadedEpisodes": True}
+
+    def instance(u, mm=good):
+        U = apis(aw, sonarr={("GET", "/config/mediamanagement"): mm,
+                             ("GET", "/config/downloadclient"): {"enableCompletedDownloadHandling": True},
+                             ("GET", "/downloadclient"): [{"name": "D", "implementation": "Deluge", "protocol": "torrent",
+                                                           "enable": True, "fields": []}],
+                             ("GET", "/rootfolder"): [{"path": f"/Volumes/{u.capitalize()}/Series"}]})
+        U["radarr"] = None
+        return U
+
+    def setup():
+        own = {u: instance(u) for u in ("alice", "bob")}
+        A = apis(aw, seerr={("GET", "/user/3"): dict(seerr_user("alice", 1), requestServices=["sonarr:1"]),
+                            ("GET", "/user/2"): dict(seerr_user("bob", 2), requestServices=["sonarr:2"])})
+        F = full(A, own)
+        A["cfg"].update({"sonarr": [{"id": i, "preventSearch": True, "requestButtonLabel": n}
+                                    for i, n in ((1, "Alice"), (2, "Bob"))], "radarr": []})
+        return F, own
+
+    def answers(who, code):
+        def f(p, b, x):
+            raise ApiErr(f"Sonarr ({who}) GET /config/mediamanagement: HTTP {code}")
+        return f
+
+    def unreachable(who):
+        def f(p, b, x):
+            raise aw.Outage(f"Sonarr ({who}) unreachable: ConnectionRefusedError")
+        return f
+
+    def main(store):
+        aw.load_state = lambda *a: json.loads(json.dumps(store))
+        aw.save_state = lambda x: store.clear() or store.update(json.loads(json.dumps(x)))
+        aw.load_config = lambda p: None
+        aw.STATE_PATH = os.path.join(WORK, f"{ver}-se-{time.time()}", "state.json")
+        real = sys.argv
+        sys.argv = ["windarr"]
+        try:
+            return run_quiet(aw.main)
+        finally:
+            sys.argv = real
+    known = {"sonarr:alice:hardlinks": "Sonarr (alice): 'Use Hardlinks instead of Copy' is off"}
+
+    # a known problem of alice's that can't be checked (her Sonarr answers 401) while bob's Sonarr has
+    # been unreachable for 20 minutes: the error raised carries bob's outage, which keeps its clock
+    F, own = setup()
+    own["alice"]["sonarr"].routes[("GET", "/config/mediamanagement")] = answers("alice", 401)
+    own["bob"]["sonarr"].routes[("GET", "/config/mediamanagement")] = unreachable("bob")
+    aw.make_apis = lambda: F
+    store = {"setup_problems": dict(known), "setup_user_problems": {"alice": sorted(known)},
+             "last_error": "setup: sonarr:alice:hardlinks", "outage_since": time.time() - 1200}
+    sent.clear()
+    main(store)
+    check(ver, "setup errors: an error out of the setup check while a problem is known carries a user's outage",
+          "windarr: an app can't be reached" in sent and store.get("outage_since") is not None
+          and store.get("outage_alerted") is True, f"sent={sent} store={store}")
+
+    # two users' instances answering errors, only the second with kept problems: that user's error is raised
+    F, own = setup()
+    own["alice"]["sonarr"].routes[("GET", "/config/mediamanagement")] = answers("alice", 500)
+    own["bob"]["sonarr"].routes[("GET", "/config/mediamanagement")] = answers("bob", 401)
+    st = {"setup_problems": {"sonarr:bob:hardlinks": "x"}, "setup_user_problems": {"bob": ["sonarr:bob:hardlinks"]}}
+    _, err, _ = run_quiet(aw.check_setup, F, st, False)
+    check(ver, "setup errors: the error raised for kept problems is that user's (not another user's before them)",
+          isinstance(err, ApiErr) and "bob" in str(err) and "401" in str(err), f"{err!r}")
+
+    # a setup problem carries an outage, never an error answer (alice answers 401 with nothing kept; bob,
+    # with a kept problem, is unreachable)
+    F, own = setup()
+    own["alice"]["sonarr"].routes[("GET", "/config/mediamanagement")] = answers("alice", 401)
+    own["bob"]["sonarr"].routes[("GET", "/config/mediamanagement")] = unreachable("bob")
+    aw.make_apis = lambda: F
+    args = type("Args", (), {"release": False, "undrop": None, "dry_run": False, "verbose": False, "migrate_state": None})()
+    st = {"setup_problems": {"sonarr:bob:hardlinks": "x"}, "setup_user_problems": {"bob": ["sonarr:bob:hardlinks"]}}
+    _, err, _ = run_quiet(aw.run, args, st)
+    check(ver, "setup errors: a setup problem carries the outage the check contained, not an error answer",
+          isinstance(err, aw.SetupProblem) and isinstance(getattr(err, "windarr_outage", None), aw.Outage),
+          f"{err!r} {getattr(err, 'windarr_outage', None)!r}")
+
+    # main() remembers setup problems and errors apart: a setup problem and an error answer from its
+    # user's instance in turn push once each, not every run
+    problem = aw.SetupProblem(dict(known))
+
+    def runs(*seq, store=None):
+        store = {} if store is None else store
+        for what in seq:
+            def run(args, st, what=what):
+                if what == "setup":
+                    raise problem
+                if what == "401":
+                    raise ApiErr("Sonarr (alice) GET /config/mediamanagement: HTTP 401", app="Sonarr (alice)",
+                                 status=401) if "app" in ApiErr.__init__.__code__.co_varnames else ApiErr("x")
+                if what == "bug":
+                    raise ValueError("a bug")
+            aw.run = run
+            if what == "bug":
+                store.pop("setup_problems", None)   # (the setup check found nothing wrong this time)
+            elif what == "setup":
+                store["setup_problems"] = dict(known)
+            outs.append(main(store)[2])
+        return store
+    outs = []
+    sent.clear()
+    runs("setup", "401", "setup", "401", "setup")
+    alternating = list(sent)
+    sent.clear()
+    runs("setup", store={"last_error": problem.sig})        # (a state from before setup_alerted)
+    upgraded = list(sent)
+    sent.clear()
+    runs("setup", "bug", "setup")
+    back = list(sent)
+    outs.clear()
+    runs("setup", None, None)
+    check(ver, "setup errors: a setup problem and an error in turn push once each, not every run",
+          alternating == ["windarr: setup problem", "windarr failed"], f"{alternating}")
+    check(ver, "setup errors: an old state's pushed setup problem isn't pushed again; one that went and came back is",
+          upgraded == [] and back == ["windarr: setup problem", "windarr failed", "windarr: setup problem"],
+          f"upgraded={upgraded} back={back}")
+    check(ver, "setup errors: 'recovered' is said once after a setup problem",
+          "recovered" in outs[1] and "recovered" not in outs[2], f"{outs}")
+
+    # the fingerprint leaves out media types windarr doesn't handle (a music request coming or changing)
+    shared = {"played": {}, "requests": [{"id": 1, "type": "tv", "status": 2, "updatedAt": "a"}]}
+    music = {"id": 2, "type": "music", "status": 1, "updatedAt": "b"}
+    fps = [aw.fingerprint(dict(shared, requests=shared["requests"] + extra), {}) for extra in
+           ([], [music], [dict(music, status=2, updatedAt="c")])]
+    check(ver, "setup errors: a music request coming or changing doesn't change the fingerprint",
+          len(set(fps)) == 1, f"{fps}")
+
+
+TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review, t_blocked_imports, t_api_errors, t_instances, t_seerr_rows, t_setup_users, t_state_users, t_rename, t_failures, t_routing, t_setup_errors)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
         aw = load(path, f"aw_{ver}")

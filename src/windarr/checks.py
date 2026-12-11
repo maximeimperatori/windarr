@@ -46,7 +46,7 @@ def check_setup(A, st, dry, outages=None):
         adapter.begin_check()
     # each user's instances: one that can't be reached keeps its last result (its problems, and what
     # its clients added to the client data), and the check is due again next run; the others' count
-    keys_of, down, api_error, stale_error = dict(st.get("setup_user_problems") or {}), [], None, False
+    keys_of, down, api_error, stale_error = dict(st.get("setup_user_problems") or {}), [], None, None
     try:
         for label, cfg in settings.USERS.items():
             try:
@@ -56,7 +56,8 @@ def check_setup(A, st, dry, outages=None):
                 kept = {k: last[k] for k in keys_of.get(label, []) if k in last}
                 if isinstance(e, util.ApiError):
                     api_error = api_error or e  # (raised after the others' results are kept: run() alerts it)
-                    stale_error |= bool(kept)   # (their kept problems can't be checked: the error is what's new)
+                    if kept and stale_error is None:
+                        stale_error = e         # (their kept problems can't be checked: their error is what's new)
                 elif outages is not None:
                     outages.append(e)
                 down.append(label)
@@ -134,9 +135,11 @@ def check_setup(A, st, dry, outages=None):
         st["setup_problems"] = problems
         st["setup_user_problems"] = {label: keys_of[label] for label in settings.USERS if label in keys_of}
         st["setup_down"] = down        # (the check is due again next run while one is)
-    if api_error is not None and (stale_error or not problems):
-        raise api_error                # (nothing to stop on: run() goes on and alerts it after the run; a
-                                       # kept problem of that user's: run() raises it, a known problem)
+    if stale_error is not None:
+        raise stale_error              # (the user whose kept problems can't be checked: run() raises it, a
+                                       # problem being known; their error is the news, not that problem)
+    if api_error is not None and not problems:
+        raise api_error                # (nothing to stop on: run() goes on and alerts it after the run)
     return problems
 
 

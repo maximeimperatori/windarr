@@ -128,7 +128,9 @@ def route_requests(A, shared, st, dry):
     one instance per user, none should be), so it couldn't send them anywhere. Each goes to its
     requester's own server for that app (PUT /request/{id} with mediaType and serverId: Seerr
     approves it again and sends it there). Only tv and movie requests, not 4K, of a windarr user
-    with an instance for the type; with a default server for the type a failed request failed for
+    with an instance for the type. A tv request's body carries its own seasons (SeerrNG refuses one
+    without: "Missing seasons"); one with no seasons can only be refused, so it isn't sent: pushed
+    as a refusal. With a default server for the type a failed request failed for
     another reason (the app was down) and is left alone. A routed request leaves this run's request
     list (shared["requests"]: its data is stale now; the next run, a full one, sees it approved),
     so nothing this run handles it twice. Seerr refusing: one push per request (st["route_pushed"],
@@ -147,18 +149,27 @@ def route_requests(A, shared, st, dry):
         if who is None or (users.get(who) or {}).get(app) is None or sid is None:
             continue
         what = f"request #{r['id']} ({r['type']}, by {who})"
-        util.log(f"send Seerr {what} to {who}'s {app.capitalize()}: it has no destination", dry)
+        body = {"mediaType": r["type"], "serverId": sid}
+        why = None
+        if r["type"] == "tv":
+            body["seasons"] = sorted({x["seasonNumber"] for x in r.get("seasons") or [] if "seasonNumber" in x})
+            if not body["seasons"]:
+                why = "it has no seasons"
+        util.log(f"send Seerr {what} to {who}'s {app.capitalize()}: it has no destination"
+                 + (f" (not sent: {why})" if why else ""), dry)
         if dry:
             continue
-        try:
-            A["seerr"].call("PUT", f"/request/{r['id']}", body={"mediaType": r["type"], "serverId": sid})
-        except util.ApiError as e:
-            util.log(f"  Seerr refused it: {str(e)[:150]}")
+        if why is None:
+            try:
+                A["seerr"].call("PUT", f"/request/{r['id']}", body=body)
+            except util.ApiError as e:
+                why = str(e)[:120]
+                util.log(f"  Seerr refused it: {str(e)[:150]}")
+        if why is not None:
             stuck.add(r["id"])
             if r["id"] not in pushed:
                 msgs.append(f"Seerr {what} failed and has no destination, and windarr couldn't send it to {who}'s "
-                            f"{app.capitalize()} ({str(e)[:120]}). Pick a destination for it in Seerr: Requests, "
-                            f"edit.")
+                            f"{app.capitalize()} ({why}). Pick a destination for it in Seerr: Requests, edit.")
             continue
         routed.add(r["id"])
     if msgs:
