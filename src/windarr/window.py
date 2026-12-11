@@ -67,6 +67,25 @@ def undrop(st, key):
     return back
 
 
+def stray_titles(st, dry, label, vol, stray):
+    """Titles in a user's instance stored outside their space (`stray`: (kind, title) pairs): left
+    alone, never a run-stopping setup problem (one stray title mustn't stop every user's downloads),
+    and pushed once each (st["warned"]: forgotten once a title is back in their space, gone, or
+    tagged no-window, so it's pushed again if it strays again). A dry run says them, remembers nothing."""
+    warned = st.get("warned") or []
+    keys = {(it["id"] if kind == "show" else f"movie:{it['id']}"): (kind, it) for kind, it in stray}
+    msgs = [f"{label}'s {kind} {it['title']} is stored at {it.get('path')}, outside their space ({vol}), so windarr "
+            f"leaves it alone. Move it into {vol} in {'Sonarr' if kind == 'show' else 'Radarr'} (Edit: its path), or "
+            f"tag it no-window there." for key, (kind, it) in keys.items() if dry or key not in warned]
+    for m in msgs:
+        util.log(m, dry)
+    if dry:
+        return
+    if msgs:
+        util.notify("windarr: a title is outside its user's space", "\n".join(msgs))
+    st["warned"] = [k for k in keys]   # (what strays now: back, gone or no-window ones are forgotten)
+
+
 def pack_ok(r):
     """A full-season release we'd grab: allowed, or rejected only for reasons we handle ourselves
     (not all episodes monitored, not enough space, some episodes already on disk)."""
@@ -573,20 +592,16 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
     logged once."""
     skip, rskip = d["tags"].get(settings.SKIP_TAG), d["rtags"].get(settings.SKIP_TAG)
     vol = cfg["volume"]
-    mine, movies = [], []
+    mine, movies, stray = [], [], []
     for kind, items, lst, no in (("show", d["series"], mine, skip), ("movie", d["movies"], movies, rskip)):
         for it in items:
             if no is not None and no in (it.get("tags") or []):
                 continue
             if not (it.get("path") or "").startswith(vol):
-                warned = st.setdefault("warned", [])
-                key = it["id"] if kind == "show" else f"movie:{it['id']}"
-                if key not in warned:
-                    util.log(f"{label}: {kind} {it['title']} is stored at {it.get('path')}, outside {vol}: a setup "
-                             f"problem (their root folders belong in their space), skipping it", dry)
-                    warned.append(key)
+                stray.append((kind, it))
                 continue
             lst.append(it)
+    stray_titles(st, dry, label, vol, stray)
     if not mine and not movies:
         return
     why = util.space_problem(cfg, st, [r["path"] for r in d["roots"] if r["path"].startswith(vol)], dry)

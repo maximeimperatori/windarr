@@ -112,7 +112,11 @@ user does the same, when Seerr accepts one. Sonarr's MissingFromDisk history is 
 A Seerr request belongs to the instance it went to (its server), whoever made it; one with no
 server, to its requester's. For a show, the seasons its requests in a user's instance asked for
 define what the window fetches. The same title can be in several users' instances: each window
-works on its own copy.
+works on its own copy. A request one windarr user (not a Seerr admin) made that went to another
+user's instance is pushed once: they can't watch it there. A failed request with no destination
+(Seerr has no default server for its type) is sent to its requester's own instance; if Seerr
+won't take that, a push once. A title stored outside its user's space is left alone and pushed
+once.
 Empty leftovers are removed from Radarr/Sonarr after 7 days: unmonitored movies without a file,
 and shows with no files and nothing monitored (specials aside) unless they're still running and
 monitor new seasons. Their Seerr entry is cleared too ("Clear Data": the title shows as never
@@ -122,8 +126,10 @@ in their instance, or a request for it is still open): Seerr keeps one entry for
 Hourly it checks the settings of other apps it relies on (hardlinks and "unmonitor deleted" in
 Sonarr/Radarr, completed download handling; in each user's instances a root folder in their space and
 a download client; qBittorrent's and Transmission's login, and the qBittorrent/Transmission/SABnzbd
-folders in each user's space; Seerr's Sonarr automatic search off and its user ids; the users' servers in Seerr on
-every run): while one is wrong, every run stops before changing anything, and the problem is pushed
+folders in each user's space; Seerr's Sonarr automatic search off and its user ids; with several
+users, Seerr's routing: no default servers, each user's request destinations their own servers,
+each labelled, an admin's server first; the users' servers in Seerr, none two users', on every
+run): while one is wrong, every run stops before changing anything, and the problem is pushed
 once (check_setup).
 
 It also runs the search Seerr used to run on new TV requests of series no window manages
@@ -406,6 +412,11 @@ def run(args, st):
         raise e
     clients.client_adapters(A, st)   # A["torrent"], A["usenet"]: the extras for the clients in use
     shared = apps.gather_shared(A, st)   # (Seerr, Jellyfin: everyone's; one down stops the run)
+    # failed requests with no destination go to their requester's instance, before anyone's data is
+    # gathered (a routed one leaves this run's request list; the run is a full one)
+    pre_step, pre_box = steps()
+    if pre_step(titles.route_requests, A, shared, st, args.dry_run) or pre_box["failure"]:
+        st.pop("fp", None)
     # each user's own instances: one that can't be read leaves that user out of this run, not the others
     views, data, down, unread = {}, {}, None, []
     for label in settings.USERS:
@@ -426,8 +437,10 @@ def run(args, st):
             mark(failure, [label for label in settings.USERS if label not in data], [])
             raise failure
         return
-    rest = check_error                  # the run's failure apart from the users left out (`down`)
+    rest = worse(check_error, pre_box["failure"]) if pre_box["failure"] else check_error
+    # (rest: the run's failure apart from the users left out, `down`)
     step, box = steps()
+    step(titles.misrouted_requests, A, shared, data, st, args.dry_run)   # (requests in another user's instance)
     step(checks.check_shared_space, {"roots": [r for d in data.values() for r in d["roots"]]}, st, args.dry_run)
     step(downloads.client_stalled, A, shared, st, args.dry_run)   # (the torrent client's, once: global state)
     shared.setdefault("_stall_stuck", False)   # (the windows only read these: bad_torrents)

@@ -63,6 +63,20 @@ def make_apis():
             u[app] = arr_api(c, f"{name} ({label})" if several else name) if c else None   # None: not theirs
             u[f"{app}_id"] = c.get("id") if c else None
         users[label] = u
+    # no server is two users': whatever is in an instance is its user's
+    problems = {}
+    for app in ("sonarr", "radarr"):
+        by_id = {}
+        for label, u in users.items():
+            if u[app] is not None:
+                by_id.setdefault(u[f"{app}_id"], []).append(label)
+        for sid, labels in by_id.items():
+            if len(labels) > 1:
+                problems[f"seerr:{app}:{sid}:shared"] = (
+                    f"{' and '.join(labels)} have the same {app.capitalize()} server (id {sid} in Seerr): each user "
+                    f"needs their own instance ([users.<name>] {app} in the config)")
+    if problems:
+        raise util.SetupProblem(problems)
     if not any(u["sonarr"] or u["radarr"] for u in users.values()):
         raise util.SetupProblem({"seerr:no-server": "Seerr has no Sonarr or Radarr server (Settings > Services): "
                                                "windarr needs at least one"})

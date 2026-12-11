@@ -58,8 +58,9 @@ def save_state(st):
 # about their own instances' downloads and history. Ids of two instances can be the same number, so
 # these never mix. Everything else is global (the setup check, the fingerprint, outages, Jellyfin
 # ids and played files, the shared volume's alert, lookup failures, the misplaced and stuck re-grab
-# pushes, which go by download id, and the torrent client's progress clocks and "stuck" push: one
-# client for everyone)
+# pushes, which go by download id, the torrent client's progress clocks and "stuck" push: one
+# client for everyone, and the pushes about Seerr requests, by request id: misrouted_seen,
+# route_pushed)
 USER_KEYS = ("deferred", "paused_upgrades", "searched", "season_searched", "packs", "whole_seasons",
              "whole_migrated", "dropped", "forgiven", "following", "movie_lookup", "movie_searched",
              "movie_reserved", "prune_seen", "requests_done", "baseline_done", "ghosts", "ghosts_done",

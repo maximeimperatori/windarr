@@ -21,6 +21,8 @@ def check_setup(A, st, dry, outages=None):
     with no known problem the run goes on (the steps that follow report the outage), with one
     it's raised: run() stops on it. Any other error is raised: run() stops on it while a problem is
     known, or alerts it after the run when nothing was wrong.
+    With two or more users, Seerr's routing too (check_routing, from the Seerr users this check
+    asks for anyway).
     Per user, in their own Sonarr and Radarr (A["users"]): any download client those support will
     do, and every enabled one is the user's; a client with an adapter (CLIENTS) has its folders
     checked ahead of time against the user's space (misplaced_downloads looks at every download in
@@ -69,16 +71,20 @@ def check_setup(A, st, dry, outages=None):
             unchecked |= r["unchecked"]
             for kind in covering:
                 covering[kind] |= r["covering"][kind]
+        seerr_users = {}               # label -> their Seerr user (None: Seerr has none with their id)
         for label, cfg in settings.USERS.items():
             try:
-                who = A["seerr"].get(f"/user/{cfg['seerr_id']}").get("jellyfinUsername")
+                seerr_users[label] = A["seerr"].get(f"/user/{cfg['seerr_id']}") or {}
             except RuntimeError as e:
                 if "HTTP 404" not in str(e):
                     raise                  # Seerr answered with an error: can't tell, not "missing"
-                who = None
+                seerr_users[label] = None
+            who = (seerr_users[label] or {}).get("jellyfinUsername")
             if who is None or who.casefold() != cfg["jellyfin_user"].casefold():   # (names ignore case)
                 problems[f"seerr:user:{label}"] = (f"Seerr user {cfg['seerr_id']} is {who or 'missing'}, not "
                                                    f"{cfg['jellyfin_user']} ([users.{label}] seerr_id in the config)")
+        if len(settings.USERS) > 1:
+            problems.update(check_routing(A, seerr_users))
     except util.Outage:
         if last:
             raise                      # can't tell if it's fixed: the run stops as an outage (its own alert)
@@ -131,6 +137,72 @@ def check_setup(A, st, dry, outages=None):
     if api_error is not None and (stale_error or not problems):
         raise api_error                # (nothing to stop on: run() goes on and alerts it after the run; a
                                        # kept problem of that user's: run() raises it, a known problem)
+    return problems
+
+
+def is_admin(seerr_user):
+    """Is this Seerr user (GET /user/{id}) an admin (permission bit 2)?"""
+    return bool(int((seerr_user or {}).get("permissions") or 0) & 2)
+
+
+def check_routing(A, seerr_users):
+    """Does Seerr send each user's requests to their own instance? This mirrors how SeerrNG routes
+    TODAY, and is swapped when Seerr gains per-user default destinations; titles.misrouted_requests
+    is the check that doesn't depend on the mechanism (it looks where requests went). With two or
+    more users (check_setup), `seerr_users`: label -> their Seerr user (GET /user/{id}; None: missing).
+      1. No non-4K Sonarr or Radarr server is the default: with one instance per user, a default
+         takes every request that has no destination.
+      2. A user who isn't a Seerr admin may request to exactly their own servers (SeerrNG's request
+         destinations, "requestServices": "sonarr:<id>", "radarr:<id>"), and each of those servers
+         has a destination label (requestButtonLabel). A Seerr without request destinations (stock
+         Seerr: no "requestServices"): one problem, it can't send each user's requests to their own.
+      3. An admin's request form picks the first server when there's no default: for each app, the
+         first non-4K server in Seerr's list is one of the admins' (among the users).
+    Returns {key: message}."""
+    problems = {}
+    cfg = A["cfg"]
+    for app in ("sonarr", "radarr"):
+        for s in cfg.get(app) or []:
+            if s.get("isDefault") and not s.get("is4k"):
+                problems[f"seerr:{app}:default"] = (
+                    f"Seerr: {s.get('name') or app.capitalize()} is the default {app.capitalize()} server (Settings > "
+                    f"Services > {s.get('name') or app.capitalize()}: Default Server off): with an instance per user, "
+                    f"it takes every request that has no destination")
+    stock = False
+    for label, su in seerr_users.items():
+        if su is None or is_admin(su):
+            continue                   # (missing: check_setup's own problem; an admin may request anywhere)
+        if "requestServices" not in su:
+            stock = True
+            continue
+        mine = A["users"].get(label) or {}
+        want = {f"{app}:{mine[app + '_id']}" for app in ("sonarr", "radarr") if mine.get(app) is not None}
+        got = set(su.get("requestServices") or [])
+        name = su.get("displayName") or label
+        if got != want:
+            problems[f"seerr:routing:{label}"] = (
+                f"Seerr: {name}'s request destinations are {', '.join(sorted(got)) or 'none'}, not "
+                f"{', '.join(sorted(want))} (Users > {name} > Settings: their own servers only)")
+        for app in ("sonarr", "radarr"):
+            srv = next((s for s in cfg.get(app) or [] if mine.get(app) is not None and s.get("id") == mine[app + "_id"]),
+                       None)
+            if srv is not None and not srv.get("requestButtonLabel"):
+                problems[f"seerr:{app}:{srv.get('id')}:label"] = (
+                    f"Seerr: {app.capitalize()} server {srv.get('name') or srv.get('id')} has no destination label "
+                    f"(Settings > Services > {srv.get('name') or app.capitalize()}: Request Button Label)")
+    if stock:
+        problems["seerr:routing"] = ("Seerr can't send each user's requests to their own instance (it has no "
+                                     "request destinations): use SeerrNG, whose Users > Settings set them")
+    admins = [label for label, su in seerr_users.items() if su is not None and is_admin(su)]
+    for app in ("sonarr", "radarr"):
+        theirs = {(A["users"].get(label) or {}).get(f"{app}_id") for label in admins
+                  if (A["users"].get(label) or {}).get(app) is not None}
+        first = next((s for s in cfg.get(app) or [] if not s.get("is4k")), None)
+        if theirs and first is not None and first.get("id") not in theirs:
+            problems[f"seerr:{app}:first"] = (
+                f"Seerr: the first {app.capitalize()} server is {first.get('name') or first.get('id')}, not an admin's "
+                f"({', '.join(admins)}): an admin's request form picks the first one when there's no default "
+                f"(Settings > Services lists them in the order they were added)")
     return problems
 
 
