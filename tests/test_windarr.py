@@ -1472,10 +1472,18 @@ def t_clients(aw, ver):
         st = {}
         _, e1, _ = run_quiet(aw.misplaced_downloads, d, st, False)
         _, e2, _ = run_quiet(aw.misplaced_downloads, d, st, False)
+        # a failed download (SABnzbd leaves it in its unfinished folder) isn't misplaced
+        failed = [dict(q, downloadId="F1", status="failed", outputPath="/Users/x/.incomplete/S.E03"),
+                  dict(q, downloadId="F2", trackedDownloadState="failedPending", outputPath="/Users/x/.incomplete/S.E04")]
+        n_before = len(sent)
+        _, e3, _ = run_quiet(aw.misplaced_downloads, dict(d, queue=failed), {}, False)
+        failed_ok = e3 is None and len(sent) == n_before
     finally:
         aw.notify = lambda title, body, urgent=False: None
     check(ver, "clients: a download outside its user's download folders is pushed once (any client)",
           e1 is None and e2 is None and len(sent) == 1 and "S.E01" in sent[0] and "S.E02" not in sent[0], f"sent={sent}")
+    check(ver, "clients: a failed download in the client's unfinished folder isn't pushed as misplaced", failed_ok,
+          f"sent={sent}")
     # with an adapter, a torrent it doesn't list (another client, another instance) counts by the queue
     vol2 = os.path.join(WORK, ver, "mixed") + "/"
     d = {"series": [{"id": 10, "path": vol2 + "Series/S"}], "rqueue": [], "_torrents": [],
@@ -3899,6 +3907,7 @@ def t_follow(aw, ver):
     err, puts, mon, _ = monitor(base + [ep(5, 4, 60, mon=True)])
     check(ver, "follow: episodes monitored but the season flag off: the flag is set",
           err is None and "/series/80" in puts, f"err={err!r} puts={puts}")
+
 
     # prune_empty and check_shared leave a followed show alone
     if hasattr(aw, "prune_empty"):
