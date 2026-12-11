@@ -5655,6 +5655,28 @@ def _t_state_users(aw, ver):
           and all(c[2] for c in copies[:3]) and not copies[3][2]
           and saved == [{"users": {"dave": {"deferred": [1]}}}, {"deferred": [3], "users": {}},
                         {"users": {"dave": {"deferred": [2]}}}], f"{copies} {saved}")
+    # windarr's copy is written whole: a stop while writing it leaves no copy under its name
+    for f in glob.glob(aw.STATE_PATH + ".before-migrate*"):
+        os.remove(f)
+    smod = aw._mods["state"]
+    real_json = smod.json
+
+    class Stopping:
+        def __getattr__(self, name):
+            return getattr(real_json, name)
+
+        def dump(self, obj, fh, **kw):
+            fh.write("{\"part")
+            raise KeyboardInterrupt
+    smod.json = Stopping()
+    try:
+        aw.backup({"deferred": [1]})
+    except KeyboardInterrupt:
+        pass
+    finally:
+        smod.json = real_json
+    check(ver, "state users: a stop while windarr copies the state leaves no partial copy under the copy's name",
+          not os.path.exists(aw.STATE_PATH + ".before-migrate"), f"{glob.glob(aw.STATE_PATH + '*')}")
     # --forget-user with --migrate-state (or --from) is refused (argparse: exit 2), nothing done
     store.clear()
     store.update({"users": {"dave": {"deferred": [1]}}})
@@ -6158,6 +6180,9 @@ class FakeArr:
     which windarr wants on). `no_refresh`: a refresh that makes nothing (metadata down);
     `ignore_season_flags`: a series update whose season flags don't take. calls: every (method,
     path, params, body); `events` (shared): the same, in one list across instances."""
+
+    class NotFound(Exception):
+        """A GET of a title it doesn't have (HTTP 404)."""
     def __init__(self, app, folder, catalog, disk, first_id, titles=(), roots=(), profiles=("HD",), tags=(),
                  queue=(), files_missing=(), events=None, importlists=(), collections=()):
         self.app, self.folder, self.catalog, self.disk = app, folder, catalog, disk
@@ -6207,7 +6232,10 @@ class FakeArr:
         each monitored as its season's flag (or `monitored_eps` for a starting title)."""
         if self.no_refresh:
             return
-        t, have = self.items[sid], {(e["seasonNumber"], e["episodeNumber"]) for e in self.eps[sid]}
+        t = self.items[sid]
+        now = set(self.catalog[t["tvdbId"]])       # (what the metadata has today: one it lost goes)
+        self.eps[sid] = [e for e in self.eps[sid] if (e["seasonNumber"], e["episodeNumber"]) in now]
+        have = {(e["seasonNumber"], e["episodeNumber"]) for e in self.eps[sid]}
         known = {x["seasonNumber"] for x in t.get("seasons") or []}   # (a new season: by monitorNewItems)
         t.setdefault("seasons", []).extend({"seasonNumber": n, "monitored": t.get("monitorNewItems") == "all"}
                                            for n in sorted({sn for sn, _ in self.catalog[t["tvdbId"]]} - known))
@@ -6301,6 +6329,8 @@ class FakeArr:
         if parts[0] == kind:
             i = int(parts[1])
             if method == "GET":
+                if i not in self.items:
+                    raise self.NotFound(f"FakeArr {self.app} GET {path}: HTTP 404")
                 return self.view(self.items[i])
             if method == "PUT":
                 if self.app == "Sonarr" and self.ignore_season_flags:
@@ -6382,25 +6412,32 @@ def t_split(aw, ver):
         return {"old-sonarr": old_s, "new-sonarr": new_s, "old-radarr": old_r, "new-radarr": new_r}
 
     def run(fakes, *extra, state=None, apply=True, sonarr=True, radarr=True, new_sonarr=None, spath=None,
-            missing_dirs=(), empty=()):
+            missing_dirs=(), empty=(), config=None, mounted=True):
         """The script, for chess, on `fakes` (dispatched by address) and a state file holding `state`
         (None: none written; {} by default). Every folder exists and holds something, but
         `missing_dirs` and `empty` (the script's dir_exists, dir_entries)."""
         by_url = {sp.instance_address(f.folder)[0]: f for f in fakes.values()}
         real_call = sp.Arr.call
-        sp.Arr.call = lambda self, method, p, params=None, body=None: by_url[self.url].handle(method, p, params, body)
+        def call(self, method, p, params=None, body=None):
+            try:
+                return by_url[self.url].handle(method, p, params, body)
+            except FakeArr.NotFound as e:      # (as the script's Arr says a 404)
+                status = {"status": 404} if "status" in sp.AppError.__init__.__code__.co_varnames else {}
+                raise sp.AppError(str(e), **status) from None
+        sp.Arr.call = call
         if spath is None:
             sdir = os.path.join(base, f"state-{time.time()}")
             os.makedirs(sdir)
             spath = os.path.join(sdir, "state.json")
             with open(spath, "w") as f:
                 json.dump({} if state is None else state, f)
-        argv = ["chess", "--volume", "/Volumes/Chess", "--state", spath] + (["--apply"] if apply else [])
+        argv = ["chess"] + (["--config", config] if config else ["--volume", "/Volumes/Chess"]) \
+            + ["--state", spath] + (["--apply"] if apply else [])
         if sonarr:
             argv += ["--old-sonarr", fakes["old-sonarr"].folder, "--new-sonarr", new_sonarr or fakes["new-sonarr"].folder]
         if radarr:
             argv += ["--old-radarr", fakes["old-radarr"].folder, "--new-radarr", fakes["new-radarr"].folder]
-        real = {k: getattr(sp, k, None) for k in ("write_state", "dir_exists", "dir_entries")}
+        real = {k: getattr(sp, k, None) for k in ("write_state", "dir_exists", "dir_entries", "is_mount")}
         real_check = sp.Split.files_differ
 
         def write(p, st):              # (the order of things: a state write among the instances' calls)
@@ -6414,6 +6451,7 @@ def t_split(aw, ver):
         sp.dir_exists = lambda p: p.rstrip("/") not in {x.rstrip("/") for x in missing_dirs} \
             and (not p.startswith(base) or os.path.isdir(p))
         sp.dir_entries = lambda p: [] if p.rstrip("/") in {x.rstrip("/") for x in empty} else ["something"]
+        sp.is_mount = lambda p: mounted
         try:
             rc, err, out = run_quiet(sp.main, argv + list(extra))
         finally:
@@ -6568,7 +6606,7 @@ def t_split(aw, ver):
     na, nm = tid(f["new-sonarr"], "A"), tid(f["new-radarr"], "M")
     check(ver, "split: a title that doesn't verify stays in the old instance, its copy unmonitored (a movie's too); exit 1",
           err is None and rc == 1 and 101 in f["old-sonarr"].items and 301 in f["old-radarr"].items
-          and "step 3" in out and "Manual Import" in out and na and f["new-sonarr"].items[na]["monitored"] is False
+          and "step 3" in out and "Refresh & Scan it in the old Sonarr and in the new one" in out and "Manual Import" not in out and na and f["new-sonarr"].items[na]["monitored"] is False
           and nm and f["new-radarr"].items[nm]["monitored"] is False, f"rc={rc}\n{out}")
     f = instances()
     f["new-sonarr"].remap["/Volumes/Chess/Series/A"] = {(1, 2): (1, 3)}   # ("A - 103.mkv": taken for S01E03)
@@ -6797,7 +6835,7 @@ def t_split(aw, ver):
     state = {"deferred": [old_eps[(1, 3)]]}
     rc, err, out, after, _ = run(f, radarr=False, state=state)
     check(ver, "split: a copy missing episodes that matter (its refresh made nothing) is refused, the title kept",
-          err is None and rc == 1 and 101 in f["old-sonarr"].items and "doesn't know" in out and "refresh it" in out
+          err is None and rc == 1 and 101 in f["old-sonarr"].items and "doesn't know" in out and "Refresh & Scan it in the old Sonarr and in the new one" in out
           and after.get("deferred") == [old_eps[(1, 3)]], f"rc={rc}\n{out}")
     # ... and an existing copy with no episodes is refreshed first
     f = instances(new_titles=[{"title": "A", "tvdbId": 500, "path": "/Volumes/Chess/Series/A", "tags": [],
@@ -6879,6 +6917,176 @@ def t_split(aw, ver):
     check(ver, "split: a copy of the state before the run's first write, state.json.before-split (numbered after)",
           err is None and first == {"following": {"101": {"user": "chess", "after": 1}}}
           and os.path.exists(spath + ".before-split.1") and ".before-split" in out, f"{first}\n{out}")
+
+    # an old instance whose episode list is out of date (the metadata lost an episode it still has
+    # monitored): its refresh at step 1 brings it up to date, and the title moves; when that refresh
+    # can't fix it, it's refused, saying what helps
+    for name, broken in (("fixed by the old refresh", False), ("the old refresh can't", True)):
+        f = instances()
+        new_cat = {**catalog, 503: [(1, 1)]}               # (S01E02 of D gone from the metadata)
+        f["old-sonarr"].catalog = f["new-sonarr"].catalog = new_cat
+        f["old-sonarr"].no_refresh = broken
+        rc, err, out, _, _ = run(f, radarr=False)
+        moved_d = tid(f["old-sonarr"], "D") is None
+        check(ver, f"split: an old episode list out of date: the old instance refreshes first ({name})",
+              err is None and (moved_d and rc == 0 if not broken else
+                               not moved_d and rc == 1 and "Refresh & Scan it in the old Sonarr and in the new one" in out
+                               and "Manual Import" not in out), f"rc={rc}\n{out}")
+
+    # the removal answers an error but did take effect: moved (the copy keeps its flag), not undone
+    f = instances()
+    orig_old = f["old-sonarr"].handle
+
+    def delete_then_error(m, p, params, b):
+        r = orig_old(m, p, params, b)
+        if (m, p) == ("DELETE", "/series/101"):
+            raise sp.AppError("old Sonarr DELETE /series/101: HTTP 500")
+        return r
+    f["old-sonarr"].handle = delete_then_error
+    rc, err, out, _, _ = run(f, radarr=False)
+    na = tid(f["new-sonarr"], "A")
+    check(ver, "split: a removal that answers an error but took effect counts as moved (the copy keeps its flag)",
+          err is None and rc == 0 and 101 not in f["old-sonarr"].items and f["new-sonarr"].items[na]["monitored"] is True
+          and "it's gone: moved" in out, f"rc={rc}\n{out}")
+    # ... and a failed put of the copy's flag says what the flag is
+    f = instances()
+    orig_new = f["new-sonarr"].handle
+    f["new-sonarr"].handle = lambda m, p, params, b: (_ for _ in ()).throw(sp.AppError("new Sonarr PUT: HTTP 500")) \
+        if m == "PUT" and p.startswith("/series/") and (b or {}).get("monitored") else orig_new(m, p, params, b)
+    rc, err, out, _, _ = run(f, radarr=False)
+    check(ver, "split: a failed put of the copy's own flag says what the flag is (unmonitored here)",
+          err is None and rc == 1 and "step 7" in out and "its copy in the new one is unmonitored" in out
+          and 101 in f["old-sonarr"].items, out)
+
+    # the user's records still in the state (their shows not found under the volume: a path spelled
+    # otherwise): not done, said, exit 1
+    f = instances()
+    for x in list(f["old-sonarr"].items.values()) + list(f["old-radarr"].items.values()):
+        x["path"] = x["path"].replace("/Volumes/Chess/", "/Volumes/Chess-1/")
+    rc, err, out, _, _ = run(f, state={"following": {"101": {"user": "chess", "after": 1, "title": "A"}}})
+    check(ver, "split: records of the user's shows still in the state: not done (exit 1), naming them, no migrate",
+          err is None and rc == 1 and "still wait in the state" in out and "A" in out and "\ndone:" not in out
+          and "Do NOT run windarr --migrate-state" in out, f"rc={rc}\n{out}")
+
+    # a state write that fails (disk full): stopped like an instance that stops answering
+    f = instances()
+    real_ws = sp.write_state
+
+    def disk_full(p, st):
+        raise OSError(28, "No space left on device")
+    sp.write_state = disk_full
+    try:
+        rc, err, out, _, _ = run(f, state={"following": {"101": {"user": "chess", "after": 1}}})
+    finally:
+        sp.write_state = real_ws
+    check(ver, "split: a state write that fails stops it cleanly (the title stays, the warning, exit 1, no traceback)",
+          err is None and rc == 1 and "can't be written" in out and 101 in f["old-sonarr"].items
+          and "Do NOT run windarr --migrate-state" in out, f"rc={rc} {err!r}\n{out}")
+
+    # a complete run says what comes next without skipping steps
+    f = instances()
+    rc, err, out, _, _ = run(f)
+    check(ver, "split: a complete run's closing line points at the README's migration steps",
+          err is None and rc == 0 and "README's migration steps (Seerr, the config, then windarr --migrate-state" in out,
+          out)
+
+    # the config's user: a volume must be mounted (a folder of that name isn't enough); a folder user
+    # isn't asked that; both read from --config
+    cfgs = {}
+    for kind in ("volume", "folder"):
+        cfgs[kind] = os.path.join(base, f"config-{kind}.toml")
+        with open(cfgs[kind], "w") as fh:
+            fh.write(f'[users.chess]\n{kind} = "/Volumes/Chess"\ndownloads = "/Volumes/Chess/dl"\n'
+                     f'jellyfin_user = "chess"\nseerr_id = 3\n')
+    got = {}
+    for kind, mounted in (("volume", False), ("volume", True), ("folder", False)):
+        f = instances()
+        rc, err, out, _, _ = run(f, apply=False, config=cfgs[kind], mounted=mounted)
+        got[(kind, mounted)] = (rc, "isn't mounted" in out, "series A" in out)
+    check(ver, "split: from the config, a volume must be mounted, a folder needn't be",
+          got == {("volume", False): (2, True, False), ("volume", True): (0, False, True),
+                  ("folder", False): (0, False, True)}, f"{got}")
+
+    # the migrated-state refusal names the newest copy windarr saved
+    f = instances()
+    sdir = os.path.join(base, f"mig-{time.time()}")
+    os.makedirs(sdir)
+    spath = os.path.join(sdir, "state.json")
+    with open(spath, "w") as fh:
+        json.dump({"users": {"max": {}}}, fh)
+    for n, suffix in enumerate(("", ".1", ".2")):
+        with open(spath + ".before-migrate" + suffix, "w") as fh:
+            fh.write("{}")
+        os.utime(spath + ".before-migrate" + suffix, (1000 + n, 1000 + n))
+    rc, err, out, _, _ = run(f, spath=spath)
+    check(ver, "split: the migrated-state refusal names the newest state.json.before-migrate copy",
+          err is None and rc == 2 and "state.json.before-migrate.2" in out, out)
+
+    # two series with records in one run: both keep them (each title's re-key builds on the last)
+    f = instances()
+    state = {"following": {"101": {"user": "chess", "after": 1, "title": "A"},
+                           str(tid(f["old-sonarr"], "D")): {"user": "chess", "after": 2, "title": "D"}}}
+    rc, err, out, after, spath = run(f, radarr=False, state=state)
+    mine_f = after.get("users", {}).get("chess", {}).get("following", {})
+    copies = glob.glob(spath + ".before-split*")
+    check(ver, "split: two series with records moved in one run keep both; one copy of the state per run",
+          err is None and rc == 0 and sorted(mine_f) == sorted([str(tid(f["new-sonarr"], "A")), str(tid(f["new-sonarr"], "D"))])
+          and len(copies) == 1, f"{after} {copies}")
+
+    # each thing that makes a missing episode matter, on its own (the new copy lacks S01E03 of A)
+    def missing_one(setup):
+        f = instances(new_catalog={**catalog, 500: [k for k in catalog[500] if k != (1, 3)]})
+        ids = {(e["seasonNumber"], e["episodeNumber"]): e for e in f["old-sonarr"].eps[101]}
+        ids[(1, 3)]["monitored"] = False
+        state = setup(ids[(1, 3)])
+        rc, err, out, _, _ = run(f, radarr=False, state=state)
+        return rc == 1 and 101 in f["old-sonarr"].items and "doesn't know 1 episode" in out
+    crit = {"deferred": lambda e: {"deferred": [e["id"]]},
+            "paused": lambda e: {"paused_upgrades": [e["id"]]},
+            "drop eps": lambda e: {"dropped": {"101": {"user": "chess", "title": "A", "ts": 1, "eps": [e["id"]]}}},
+            "drop wanted": lambda e: {"dropped": {"101": {"user": "chess", "title": "A", "ts": 1, "eps": [],
+                                                          "wanted": [e["id"]]}}},
+            "monitored": lambda e: e.update(monitored=True) or {},
+            "nothing": lambda e: {}}
+    got = {k: missing_one(v) for k, v in crit.items()}
+    check(ver, "split: a missing episode matters when held back, paused, in a drop's eps or wanted, or monitored; not else",
+          got == {"deferred": True, "paused": True, "drop eps": True, "drop wanted": True, "monitored": True,
+                  "nothing": False}, f"{got}")
+
+    # a movie whose folder is missing while Radarr has its file: refused
+    f = instances()
+    rc, err, out, _, _ = run(f, sonarr=False, missing_dirs=("/Volumes/Chess/Movies/M",))
+    check(ver, "split: a movie whose folder is missing while it has its file is refused",
+          err is None and rc == 1 and 301 in f["old-radarr"].items and "folder /Volumes/Chess/Movies/M is missing" in out,
+          out)
+
+    # the script's copy of the state is written whole: a stop while writing it leaves no copy under its name
+    sdir = os.path.join(base, f"atomic-{time.time()}")
+    os.makedirs(sdir)
+    spath = os.path.join(sdir, "state.json")
+    with open(spath, "w") as fh:
+        json.dump({"deferred": [1]}, fh)
+    real_open = open
+
+    def stopping_open(p, mode="r", *a, **k):
+        fh = real_open(p, mode, *a, **k)
+        if "w" in mode and "before-split" in str(p):
+            orig_write = fh.write
+
+            def write(data):
+                orig_write(data[:3])
+                raise KeyboardInterrupt
+            fh.write = write
+        return fh
+    sp.open = stopping_open
+    try:
+        sp.backup(spath, ".before-split")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        del sp.open
+    check(ver, "split: a stop while copying the state leaves no partial copy under the copy's name",
+          not os.path.exists(spath + ".before-split"), f"{os.listdir(sdir)}")
 
 TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review, t_blocked_imports, t_api_errors, t_instances, t_seerr_rows, t_setup_users, t_state_users, t_rename, t_failures, t_routing, t_setup_errors, t_split)
 try:

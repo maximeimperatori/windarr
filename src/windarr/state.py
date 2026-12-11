@@ -42,8 +42,12 @@ def backup(st, suffix=".before-migrate"):
     while os.path.exists(dest):
         dest, n = f"{STATE_PATH}{suffix}.{n}", n + 1
     os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
-    with open(dest, "w") as f:
+    tmp = dest + ".tmp"                # (written whole, then put in place: a stop leaves no empty copy)
+    with open(tmp, "w") as f:
         json.dump(st, f, indent=1, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, dest)
     return dest
 
 

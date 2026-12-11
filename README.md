@@ -385,7 +385,9 @@ Rolling back is possible (see the end), so do the steps in this order:
    management settings as the old instance, and add the user's download client entries. Add the
    new instances to Prowlarr.
 4. **Move the titles.** For each user who moves out, run
-   [`examples/split-shared-instance.py`](https://gitlab.com/mimperatori/windarr/-/blob/main/examples/split-shared-instance.py):
+   [`examples/split-shared-instance.py`](https://gitlab.com/mimperatori/windarr/-/blob/main/examples/split-shared-instance.py).
+   It isn't installed with windarr: download that one file, or run it from a checkout of the
+   repository. It needs nothing but Python.
 
    ```
    python3 examples/split-shared-instance.py alice \
@@ -406,16 +408,17 @@ Rolling back is possible (see the end), so do the steps in this order:
    - windarr's state file is read and updated (`--state FILE` for another one): the user's
      followed and dropped shows, and the episodes windarr was holding back for them, go to their
      part of the state. Those episodes stay unmonitored, and windarr keeps holding them.
-   - Each title is rescanned in the old instance first, so what it knows matches the disk. The
-     user's space has to be mounted.
+   - Each title is refreshed and rescanned in the old instance first, so its episode list is up
+     to date and what it knows matches the disk. The user's space has to be mounted.
    - A title is only removed from the old instance once the new one has files for the same
      episodes and the same monitoring. One that doesn't match, or that has a download in the old
      instance's queue, stays where it is and is listed, with what to do about it. Then run the
      same command again: it picks up where it stopped, also after an interruption.
    - It waits for both apps to scan each title, so a large library takes a while. If the
      terminal closes, it stops cleanly: run the same command again.
-   - Before its first change to windarr's state it keeps a copy next to it
-     (`state.json.before-split`).
+   - Before its first change to windarr's state, each run keeps a copy next to it:
+     `state.json.before-split`, then `state.json.before-split.1` and so on. The one without a
+     number is the state as 0.6 left it.
    - It needs a root folder for the user's space and quality profiles with the same names in the
      new instance, and says which are missing before it changes anything. It warns when a profile
      of the same name is set up differently, and when the old instance has import lists that
@@ -443,7 +446,8 @@ Rolling back is possible (see the end), so do the steps in this order:
 To roll back:
 
 1. Stop windarr, and stop the new Sonarr and Radarr instances. Left running, they'd download the
-   same titles as the old ones.
+   same titles as the old ones. Before you try the migration again later, start them and remove
+   the moved titles from them (without deleting files), or start over with empty instances.
 2. Restore the Sonarr and Radarr backups from step 2 in the old instances (System > Backup): the
    moved titles are back, with their monitoring.
 3. Put back windarr's state and config from step 2. Don't skip the state: the script and

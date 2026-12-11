@@ -72,6 +72,7 @@ Standard library only, Python 3.11 or newer; it doesn't import windarr."""
 
 import argparse
 import fcntl
+import glob
 import json
 import os
 import signal
@@ -103,7 +104,11 @@ class Unreachable(Exception):
 
 
 class AppError(Exception):
-    """An instance answered with an error: the title it was about stays where it is."""
+    """An instance answered with an error: the title it was about stays where it is. `status`: the
+    HTTP status (None: not known)."""
+    def __init__(self, *args, status=None):
+        super().__init__(*args)
+        self.status = status
 
 
 class Refused(Exception):
@@ -141,7 +146,7 @@ class Arr:
             with urllib.request.urlopen(req, timeout=60) as r:
                 raw = r.read()
         except urllib.error.HTTPError as e:
-            raise AppError(f"{self.name} {method} {path}: HTTP {e.code} {e.read()[:200]!r}") from None
+            raise AppError(f"{self.name} {method} {path}: HTTP {e.code} {e.read()[:200]!r}", status=e.code) from None
         except OSError as e:
             raise Unreachable(f"{self.name} doesn't answer: {e}") from None
         return json.loads(raw) if raw.strip() else None
@@ -185,9 +190,10 @@ def under(path, vol):
 
 
 def user_volume(args):
-    """USER's volume or folder, with a trailing slash: --volume, else [users.USER] in windarr's config."""
+    """USER's volume or folder, with a trailing slash, and whether it must be a mount point: --volume
+    (no), else [users.USER] in windarr's config (volume: yes; folder: no)."""
     if args.volume:
-        return os.path.expanduser(args.volume).rstrip("/") + "/"
+        return os.path.expanduser(args.volume).rstrip("/") + "/", False
     import tomllib
     path = os.path.expanduser(args.config)
     try:
@@ -199,7 +205,7 @@ def user_volume(args):
     vol = (u or {}).get("volume") or (u or {}).get("folder")
     if not vol:
         raise Refused(f"{path} has no [users.{args.user}] volume or folder (or give --volume)")
-    return os.path.expanduser(vol).rstrip("/") + "/"
+    return os.path.expanduser(vol).rstrip("/") + "/", bool((u or {}).get("volume"))
 
 
 def read_state(path, user):
@@ -216,9 +222,12 @@ def read_state(path, user):
     if not isinstance(st, dict) or (st and not any(k in st for k in LEGACY_KEYS + ("users",))):
         raise Refused(f"{path} doesn't look like windarr's state (no records of 0.6's, no 'users')")
     if not any(k in st for k in LEGACY_KEYS) and set(st.get("users") or {}) - {user}:
+        copies = sorted((x for x in glob.glob(glob.escape(path) + ".before-migrate*") if not x.endswith(".tmp")),
+                        key=os.path.getmtime)
+        where = copies[-1] if copies else f"{path}.before-migrate"
         raise Refused(f"{path} was migrated already (windarr --migrate-state): the records this needs are gone. "
-                      f"Restore {path}.before-migrate (the copy windarr --migrate-state saved: it was taken after "
-                      f"the users already moved had their runs, so their records stay), then run this again")
+                      f"Restore {where} (the newest copy windarr --migrate-state saved: it was taken after the users "
+                      f"already moved had their runs, so their records stay), then run this again")
     return st
 
 
@@ -230,6 +239,10 @@ def write_state(path, st):
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+
+
+def is_mount(path):
+    return os.path.ismount(path)
 
 
 def dir_exists(path):
@@ -249,8 +262,12 @@ def backup(path, suffix):
     dest, n = path + suffix, 1
     while os.path.exists(dest):
         dest, n = f"{path}{suffix}.{n}", n + 1
-    with open(path, "rb") as src, open(dest, "wb") as out:
+    tmp = dest + ".tmp"                # (written whole, then put in place: a stop leaves no empty copy)
+    with open(path, "rb") as src, open(tmp, "wb") as out:
         out.write(src.read())
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(tmp, dest)
     return dest
 
 
@@ -422,9 +439,13 @@ class Split:
         step, copy = "1 (rescan in the old instance)", "there's no copy in the new one" if mine is None else \
             "its copy in the new one is as it was"
         try:
+            # (the old instance's own refresh, as it would do at its next one: the episode list as of today,
+            # like the new copy's; then a rescan, so what it knows matches the disk)
+            self.old.run_command({"name": "RefreshSeries" if self.tv else "RefreshMovie",
+                                  **({"seriesId": t["id"]} if self.tv else {"movieIds": [t["id"]]})}, self.timeout)
             self.old.run_command({"name": "RescanSeries" if self.tv else "RescanMovie", self.idkey: t["id"]},
                                  self.timeout)
-            t = self.old.get(f"/{self.kind}/{t['id']}")   # (as the rescan left it: a file gone unmonitors it)
+            t = self.old.get(f"/{self.kind}/{t['id']}")   # (as they left it: a file gone unmonitors it)
             step = "2 (the new instance)"
             if mine is None:
                 self.say(f"  add {what} to the new {self.new.app}: profile {self.profile_name(t)}, tags "
@@ -444,13 +465,13 @@ class Split:
             self.new.run_command({"name": "RescanSeries" if self.tv else "RescanMovie", self.idkey: nid},
                                  self.timeout)
             step = "3 (its files and episodes)"
+            again = (f"Refresh & Scan it in the old {self.old.app} and in the new one, then run this again")
             why = self.files_differ(t, nid)
             if why:
-                return self.fail(t, step, why, "rescan it in the old instance, or use Manual Import in the new one, "
-                                 "then run this again", copy)
+                return self.fail(t, step, why, again, copy)
             why = self.episodes_missing(t, nid) if self.tv else None
             if why:
-                return self.fail(t, step, why, f"refresh it in the new {self.new.app}, then run this again", copy)
+                return self.fail(t, step, why, again, copy)
             step = "4 (its monitoring)"
             if self.tv:
                 self.sync_series(t, nid)
@@ -471,24 +492,48 @@ class Split:
                                  "wait for it, or remove it, then run this again", copy)
             step = "7 (the new copy's own monitored flag)"
             if t.get("monitored"):
-                self.set_flag(nid, True)
+                try:
+                    self.set_flag(nid, True)
+                except AppError:           # (what its flag is now, said as it is)
+                    copy = self.copy_flag(nid)
+                    raise
                 copy = "its copy in the new one is MONITORED"
             step = "8 (removed from the old instance)"
             try:
                 self.remove(t)
-            except AppError as e:          # (not both monitored: the copy's flag goes back, if it can)
-                if t.get("monitored"):
-                    try:
-                        self.set_flag(nid, False)
-                        copy = "its copy in the new one is unmonitored again"
-                    except AppError:
-                        copy += f": unmonitor it there by hand ({self.new.app}, {t.get('title')}), or both fetch it"
-                return self.fail(t, step, str(e), "run this again once that's sorted out", copy)
+            except AppError as e:
+                if self.gone(t):           # (an error answer, but it did go: moved)
+                    self.say(f"  ({self.old.app} answered an error removing it, but it's gone: moved)")
+                else:                      # (not both monitored: the copy's flag goes back, if it can)
+                    if t.get("monitored"):
+                        try:
+                            self.set_flag(nid, False)
+                            copy = "its copy in the new one is unmonitored again"
+                        except AppError:
+                            copy = self.copy_flag(nid) + f": unmonitor it there by hand ({self.new.app}, " \
+                                f"{t.get('title')}), or both fetch it"
+                    return self.fail(t, step, str(e), "run this again once that's sorted out", copy)
         except AppError as e:
             return self.fail(t, step, str(e), "run this again once that's sorted out", copy)
         self.moved.append((t, nid))
         self.say(f"  moved {what}: new id {nid}, removed from the old {self.old.app} (its files stay)")
         return nid
+
+    def gone(self, t):
+        """Is title `t` gone from the old instance (404)?"""
+        try:
+            self.old.get(f"/{self.kind}/{t['id']}")
+        except AppError as e:
+            return e.status == 404 or "HTTP 404" in str(e)
+        return False
+
+    def copy_flag(self, nid):
+        """What the new copy's own flag is, as the new instance says it."""
+        try:
+            mon = (self.new.get(f"/{self.kind}/{nid}") or {}).get("monitored")
+        except (AppError, Unreachable):
+            return "its copy in the new one is in a state that can't be read: look at its monitored flag there"
+        return "its copy in the new one is MONITORED" if mon else "its copy in the new one is unmonitored"
 
     def set_flag(self, nid, value):
         """The new copy's own monitored flag (the series' or movie's)."""
@@ -538,8 +583,10 @@ class Split:
         if old == new:
             return None
         diff = sorted(old ^ new)
-        return ("the episodes with a file differ: " + ", ".join(f"S{s:02d}E{e:02d}" for s, e in diff[:10])
-                + (" ..." if len(diff) > 10 else ""))
+        return ("the episodes with a file differ: "
+                + ", ".join(f"S{s:02d}E{e:02d} ({'the old' if (s, e) in old else 'the new'} one only)"
+                            for s, e in diff[:10]) + (" ..." if len(diff) > 10 else "")
+                + ": a file is on disk under another episode number in one of them")
 
     def sync_series(self, t, nid):
         """Monitoring as in the old instance, the series itself still unmonitored: the season flags
@@ -671,9 +718,12 @@ def main(argv=None):
     state_path = os.path.expanduser(args.state)
     lock = None
     try:
-        vol = user_volume(args)
+        vol, mounted = user_volume(args)
         if not dir_exists(vol) or not dir_entries(vol):
             raise Refused(f"{vol} ({args.user}'s space) is missing or empty: is the drive mounted?")
+        if mounted and not is_mount(vol.rstrip("/") or "/"):
+            raise Refused(f"{vol} ({args.user}'s volume in windarr's config) isn't mounted: a folder of that name is "
+                          f"there, but not the volume")
         lock = take_lock(state_path)
         state = {"st": read_state(state_path, args.user)}
         backups = []
@@ -726,6 +776,10 @@ def main(argv=None):
     except Unreachable as e:
         stopped = e
         say(f"stopped: {e}. What was done so far is kept; run this again once it answers")
+    except OSError as e:               # (the state can't be written: disk full, a read-only folder)
+        stopped = e
+        say(f"stopped: windarr's state can't be written ({e}). The title being moved stays in the old instance; "
+            f"what was done before is kept; run this again once it can")
     except (KeyboardInterrupt, Stopped) as e:
         stopped = e
         say(f"stopped ({e.args[0] if e.args else 'Ctrl-C'}). What was done so far is kept; run this again")
@@ -736,6 +790,14 @@ def main(argv=None):
             lock.close()
     left = sum(len(s.failed) + len(s.refused) for s in splits)
     moved = sum(len(s.moved) for s in splits)
+    # USER's records still at the state's top level: their shows weren't moved (or not found here)
+    waiting = sorted({str((v or {}).get("title") or f"series {k}") for key in ("following", "dropped")
+                      for k, v in (state["st"].get(key) or {}).items() if isinstance(v, dict) and v.get("user") == args.user})
+    if waiting:
+        say(f"windarr's records of {args.user}'s shows still wait in the state, their series not moved: "
+            f"{', '.join(waiting[:10])}{' ...' if len(waiting) > 10 else ''}. Were they found under {vol}? (A "
+            f"different spelling of the path, a link: give --volume as Sonarr has it.)")
+        left += len(waiting)
     if not args.apply:
         say("dry run: nothing was changed (run with --apply to do it)")
     elif stopped or left:
@@ -745,8 +807,8 @@ def main(argv=None):
               "in the state")
     else:
         say(f"done: {moved} title(s) moved, nothing left. Next: run this for the next user. Once every user's run "
-            f"ended with nothing left: in Seerr run the \"Sonarr Scan\" and \"Radarr Scan\" jobs (Settings > Jobs & "
-            f"Cache), then windarr --migrate-state KEEPER (who keeps the old instances)")
+            f"ended with nothing left: go on with the README's migration steps (Seerr, the config, then windarr "
+            f"--migrate-state KEEPER, who keeps the old instances)")
     return 1 if (left or stopped) else 0
 
 
