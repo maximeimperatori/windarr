@@ -26,9 +26,11 @@ def deleted_history(A, d, st):
     return d["deleted"]
 
 
-def was_played(st, played, label, path):
+def was_played(d, played, label, path):
+    """Did `label` play the file at `path`: Jellyfin lists it as played, or did while it was there
+    (d["played_seen"]: the memory apps.gather_shared keeps)."""
     p = util.nfc(path)
-    return p in played or p in st.get("played_seen", {}).get(label, {})
+    return p in played or p in d.get("played_seen", {}).get(label, {})
 
 
 def drop_show(st, label, s, eps, dry):
@@ -565,25 +567,26 @@ def oversized_packs(A, st, dry, label, ctx):
 
 
 def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=None):
-    tag = d["tags"].get(label)
-    if tag is None and d["rtags"].get(label) is None:
-        return                 # no tag for this user in either app
-    skip = d["tags"].get(settings.SKIP_TAG)
+    """User `label`'s window, on their own data (`A`, `d`, `st`: apps.user_view, apps.gather_user,
+    state.user_state). Theirs: every series and movie in their instances not tagged no-window. One
+    stored outside their space is a setup problem (a root folder that isn't theirs): left alone,
+    logged once."""
+    skip, rskip = d["tags"].get(settings.SKIP_TAG), d["rtags"].get(settings.SKIP_TAG)
     vol = cfg["volume"]
-    mine = []
-    for s in d["series"] if tag is not None else []:
-        if tag not in s["tags"] or skip in s["tags"]:
-            continue
-        if not s["path"].startswith(vol):
-            warned = st.setdefault("warned", [])
-            if s["id"] not in warned:
-                util.log(f"{label}: {s['title']} is tagged but stored at {s['path']}, skipping it", dry)
-                warned.append(s["id"])
-            continue
-        mine.append(s)
-    rtag, rskip = d["rtags"].get(label), d["rtags"].get(settings.SKIP_TAG)
-    movies = [m for m in d["movies"] if rtag is not None and rtag in (m.get("tags") or [])
-              and rskip not in (m.get("tags") or []) and (m.get("path") or "").startswith(vol)]
+    mine, movies = [], []
+    for kind, items, lst, no in (("show", d["series"], mine, skip), ("movie", d["movies"], movies, rskip)):
+        for it in items:
+            if no is not None and no in (it.get("tags") or []):
+                continue
+            if not (it.get("path") or "").startswith(vol):
+                warned = st.setdefault("warned", [])
+                key = it["id"] if kind == "show" else f"movie:{it['id']}"
+                if key not in warned:
+                    util.log(f"{label}: {kind} {it['title']} is stored at {it.get('path')}, outside {vol}: a setup "
+                             f"problem (their root folders belong in their space), skipping it", dry)
+                    warned.append(key)
+                continue
+            lst.append(it)
     if not mine and not movies:
         return
     why = util.space_problem(cfg, st, [r["path"] for r in d["roots"] if r["path"].startswith(vol)], dry)
@@ -609,7 +612,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
     if downloads.blocked_imports(A, d, st, vol, dry, label, {s["id"] for s in mine}, {m["id"] for m in movies}) \
             and not dry:
         return True
-    cats = downloads.arr_owners(st)          # (what marks a torrent as Sonarr's/Radarr's)
+    cats = d.get("arr_owners")               # (what marks a torrent as Sonarr's/Radarr's: apps.gather_shared)
     if downloads.cleanup_downloads(A, d, st, vol, dry, label, cats, managed={s["id"] for s in mine},
                          folders=cfg.get("downloads", ()), mount=cfg.get("mount", True)) and not dry:
         return True   # deletions settle in the background: redo this user next run with real numbers
@@ -639,7 +642,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
                 q_by_ep[q["episodeId"]] = (q, len(recs))
 
     plans, unrequested, stopped, gone, n_files = [], [], [], {}, 0
-    mine_eps = set()   # every episode of this user's series (state lists are shared by all users)
+    mine_eps = set()   # every episode of this user's series
     series_eps = []
     for s in sorted(mine, key=lambda s: s["id"]):
         eps = sorted(apps.episodes(A, d, s["id"]), key=lambda e: (e["seasonNumber"], e["episodeNumber"]))
@@ -665,21 +668,22 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
         raise RuntimeError(f"{n_gone} of {n_files} episode files on {vol} look missing; not trusting that, "
                            f"skipping {label} until it's checked")
 
-    # dropped shows: a new Seerr request by the user undoes a drop; deleting everything a show had
-    # on disk, not all of it played (seen gone here, or in Sonarr's MissingFromDisk history), makes one
+    # dropped shows: a new Seerr request in the user's instance undoes a drop; deleting everything a
+    # show had on disk, not all of it played (seen gone here, or in Sonarr's MissingFromDisk
+    # history), makes one
     dropped, forgiven = st.setdefault("dropped", {}), st.setdefault("forgiven", {})
     for s in mine:
         dshow = dropped.get(str(s["id"]))
         if dshow and dshow["user"] == label and any(
-                label in (who, root_owner) and created and created.timestamp() > dshow["ts"]
-                for who, created, _, root_owner in d["tv_requests"].get(s.get("tvdbId"), [])):
+                created and created.timestamp() > dshow["ts"]
+                for _, created, _, _ in d["tv_requests"].get(s.get("tvdbId"), [])):
             util.log(f"{label}: {s['title']} requested again in Seerr: no longer treated as dropped", dry)
             deferred.update(undrop(st, str(s["id"])))
     ep_of = {e["id"]: e for _, eps in series_eps for e in eps}
     unwatched = {}   # series id -> {episode id: episode}
     for sid, eps in gone.items():
         for e in eps:
-            if not was_played(st, played, label, e["episodeFile"].get("path")):
+            if not was_played(d, played, label, e["episodeFile"].get("path")):
                 unwatched.setdefault(sid, {})[e["id"]] = e
     judged = st.setdefault("deleted_done", {})
     for h in deleted_history(A, d, st):
@@ -690,7 +694,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
         judged[str(h["id"])] = int(time.time())   # judged now, with what's on disk now
         if e["seasonNumber"] == 0 or (e.get("hasFile") and e["id"] not in gone_ids):
             continue                                       # a special, or it has a file again since
-        if not was_played(st, played, label, path):
+        if not was_played(d, played, label, path):
             unwatched.setdefault(h["seriesId"], {})[e["id"]] = e
     for sid, cands in sorted(unwatched.items()):
         now_eps = apps.episodes(A, d, sid, fresh=True)
@@ -1133,7 +1137,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
     evicted_ids = {it["e"]["id"] for _, it in acts["evict"]}
 
     def save_paused():
-        # paused_upgrades holds every user's episodes: only replace this user's part of it
+        # only this window's series' part of it is replaced (what's left: episodes gone from them)
         st["paused_upgrades"] = sorted((set(st.get("paused_upgrades", [])) - mine_eps)
                                        | ((paused & present_ids) - evicted_ids))
 
@@ -1285,7 +1289,7 @@ def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=
         for w in msearch:
             msearched[str(w["m"]["id"])] = time.time()
     missing = {str(w["m"]["id"]) for w in wanted if w["kind"] == "missing" and w["in"]}
-    # movie_reserved holds every user's movies: only replace this user's part of it
+    # only this window's movies' part of it is replaced (what's left: movies gone from it)
     my_movie_ids = {str(m["id"]) for m in movies}
     st["movie_reserved"] = sorted((set(st.get("movie_reserved", [])) - my_movie_ids) | (reserved & missing))
     still = {str(m["id"]) for m in movies if not m.get("hasFile") and m.get("monitored")} - \

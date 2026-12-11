@@ -20,27 +20,55 @@ def default_server(servers, name="Sonarr/Radarr"):
     return c
 
 
+def server(servers, ref, name, label):
+    """The server entry `ref` (its name, or its id) names in Seerr's list for an app: the instance
+    that is user `label`'s. Not found, or a name two entries share, is a setup problem."""
+    by_id = [s for s in servers or [] if not isinstance(ref, str) and s.get("id") == ref]
+    hits = by_id or [s for s in servers or [] if isinstance(ref, str) and s.get("name") == ref]
+    if len(hits) != 1:
+        raise util.SetupProblem({f"seerr:{name.lower()}:{label}:server":
+                                 f"Seerr has {'no' if not hits else 'several'} {name} server(s) named {ref!r} "
+                                 f"(Settings > Services; [users.{label}] {name.lower()} in the config)"})
+    return hits[0]
+
+
+def arr_api(c, name):
+    """An Api for Sonarr/Radarr server entry `c` of Seerr's settings."""
+    base = f"{'https' if c.get('useSsl') else 'http'}://{c['hostname']}:{c['port']}{c.get('baseUrl') or ''}/api/v3"
+    return util.Api(name, base, {"X-Api-Key": c["apiKey"]})
+
+
 def make_apis():
+    """The shared apps (Seerr, Jellyfin, the download clients' adapters) and, under A["users"], each
+    user's own Sonarr and Radarr: the servers their config names in Seerr's settings (one user may
+    go with Seerr's default ones). A user's instances are theirs: whatever is in them is their own
+    (user_view() gives the A a user's steps take)."""
     # Sonarr/Radarr connection details and the API keys come from Seerr's settings (on macOS,
     # launchd jobs can be blocked from reading other apps' folders in ~/Library/Application Support)
     with open(settings.SEERR_SETTINGS) as f:
         seerr = json.load(f)
-
-    def arr(name, servers):
-        c = default_server(servers, name)
-        if c is None:
-            return None        # not set up in Seerr: the other one does on its own
-        base = f"{'https' if c.get('useSsl') else 'http'}://{c['hostname']}:{c['port']}{c.get('baseUrl') or ''}/api/v3"
-        return util.Api(name, base, {"X-Api-Key": c["apiKey"]})
-
-    sonarr, radarr = arr("Sonarr", seerr.get("sonarr")), arr("Radarr", seerr.get("radarr"))
-    if sonarr is None and radarr is None:
+    several = len(settings.USERS) > 1
+    users = {}
+    for label, cfg in settings.USERS.items():
+        u = {}
+        for app in ("sonarr", "radarr"):
+            name = app.capitalize()
+            ref = cfg.get(app)
+            if ref is not None:
+                c = server(seerr.get(app), ref, name, label)
+            elif not several:
+                c = default_server(seerr.get(app), name)   # (one user may go with Seerr's default)
+            else:
+                c = None                   # (several users: this one has no such app; load_config)
+            u[app] = arr_api(c, f"{name} ({label})" if several else name) if c else None   # None: not theirs
+            u[f"{app}_id"] = c.get("id") if c else None
+        users[label] = u
+    if not any(u["sonarr"] or u["radarr"] for u in users.values()):
         raise util.SetupProblem({"seerr:no-server": "Seerr has no Sonarr or Radarr server (Settings > Services): "
                                                "windarr needs at least one"})
     adapters, adapter_problems = clients.build(settings.CLIENT_OPTIONS)
     return {
-        "sonarr": sonarr,      # None without Sonarr (movies only)
-        "radarr": radarr,      # None without Radarr (TV only)
+        "users": users,        # label -> {"sonarr", "radarr" (None: the user has none), "sonarr_id", "radarr_id"}
         "seerr": util.Api("Seerr", f"{settings.SEERR_URL}/api/v1", {"X-Api-Key": seerr["main"]["apiKey"]}),
         "clients": adapters,   # implementation name -> adapter (run() picks the ones in use)
         "client_problems": adapter_problems,   # installed adapters that can't be used (run() reports them)
@@ -51,33 +79,28 @@ def make_apis():
     }
 
 
-def gather(A, st):
-    S, R = A.get("sonarr"), A.get("radarr")   # (either may be missing, not both: make_apis)
+def user_view(A, label):
+    """The apps as user `label`'s steps and window see them: the shared ones (by reference: the
+    adapters clients.client_adapters() picked too) with that user's own Sonarr and Radarr in place.
+    A user without one of them gets None there, as a setup without that app."""
+    v = {k: x for k, x in A.items() if k != "users"}
+    v.update(A["users"][label], label=label)
+    return v
+
+
+def gather_shared(A, st):
+    """What every user's run shares, fetched once: Seerr's requests, the users' played files in
+    Jellyfin (and the memory of them), and the torrent list. Each user's data takes it by reference
+    (gather_user), and share_back() keeps it in line with what a user's steps changed."""
     d = {
-        "series": S.get("/series") if S else [],
-        "tags": {t["label"]: t["id"] for t in S.get("/tag")} if S else {},
-        "queue": S.get("/queue", pageSize=5000, includeUnknownSeriesItems="true")["records"] if S else [],
-        "roots": root_folders(S, R),
-        "rqueue": R.get("/queue", pageSize=5000, includeMovie="true",
-                        includeUnknownMovieItems="true")["records"] if R else [],
-        "movies": R.get("/movie") if R else [],
-        "rtags": {t["label"]: t["id"] for t in R.get("/tag")} if R else {},
         "requests": util.paged(A["seerr"], "/request", sort="modified", filter="all"),
         "played": {},
+        "arr_owners": downloads.arr_owners(st),   # (from the setup check: what marks a torrent as Sonarr's/Radarr's)
     }
-    # TV requests in Seerr (approved or completed) per series: (requester, created, seasons, owner
-    # of the folder Seerr stored with it)
-    d["tv_requests"] = {}
-    for r in d["requests"]:
-        tvdb = (r.get("media") or {}).get("tvdbId")
-        if r.get("type") == "tv" and r.get("status") in (2, 5) and tvdb and not r.get("is4k"):
-            d["tv_requests"].setdefault(tvdb, []).append(
-                (util.requester(r), util.parse_ts(r.get("createdAt")), {x["seasonNumber"] for x in r.get("seasons") or []},
-                 util.owner_of(r.get("rootFolder"))))
     uids = st.get("jf_uids") or {}
     for label, cfg in settings.USERS.items():
-        if label not in d["tags"]:
-            continue
+        if (A["users"].get(label) or {}).get("sonarr") is None:
+            continue                   # (played episodes: only for a user with a Sonarr)
         name = cfg["jellyfin_user"]
         key = name.casefold()          # (Jellyfin user names ignore case)
 
@@ -114,7 +137,7 @@ def gather(A, st):
     # vanished file only counts as watched if its user played it (re-stamped at most daily, so the
     # state file doesn't change every run)
     now = time.time()
-    memory = st.setdefault("played_seen", {})
+    memory = d["played_seen"] = st.setdefault("played_seen", {})   # (global: the users' data read it)
     for label, paths in d["played"].items():
         mem, cur = memory.setdefault(label, {}), set(paths)
         for p in cur:
@@ -125,12 +148,90 @@ def gather(A, st):
     return d
 
 
-def root_folders(S, R):
-    """The volumes' free space: Sonarr's root folders, and Radarr's for volumes (the users', the
-    shared one) none of Sonarr's is on (Radarr scans its root folders on every call: not asked
-    when it isn't needed)."""
+# what a user's data takes from the shared data by reference, and gives back after their steps
+# (share_back): a step that drops entries reassigns these lists (deleted torrents, cleared media)
+SHARED = ("played", "played_seen", "arr_owners", "_torrents", "_tfiles", "_seerr_media")
+
+
+def share(shared, d):
+    """Before a user's steps: the shared caches as the users before them left them."""
+    for k in SHARED:
+        if k in shared:
+            d[k] = shared[k]
+
+
+def share_back(shared, d):
+    """After a user's steps: what they changed in the shared caches is what the next user starts from."""
+    for k in SHARED:
+        if k in d:
+            shared[k] = d[k]
+
+
+def owner_of_request(r, users):
+    """The user whose instance a Seerr request belongs to: the one whose server for its type has the
+    request's serverId, whoever made it. A request with no serverId (made before Seerr recorded one,
+    or without a destination) belongs to its requester's instance (by Seerr user id); with one user,
+    to them (Seerr sent it to its default server: theirs). None: no user's (another server, a 4K one,
+    a requester windarr doesn't know)."""
+    if r.get("is4k"):
+        return None
+    app = "sonarr" if r.get("type") == "tv" else "radarr"
+    sid = r.get("serverId")
+    if sid is not None:
+        return next((label for label, u in users.items() if u.get(f"{app}_id") == sid and u.get(app)), None)
+    uid = (r.get("requestedBy") or {}).get("id")
+    who = next((label for label, cfg in settings.USERS.items() if cfg["seerr_id"] == uid), None)
+    if who is None and len(settings.USERS) == 1:
+        who = next(iter(settings.USERS))
+    return who if who in users and users[who].get(app) else None
+
+
+def gather_user(A, shared, label):
+    """User `label`'s data, from their own instances (`A`: user_view()): series, queues, movies, the
+    root folders and the no-window tag, with the shared data by reference (SHARED) and the Seerr
+    requests that belong to their instances (owner_of_request): d["requests"], and the approved or
+    completed TV ones per series in d["tv_requests"]. d["user"] is who it's for."""
+    S, R = A.get("sonarr"), A.get("radarr")
+    d = {
+        "user": label,
+        "series": S.get("/series") if S else [],
+        "tags": skip_tag(S),
+        "queue": S.get("/queue", pageSize=5000, includeUnknownSeriesItems="true")["records"] if S else [],
+        "roots": root_folders(S, R, label),
+        "rqueue": R.get("/queue", pageSize=5000, includeMovie="true",
+                        includeUnknownMovieItems="true")["records"] if R else [],
+        "movies": R.get("/movie") if R else [],
+        "rtags": skip_tag(R),
+    }
+    share(shared, d)
+    d["requests"] = [r for r in shared["requests"] if owner_of_request(r, {label: A}) == label]
+    # TV requests in Seerr (approved or completed) per series: (requester's user name or None, created,
+    # seasons, request id). Two for the same season are two wants, never merged
+    d["tv_requests"] = {}
+    for r in d["requests"]:
+        tvdb = (r.get("media") or {}).get("tvdbId")
+        if r.get("type") == "tv" and r.get("status") in (2, 5) and tvdb:
+            uid = (r.get("requestedBy") or {}).get("id")
+            who = next((l for l, cfg in settings.USERS.items() if cfg["seerr_id"] == uid), None)
+            d["tv_requests"].setdefault(tvdb, []).append(
+                (who, util.parse_ts(r.get("createdAt")), {x["seasonNumber"] for x in r.get("seasons") or []}, r["id"]))
+    return d
+
+
+def skip_tag(api):
+    """{"no-window": its tag id} in an app (empty without that tag or app): the titles it leaves alone."""
+    if api is None:
+        return {}
+    return {t["label"]: t["id"] for t in api.get("/tag") if t.get("label") == settings.SKIP_TAG}
+
+
+def root_folders(S, R, label=None):
+    """The volumes' free space: Sonarr's root folders, and Radarr's for volumes (the user's, the
+    shared one; every user's without `label`) none of Sonarr's is on (Radarr scans its root folders
+    on every call: not asked when it isn't needed)."""
     roots = list(S.get("/rootfolder")) if S else []
-    vols = [c["volume"] for c in settings.USERS.values()] + ([settings.SHARED_VOLUME] if settings.SHARED_VOLUME else [])
+    users = [settings.USERS[label]] if label in settings.USERS else settings.USERS.values()
+    vols = [c["volume"] for c in users] + ([settings.SHARED_VOLUME] if settings.SHARED_VOLUME else [])
     missing = [v for v in vols if not any((r.get("path") or "").startswith(v) and r.get("freeSpace") is not None
                                           for r in roots)]
     if R and missing:
@@ -138,29 +239,34 @@ def root_folders(S, R):
     return roots
 
 
-def fingerprint(d):
-    vols = tuple(c["volume"] for c in settings.USERS.values())
-
+def fingerprint(shared, users):
+    """What a run's data looks like (the shared data, and each user's in `users`: {label: their
+    data}): unchanged, and a full run less than FULL_RUN_EVERY ago, the run stops after gathering."""
     def gb(x):
         return round((x or 0) / 1e9)
 
     fp = {
-        "series": [[s["id"], s["tags"], s["monitored"], s["path"],
-                    [[x["seasonNumber"], x["monitored"]] +
-                     [(x.get("statistics") or {}).get(k, 0) for k in
-                      ("episodeCount", "episodeFileCount", "totalEpisodeCount", "sizeOnDisk")]
-                     for x in s.get("seasons", [])]] for s in d["series"]],
-        "queue": [[q["id"], q.get("episodeId"), q.get("status"), q.get("trackedDownloadState"), gb(q.get("sizeleft"))]
-                  for q in d["queue"]],
-        "rqueue": [[q["id"], gb(q.get("sizeleft"))] for q in d["rqueue"]
-                   if ((q.get("movie") or {}).get("path") or "").startswith(vols)],
-        "movies": [[m["id"], m.get("tags"), m.get("monitored"), m.get("hasFile"), m.get("isAvailable"),
-                    gb(m.get("sizeOnDisk"))] for m in d["movies"] if (m.get("path") or "").startswith(vols)],
-        "roots": [[r["path"], gb(r.get("freeSpace"))] for r in d["roots"] if r["path"].startswith(vols)],
-        "played": d["played"],
-        "torrents": d.get("torrents_fp"),
-        "requests": [[r["id"], r.get("status"), r.get("updatedAt")] for r in d["requests"]],
+        "played": shared["played"],
+        "torrents": shared.get("torrents_fp"),
+        "requests": [[r["id"], r.get("status"), r.get("updatedAt")] for r in shared["requests"]],
+        "users": {},
     }
+    for label, d in sorted(users.items()):
+        vol = settings.USERS[label]["volume"]
+        fp["users"][label] = {
+            "series": [[s["id"], s["tags"], s["monitored"], s["path"],
+                        [[x["seasonNumber"], x["monitored"]] +
+                         [(x.get("statistics") or {}).get(k, 0) for k in
+                          ("episodeCount", "episodeFileCount", "totalEpisodeCount", "sizeOnDisk")]
+                         for x in s.get("seasons", [])]] for s in d["series"]],
+            "queue": [[q["id"], q.get("episodeId"), q.get("status"), q.get("trackedDownloadState"),
+                       gb(q.get("sizeleft"))] for q in d["queue"]],
+            "rqueue": [[q["id"], gb(q.get("sizeleft"))] for q in d["rqueue"]
+                       if ((q.get("movie") or {}).get("path") or "").startswith(vol)],
+            "movies": [[m["id"], m.get("tags"), m.get("monitored"), m.get("hasFile"), m.get("isAvailable"),
+                        gb(m.get("sizeOnDisk"))] for m in d["movies"] if (m.get("path") or "").startswith(vol)],
+            "roots": [[r["path"], gb(r.get("freeSpace"))] for r in d["roots"] if r["path"].startswith(vol)],
+        }
     return hashlib.sha256(json.dumps(fp, sort_keys=True).encode()).hexdigest()
 
 
@@ -173,7 +279,7 @@ def seerr_media(A, d):
 
 def episodes(A, d, sid, fresh=False):
     """Sonarr's episodes (with their files) of a series, fetched once per run. A step that changes
-    monitoring before a later step reads it updates these in place (undo_rewatch_monitoring).
+    monitoring before a later step reads it updates these in place (set_monitored).
     fresh=True: a second copy, fetched when first asked for: the run's list can be minutes old by
     then (an upgrade imported since makes an old path look deleted). set_monitored keeps the
     monitored flags of both copies in line with what the run changes."""
@@ -185,7 +291,7 @@ def episodes(A, d, sid, fresh=False):
 
 def set_monitored(d, ids, value):
     """Keep the run's cached episodes in line with a monitoring change just sent to Sonarr: later
-    steps read them, and so does the end-of-run snapshot of what's monitored (titles.snapshot_monitoring)."""
+    steps read them."""
     ids = set(ids)
     for key in ("_eps", "_eps_fresh"):
         for eps in (d.get(key) or {}).values():
@@ -218,8 +324,7 @@ def eps_on_disk(A, d, sid):
 
 
 def series_path(d, sid):
-    """A Sonarr series' folder ("" when unknown), from a map built once per run (titles move only in
-    check_shared, before anything asks)."""
+    """A Sonarr series' folder ("" when unknown), from a map built once per run."""
     if "_series_path" not in d:
         d["_series_path"] = {s["id"]: s.get("path") or "" for s in d["series"]}
     return d["_series_path"].get(sid, "")

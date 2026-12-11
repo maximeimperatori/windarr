@@ -17,10 +17,10 @@ def movie_lookup_interval(m):
 
 
 def misplaced_downloads(d, st, dry):
-    """Whatever the client: a download for a user's title that isn't in their download folders
-    (its import would be a copy, on someone else's volume). Pushed once per download, not a setup
-    problem: one download can land there without the setup being wrong (a title moved to another
-    user while it was downloading), and windarr can't move it. Failed downloads don't count: one
+    """Whatever the client: a download in a user's queues (d: their data, d["user"]) that isn't in
+    their download folders (its import would be a copy, on someone else's volume). Pushed once per
+    download, not a setup problem: one download can land there without the setup being wrong, and
+    windarr can't move it. Failed downloads don't count: one
     stays in the client's unfinished folder (Sonarr/Radarr grab another release if "Redownload
     Failed" is on). Nor does a usenet download until it's complete: SABnzbd keeps a job in its
     unfinished folder while verifying and unpacking it, and after a failed unpack (a full disk)."""
@@ -28,10 +28,10 @@ def misplaced_downloads(d, st, dry):
     seen = seen if isinstance(seen, dict) else {}
     now = time.time()
     msgs = []
-    for q in d["queue"] + d["rqueue"]:
+    owner = d.get("user")
+    for q in d["queue"] + d["rqueue"] if owner in settings.USERS else []:
         dl, out = (q.get("downloadId") or "").upper(), q.get("outputPath")
-        owner = util.owner_of(apps.series_path(d, q.get("seriesId")) or (q.get("movie") or {}).get("path"))
-        if not dl or q.get("ghost") or not owner or not out:
+        if not dl or q.get("ghost") or not out:
             continue
         status = str(q.get("status") or "").casefold()
         if status == "failed" or str(q.get("trackedDownloadState") or "").casefold().startswith("failed"):

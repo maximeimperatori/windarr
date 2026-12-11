@@ -52,3 +52,62 @@ def save_state(st):
             os.close(fd)
     except OSError:
         pass
+
+
+# what's kept per user (st["users"][<name>]): records keyed by their own Sonarr's/Radarr's ids, or
+# about their own instances' downloads and history. Ids of two instances can be the same number, so
+# these never mix. Everything else is global (the setup check, the fingerprint, outages, Jellyfin
+# ids and played files, the shared volume's alert, lookup failures, the misplaced and stuck re-grab
+# pushes, which go by download id)
+USER_KEYS = ("deferred", "paused_upgrades", "searched", "season_searched", "packs", "whole_seasons",
+             "whole_migrated", "dropped", "forgiven", "following", "movie_lookup", "movie_searched",
+             "movie_reserved", "prune_seen", "requests_done", "baseline_done", "ghosts", "ghosts_done",
+             "deleted_since", "deleted_done", "blocked_since", "blocked_pushed", "fakes", "fakes_checked",
+             "fakes_alerted", "torrent_progress", "stall_stuck_alerted", "linked_seen", "rescanned", "resumed",
+             "warned", "manual_import", "regrab_pinged", "folder_markers", "stuck_leftovers")
+DROPPED_KEYS = ("shared_seen", "mon_movies")   # (0.6's records of whose a shared title was: gone)
+
+
+def user_state(st, label):
+    """User `label`'s part of the state: what windarr remembers about their own instances (USER_KEYS)."""
+    return st.setdefault("users", {}).setdefault(label, {})
+
+
+def legacy_keys(st):
+    """The per-user records a 0.6 state file holds at its top level (one shared Sonarr/Radarr): a run
+    refuses to start until --migrate-state gives them to the user who keeps those instances."""
+    return sorted(k for k in USER_KEYS if k in st)
+
+
+def migrate(st, label, users):
+    """--migrate-state USER: give the top-level per-user records (legacy_keys) to `label`, the user
+    who keeps the old instances (their ids are theirs). Others' entries in them go: a show dropped or
+    followed for another user (their titles leave these instances), stuck leftovers in another
+    user's folders, folder markers of another user's space (each goes to its user). 0.6's records of
+    shared titles are dropped. Refuses (ValueError) to overwrite a record the user already has.
+    Returns what moved, for the log."""
+    keys = legacy_keys(st)
+    mine = user_state(st, label)
+    both = [k for k in keys if k in mine and k not in ("folder_markers", "stuck_leftovers")]
+    if both:
+        raise ValueError(f"{label} already has {', '.join(both)} in the state: not overwritten")
+    for k in keys:
+        v = st.pop(k)
+        if k in ("dropped", "following") and isinstance(v, dict):
+            v = {sid: x for sid, x in v.items() if not isinstance(x, dict) or x.get("user") in (None, label)}
+        if k == "folder_markers":      # (each to the user whose space it is)
+            for vol in v or []:
+                who = next((u for u, cfg in users.items() if cfg["volume"] == vol), None)
+                if who is not None and vol not in user_state(st, who).setdefault(k, []):
+                    user_state(st, who)[k].append(vol)
+            continue
+        if k == "stuck_leftovers":     # ({user: {path: why}}: each to that user)
+            for who, x in (v or {}).items():
+                if who in users and isinstance(x, dict):
+                    user_state(st, who).setdefault(k, {})[who] = x
+            continue
+        mine[k] = v
+    for k in DROPPED_KEYS:
+        st.pop(k, None)
+    st.pop("fp", None)                 # (the next run is a full one)
+    return keys

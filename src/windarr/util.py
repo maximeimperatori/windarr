@@ -101,15 +101,6 @@ def kept_ids(st):
     return set(st.get("deferred", [])) | set(st.get("paused_upgrades", []))
 
 
-def requester(r):
-    """Seerr request -> user label, by Seerr user id (display names can be changed by the users
-    themselves). A Seerr user windarr doesn't know counts as the owner of the folder Seerr
-    stored with the request (None if that's on no user's volume, or there's none)."""
-    uid = (r.get("requestedBy") or {}).get("id")
-    return next((label for label, cfg in settings.USERS.items() if cfg["seerr_id"] == uid), None) \
-        or owner_of(r.get("rootFolder"))
-
-
 def client_fields(client):
     """A Sonarr/Radarr download client entry's settings (its "fields" list) as a dict."""
     return {x.get("name"): x.get("value") for x in client.get("fields") or []}
@@ -135,14 +126,6 @@ def in_folders(path, folders):
     """Is `path` inside one of `folders` (config paths, ending in /)?"""
     p = (path or "").rstrip("/") + "/"
     return any(p.startswith(f) for f in folders)
-
-
-def owner_of(path):
-    """The user whose space (volume or folder) `path` is in, else None."""
-    for label, cfg in settings.USERS.items():
-        if (path or "").startswith(cfg["volume"]):
-            return label
-    return None
 
 
 def ep_label(eps):

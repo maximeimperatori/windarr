@@ -1,16 +1,16 @@
-"""Whose a title is and what's wanted of it: Seerr requests and seasons, shared titles, pruning, season flags and Seerr's labels."""
+"""What's wanted of a user's titles: Seerr requests and seasons, following, pruning, season flags and Seerr's labels.
+Each step works on one user's data (apps.gather_user: d["user"] is whose): everything in their
+instances is theirs."""
 
-import os
 import time
 from datetime import datetime, timezone
-from . import settings, util, apps, downloads
+from . import settings, util, apps
 
 
 def requested_seasons(d, s, eps, user):
-    """Seasons of series `s` that `user` asked for in Seerr: their requests, and ones made on their
-    behalf (Seerr stored a folder in their space with it); None when there are none (then Sonarr's
-    monitoring rules). Someone else's request for a show in this user's library doesn't count.
-    A request that covered every season out at the time also covers seasons premiering later;
+    """Seasons of series `s` that the Seerr requests for it in this user's instance asked for (who
+    made them doesn't matter: apps.owner_of_request); None when there are none (then Sonarr's
+    monitoring rules). A request that covered every season out at the time also covers seasons premiering later;
     one for specific seasons covers only those, until the user is caught up with the show
     (follow_caught_up: then every later season too)."""
     mine = season_requests(d, s, user)
@@ -44,9 +44,16 @@ def wants_new_seasons(d, s, eps, user):
 
 
 def season_requests(d, s, user):
-    """`user`'s Seerr requests for show `s` and the ones made on their behalf (a folder in their
-    space stored with it), as d["tv_requests"] tuples. Season-less ones are ignored."""
-    return [x for x in d["tv_requests"].get(s.get("tvdbId"), []) if x[2] and user in (x[0], x[3])]
+    """The Seerr requests for show `s` in this user's instance (d["tv_requests"] tuples: every one
+    there is `user`'s want). Season-less ones are ignored."""
+    return [x for x in d["tv_requests"].get(s.get("tvdbId"), []) if x[2]]
+
+
+def in_space(d, it):
+    """Is title `it` stored in the space of the user whose data `d` is? One that isn't is a setup
+    problem (their root folders belong in their space): no step of theirs acts on it."""
+    label = d.get("user")
+    return label in settings.USERS and (it.get("path") or "").startswith(settings.USERS[label]["volume"])
 
 
 def premieres(eps):
@@ -68,9 +75,9 @@ def covers_later(created, seasons, premiere):
 
 
 def handle_requests(A, d, st, dry, baseline):
-    """Run the series search Seerr would have run, for TV requests of series no window manages: on
-    no user's volume, or tagged no-window. (A series on a user's volume is that user's window's job
-    even before check_shared has given it their tag.)"""
+    """Run the series search Seerr would have run, for TV requests (in this user's instance) of
+    series tagged no-window: every other series is the window's job (one outside the user's space
+    is a setup problem: not searched either)."""
     if A.get("sonarr") is None:
         return                 # (Seerr takes TV requests only with a Sonarr server)
     done = set(st.get("requests_done", []))
@@ -97,7 +104,7 @@ def handle_requests(A, d, st, dry, baseline):
                 util.log(f"Seerr request #{rid} ({who}): series still not in Sonarr after an hour, giving up", dry)
                 done.add(rid)
             continue
-        if util.owner_of(s.get("path")) in d["tags"] and skip not in s["tags"]:
+        if skip is None or skip not in s["tags"]:
             done.add(rid)        # the window takes care of it
             continue
         util.log(f"search {s['title']} (new Seerr request #{rid} by {who})", dry)
@@ -105,72 +112,6 @@ def handle_requests(A, d, st, dry, baseline):
             A["sonarr"].call("POST", "/command", body={"name": "SeriesSearch", "seriesId": s["id"]})
         done.add(rid)
     st["requests_done"] = sorted(done)
-
-
-def owner_waiting(A, d, st, it, is_tv, owner, req_seasons):
-    """Is the title's current owner still waiting for more of it? Then it mustn't move.
-    Shows: running shows that pick up new seasons, when the owner's window would fetch those
-    (wants_new_seasons); monitored episodes outside the seasons just requested (Seerr only
-    re-monitors those); episodes our window deferred or paused.
-    Movies: it was monitored before this request (snapshot from the previous full run, because
-    Seerr sets a requested movie to monitored); without a snapshot, assume waiting."""
-    if not is_tv:
-        snap = st.get("mon_movies")
-        return True if snap is None else it["id"] in snap
-    if it.get("status") in ("continuing", "upcoming") and followed_after(d, it, owner) is not None:
-        return True                    # (follows it: whatever Sonarr's new-season setting)
-    eps = apps.episodes(A, d, it["id"])
-    if it.get("status") in ("continuing", "upcoming") and it.get("monitorNewItems") == "all" \
-            and wants_new_seasons(d, it, eps, owner):
-        return True
-    kept = util.kept_ids(st)
-    for e in eps:
-        if e["seasonNumber"] > 0 and ((e["monitored"] and e["seasonNumber"] not in req_seasons) or e["id"] in kept):
-            return True
-    return False
-
-
-def undo_rewatch_monitoring(A, d, s, req_seasons):
-    """Seerr re-monitors the requested seasons in the owner's library. Episodes the owner already
-    watched (their file was deleted, per Sonarr history) go back to unmonitored, so nothing gets
-    downloaded into a library the requester can't see."""
-    deleted = {h.get("episodeId") for h in A["sonarr"].get("/history/series", seriesId=s["id"], eventType=5)}
-    ids = [e["id"] for e in apps.episodes(A, d, s["id"])
-           if e["seasonNumber"] in req_seasons and e["monitored"] and not e["hasFile"] and e["id"] in deleted]
-    if ids:
-        A["sonarr"].call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})
-        apps.set_monitored(d, ids, False)   # later steps read the cached list
-        util.log(f"  unmonitored {len(ids)} already-watched episodes of {s['title']} again")
-
-
-def requester_root(roots, space, stored, srv, anime):
-    """The app's root folder in the requester's `space` for a request whose stored folder can't be
-    used: their only one, else the one named like the stored folder, else like the server's default
-    (anime or not). None when their space isn't known, holds no root folder, or several none of
-    which is named alike."""
-    if not space:
-        return None
-    mine = sorted(x for x in roots if util.in_folders(x, space))
-    if not mine:
-        return None
-    if len(mine) == 1:
-        return mine[0]
-    names = [os.path.basename((x or "").rstrip("/")) for x in
-             (stored, (anime and srv.get("activeAnimeDirectory")) or srv.get("activeDirectory"))]
-    for n in names:
-        for x in mine:
-            if n and os.path.basename(x) == n:
-                return x
-    return None                        # (several, none named alike: which one isn't windarr's guess)
-
-
-def snapshot_monitoring(d, st):
-    """The movies monitored at the start of this full run (d["movies"] is read before the requests):
-    owner_waiting tells next run whether a requested movie was already wanted by its owner (Seerr
-    monitors it with the request)."""
-    st["mon_movies"] = sorted(m["id"] for m in d["movies"] if m.get("monitored"))
-
-
 
 
 def episode_history(A, d, sid):
@@ -192,7 +133,7 @@ def skipped(d, s):
 
 def load_following(d, st):
     """d["following"] for this run: the saved follows (follow_caught_up), before any step reads them
-    (check_shared mustn't move a followed show; requested_seasons counts its later seasons)."""
+    (requested_seasons counts their later seasons)."""
     d["following"] = dict(st.get("following", {})) if settings.FOLLOW_SEASONS else {}
 
 
@@ -203,7 +144,7 @@ def follow_caught_up(A, d, st, dry):
     aired, and every aired episode of their requested seasons was played (on disk, or deleted
     after playing it: a deleted file only counts if Jellyfin had it played) with nothing still
     wanted of it (not monitored without a file, deferred, paused or queued). Downloaded or deleted
-    is not watched. Following stops when the show leaves their space or they drop it. Off unless
+    is not watched. Following stops when they drop it. Off unless
     [seerr] follow_new_seasons is on (then the saved follows are forgotten). Updates d["following"]
     (load_following) in place, so a failure partway keeps the saved follows; kept unless a dry run."""
     if not settings.FOLLOW_SEASONS:
@@ -220,16 +161,16 @@ def follow_caught_up(A, d, st, dry):
     kept = util.kept_ids(st)
     queued = {q.get("episodeId") for q in d.get("queue", [])}
     now = time.time()
+    owner = d.get("user")
     for s in d["series"]:
-        key, owner = str(s["id"]), util.owner_of(s.get("path"))
+        key = str(s["id"])
         gave_up = (dropped.get(key) or {}).get("user") == owner
         cur = following.get(key)
-        if cur and (cur["user"] != owner or gave_up):
-            util.log(f"no longer following {s['title']} for {cur['user']}: "
-                     f"{'dropped' if gave_up else 'not in their space anymore'}", dry)
+        if cur and gave_up:
+            util.log(f"no longer following {s['title']} for {cur['user']}: dropped", dry)
             following.pop(key)
             cur = None
-        if cur or gave_up or owner not in settings.USERS or s.get("status") not in ("continuing", "upcoming") \
+        if cur or gave_up or not in_space(d, s) or s.get("status") not in ("continuing", "upcoming") \
                 or skipped(d, s) or not season_requests(d, s, owner):
             continue                   # (no request at all: Sonarr's monitoring rules already apply)
         eps = apps.episodes(A, d, s["id"])
@@ -241,7 +182,7 @@ def follow_caught_up(A, d, st, dry):
         mine = [e for e in aired if e["seasonNumber"] in req]
         if any(e["id"] in queued or e["id"] in kept or (e["monitored"] and not apps.ep_on_disk(e)) for e in mine):
             continue                   # still wanted
-        played = set(d.get("played", {}).get(owner, [])) | set(st.get("played_seen", {}).get(owner, {}))
+        played = set(d.get("played", {}).get(owner, [])) | set(d.get("played_seen", {}).get(owner, {}))
 
         def was_played(e):
             paths = [(e.get("episodeFile") or {}).get("path")] if e.get("hasFile") else []
@@ -263,8 +204,8 @@ def follow_caught_up(A, d, st, dry):
 def monitor_later_seasons(A, d, st, dry):
     """A Seerr request for every season out at the time also covers seasons premiering later
     (requested_seasons), but Seerr monitors only the seasons it lists: one already announced then
-    stays unmonitored, and the window never fetches it. Monitor such a season of a show on a user's
-    volume while it hasn't premiered (nothing in it can have been watched yet): no files, none
+    stays unmonitored, and the window never fetches it. Monitor such a season of a show in the user's
+    space while it hasn't premiered (nothing in it can have been watched yet): no files, none
     deferred or paused, and the show not dropped by its user nor tagged no-window. For a show its
     user follows (follow_caught_up), a season after the one they caught up with also once it has
     premiered (Sonarr may add a season only when it's out), if none of its episodes was ever in
@@ -277,9 +218,9 @@ def monitor_later_seasons(A, d, st, dry):
     now = time.time()
     kept = util.kept_ids(st)
     dropped = st.get("dropped", {})
+    owner = d.get("user")
     for s in d["series"]:
-        owner = util.owner_of(s.get("path"))
-        if owner not in settings.USERS or not s.get("monitored") or skipped(d, s) \
+        if not in_space(d, s) or not s.get("monitored") or skipped(d, s) \
                 or s.get("status") not in ("continuing", "upcoming") \
                 or (dropped.get(str(s["id"])) or {}).get("user") == owner:
             continue
@@ -330,7 +271,7 @@ def fix_season_flags(A, d, st, dry):
     files, but Sonarr leaves a season monitored after its episodes were watched (and unmonitored).
     Keep the flags meaning "wanted": switch a season off when all its episodes are unmonitored
     with no file, and either it's fully watched (last episode aired 30+ days ago), or the show is
-    on a user's volume and its user didn't request that season in Seerr. Never for seasons holding
+    in the user's space and its requests in Seerr don't include that season. Never for seasons holding
     episodes the window deferred or paused. Only seasons whose episodes are all unmonitored
     already are switched off; Seerr switches a season on again when someone requests it."""
     cutoff = datetime.now(timezone.utc).timestamp() - 30 * 86400
@@ -342,9 +283,9 @@ def fix_season_flags(A, d, st, dry):
                  and not (x.get("statistics") or {}).get("nextAiring")]
         if not cands:
             continue
-        owner = util.owner_of(s.get("path"))
+        owner = d.get("user") if in_space(d, s) else None
         eps = apps.episodes(A, d, s["id"])
-        req = requested_seasons(d, s, eps, owner) if owner in settings.USERS else None
+        req = requested_seasons(d, s, eps, owner) if owner else None
         off = []
         for n in cands:
             se = [e for e in eps if e["seasonNumber"] == n]
@@ -352,7 +293,7 @@ def fix_season_flags(A, d, st, dry):
                 continue
             airs = [util.parse_ts(e.get("airDateUtc")) for e in se]
             watched = all(airs) and max(a.timestamp() for a in airs) < cutoff
-            unrequested = owner in settings.USERS and req is not None and n not in req
+            unrequested = owner is not None and req is not None and n not in req
             if watched or unrequested:
                 off.append(n)
         if not off:
@@ -371,12 +312,11 @@ def fix_season_flags(A, d, st, dry):
 
 
 def tidy_seerr_deleted(A, d, dry):
-    """Stale Seerr labels of titles with nothing on disk, so nobody sees them: a title still in
-    Radarr/Sonarr on a user's volume only gets its "deleted" label reset (its requests stay: the
-    window uses them; it goes for good when it's pruned). One that no window manages (on no
-    user's volume) is cleared when Seerr shows it as "deleted", or as "processing" while nothing
-    is waiting (no monitored season / unmonitored movie); one gone from Radarr/Sonarr is cleared
-    when Seerr shows it as "deleted".
+    """Stale Seerr labels of titles with nothing on disk, so nobody sees them: a title still in the
+    user's Radarr/Sonarr, in their space, only gets its "deleted" label reset (its requests stay: the
+    window uses them; it goes for good when it's pruned). One outside their space is cleared when
+    Seerr shows it as "deleted", or as "processing" while nothing is waiting (no monitored season /
+    unmonitored movie); one gone from their Radarr/Sonarr is cleared when Seerr shows it as "deleted".
     Entries Seerr touched in the last hour are skipped: a request approved during this run isn't
     in the Radarr/Sonarr data fetched at its start and would look like a leftover."""
     media = apps.seerr_media(A, d)
@@ -394,8 +334,8 @@ def tidy_seerr_deleted(A, d, dry):
         if it:
             if util.has_files(it, is_tv):
                 continue
-            if util.owner_of(it.get("path")) in settings.USERS:
-                # still in Radarr/Sonarr on a user's volume (e.g. a running show kept for new
+            if in_space(d, it):
+                # still in Radarr/Sonarr in the user's space (e.g. a running show kept for new
                 # seasons): reset the label only, keeping the requests (the window uses them)
                 if m["status"] == 7:
                     util.log(f"reset \"deleted\" label of {it['title']} in Seerr to unknown (requests kept)", dry)
@@ -414,167 +354,8 @@ def tidy_seerr_deleted(A, d, dry):
             A["seerr"].call("DELETE", f"/media/{m['id']}")
 
 
-def check_shared(A, d, st, dry):
-    """Sonarr/Radarr hold a title once, in one folder. When a new Seerr request comes from someone
-    whose library the title isn't in:
-      - if it has nothing on disk (e.g. the owner watched it and Media Cleaner deleted it), move it
-        to the requester: the folder and quality profile Seerr stored with the request (when that
-        folder isn't one of the app's root folders in their space, their own root folder, with a
-        push about Seerr's override rules), their tag.
-        Downloads already started into the old folder (Radarr searches right away) are removed;
-        the requester's window fetches it again into their folder;
-      - otherwise it's genuinely shared: push a notification once (they can't watch it there).
-    Titles in no user's space are left alone. Then tags follow where a title is: a user's tag is
-    removed from titles not in their space (they'd split its downloads over two users' download
-    clients) and added to titles in it (Seerr's override rules, which tag requests, skip admins). The first
-    run only records what's already there.
-    Sets d["_moved"] once something moved (the windows then wait for the next run)."""
-    first = "shared_seen" not in st
-    seen_keys = set(st.get("shared_seen", []))
-    tv = {s.get("tvdbId"): s for s in d["series"] if s.get("tvdbId")}
-    mv = {m.get("tmdbId"): m for m in d["movies"] if m.get("tmdbId")}
-    msgs, moved = [], set()
-
-    oldest_first = sorted(d["requests"], key=lambda r: r.get("createdAt") or "")
-
-    def requests():   # oldest first: when two users ask for the same title, the first one gets it
-        for r in oldest_first:
-            if r.get("status") not in (2, 5) or r.get("is4k"):
-                continue
-            media, is_tv = r.get("media") or {}, r.get("type") == "tv"
-            it = tv.get(media.get("tvdbId")) if is_tv else mv.get(media.get("tmdbId"))
-            if it:
-                yield r, is_tv, it, f"{r.get('type')}:{r['id']}"
-
-    # a request made while the title was in the requester's own library is settled: mark it before
-    # anything moves, or once the title moved to someone else, this old request would look like a
-    # new one from another user (and move it back)
-    seen_keys |= {key for r, _, it, key in requests() if util.requester(r) == util.owner_of(it.get("path"))}
-    for r, is_tv, it, key in requests():
-        who, o = util.requester(r), util.owner_of(it.get("path"))
-        if who == o or key in seen_keys or o is None:
-            continue
-        seen_keys.add(key)
-        if first:
-            continue
-        name = (r.get("requestedBy") or {}).get("displayName") or who
-        on_disk = util.has_files(it, is_tv)
-        req_seasons = {x["seasonNumber"] for x in r.get("seasons") or []}
-
-        def leave(msg, undo=True):
-            """Not moved: tell, run no search for the request (handle_requests), and undo Seerr's
-            re-monitoring of what the owner already watched."""
-            msgs.append(msg)
-            st.setdefault("requests_done", []).append(r["id"])
-            if undo and is_tv and not dry:
-                undo_rewatch_monitoring(A, d, it, req_seasons)
-
-        if (is_tv, it["id"]) in moved:
-            # two users asked for it at once: the first one got it. No undo_rewatch_monitoring: the
-            # episodes it would unmonitor are the ones the new owner just asked for
-            leave(f"{name} requested {it['title']} ({it.get('year')}), but it was just moved to {o}'s "
-                  f"library for {o}'s request, so {name} can't watch it there. Left there; nothing "
-                  f"downloaded for {name}'s request.", undo=False)
-            continue
-        waiting = owner_waiting(A, d, st, it, is_tv, o, req_seasons)
-        if on_disk or waiting:
-            leave(f"{name} requested {it['title']} ({it.get('year')}), but it's in {o}'s library "
-                  f"({it.get('path')}"
-                  + ("" if on_disk else f"; {o} is still waiting for more of it")
-                  + f"), so {name} can't watch it there. Left where it is; nothing downloaded for "
-                  f"this request.")
-            continue
-        app = "sonarr" if is_tv else "radarr"
-        srv = apps.default_server(A["cfg"][app])
-        anime = is_tv and it.get("seriesType") == "anime"
-        root = r.get("rootFolder") or (anime and srv.get("activeAnimeDirectory")) or srv["activeDirectory"]
-        # only to one of the app's own root folders (the setup check wants one in every user's space)
-        roots = d.setdefault("_app_roots", {})
-        if app not in roots:
-            roots[app] = {(x.get("path") or "").rstrip("/") for x in A[app].get("/rootfolder")} - {""}
-        space = [settings.USERS[who]["volume"]] if who in settings.USERS else None
-        if root.rstrip("/") not in roots[app] or (space and not util.in_folders(root, space)):
-            # Seerr stored no usable folder with it (not one of the app's root folders, or not in
-            # the requester's space): their own root folder then, which the setup check makes sure
-            # they have. Left (with a push) only when their space or a root folder in it isn't known
-            pick = requester_root(roots[app], space, root, srv, anime)
-            app_name = app.capitalize()
-            if not pick:
-                leave(f"{name} requested {it['title']} ({it.get('year')}), which is in {o}'s library with "
-                      f"nothing on disk, but the folder Seerr stored with the request ({root}) isn't one of "
-                      f"{app_name}'s root folders in {name}'s space, and windarr can't tell which of theirs "
-                      f"to use, so it wasn't moved. Move it by hand, or check {name}'s override rules in Seerr.")
-                continue
-            msgs.append(f"Seerr stored {root} with {name}'s request for {it['title']} ({it.get('year')}), "
-                        f"which isn't one of {app_name}'s root folders in {name}'s space, so windarr used "
-                        f"{pick}. Check {name}'s override rules in Seerr.")
-            root = pick
-        profile = r.get("profileId") or (anime and srv.get("activeAnimeProfileId")) or srv["activeProfileId"]
-        tags = d["tags"] if is_tv else d["rtags"]
-        managed = {tags[l] for l in settings.USERS if l in tags}
-        new_tags = [t for t in it.get("tags") or [] if t not in managed] + ([tags[who]] if who in tags else [])
-        new_path = root.rstrip("/") + "/" + it["path"].rstrip("/").split("/")[-1]
-        qrecs = [q for q in (d["queue"] if is_tv else d["rqueue"])
-                 if q.get("seriesId" if is_tv else "movieId") == it["id"]]
-        util.log(f"move {'show' if is_tv else 'movie'} {it['title']} from {o}'s library to {name}'s "
-            f"({new_path}): {name} requested it and it has nothing on disk"
-            + (f"; removing {len({downloads.dl_key(q) for q in qrecs})} download(s) already started "
-               f"into the old folder" if qrecs else ""), dry)
-        if not dry:
-            api_path = f"/series/{it['id']}" if is_tv else f"/movie/{it['id']}"
-            full = A[app].get(api_path)
-            full.update(path=new_path, rootFolderPath=root, qualityProfileId=profile, tags=new_tags)
-            A[app].call("PUT", api_path, {"moveFiles": "false"}, body=full)
-            d["_moved"] = True   # even if what follows fails: the windows must wait for settled data
-            done = set()
-            for q in qrecs:
-                if downloads.dl_key(q) not in done:
-                    done.add(downloads.dl_key(q))
-                    downloads.dequeue(A[app], q["id"])
-        if qrecs:                      # (removed: later steps mustn't see them, under the new path)
-            gone = {id(q) for q in qrecs}
-            key = "queue" if is_tv else "rqueue"
-            d[key][:] = [q for q in d[key] if id(q) not in gone]
-        it.update(path=new_path, tags=new_tags, qualityProfileId=profile)
-        moved.add((is_tv, it["id"]))
-    ids = {f"{r.get('type')}:{r['id']}" for r in d["requests"]}   # (all of them: gather reads every page)
-    for m in msgs:                     # (pushed before they're remembered as seen: a failing tag pass
-        util.log(m, dry)               # below mustn't lose them)
-    if msgs and not dry:
-        util.notify("windarr: request for a title in someone else's library", "\n".join(msgs))
-    st["shared_seen"] = sorted(seen_keys & ids)
-
-    for app, items, tags, kind, editor, idfield in (
-            ("sonarr", d["series"], d["tags"], "show", "/series/editor", "seriesIds"),
-            ("radarr", d["movies"], d["rtags"], "movie", "/movie/editor", "movieIds")):
-        user_of = {tags[l]: l for l in settings.USERS if l in tags}
-        to_add = {}   # user -> titles in their space without their tag (one call per user)
-        for it in items:
-            o = util.owner_of(it.get("path"))
-            if o in tags and tags[o] not in (it.get("tags") or []):
-                to_add.setdefault(o, []).append(it)
-            bad = [t for t in it.get("tags") or [] if t in user_of and user_of[t] != o]
-            if not bad:
-                continue
-            util.log(f"remove tag {', '.join(user_of[t] for t in bad)} from {kind} {it['title']}: "
-                f"it's in {o or 'no user'}'s library", dry)
-            if not dry:
-                A[app].call("PUT", editor, body={idfield: [it["id"]], "tags": bad, "applyTags": "remove"})
-            it["tags"] = [t for t in it["tags"] if t not in bad]
-        for o, its in sorted(to_add.items()):
-            names = "; ".join(sorted(x["title"] for x in its))
-            util.log(f"add tag {o} to {len(its)} {kind}(s) in {o}'s library: {names[:300]}"
-                + ("..." if len(names) > 300 else ""), dry)
-            if not dry:
-                A[app].call("PUT", editor, body={idfield: [x["id"] for x in its], "tags": [tags[o]], "applyTags": "add"})
-            for x in its:
-                x["tags"] = (x.get("tags") or []) + [tags[o]]
-
-    d["_shared_done"] = True   # every request looked at: run() may refresh the mon_movies snapshot
-
-
 def prune_empty(A, d, st, dry):
-    """Remove empty leftovers on the users' volumes from Radarr/Sonarr once they've stayed empty
+    """Remove empty leftovers in the user's space from Radarr/Sonarr once they've stayed empty
     for PRUNE_AFTER: movies that are unmonitored with no file, and shows with
     no files, no monitored episodes (specials aside) and nothing we deferred, unless they're still
     running and set to monitor new seasons, followed by their user (d["following"]: run after
@@ -587,14 +368,13 @@ def prune_empty(A, d, st, dry):
     queued_s = {q.get("seriesId") for q in d["queue"]}
     queued_m = {q.get("movieId") for q in d["rqueue"]}
     cands = {}
+    owner = d.get("user")
     for m in d["movies"]:
-        if util.owner_of(m.get("path")) in settings.USERS and not m.get("monitored") and not m.get("hasFile") \
-                and m["id"] not in queued_m:
+        if in_space(d, m) and not m.get("monitored") and not m.get("hasFile") and m["id"] not in queued_m:
             cands[f"movie:{m['id']}"] = ("radarr", m)
     for s in d["series"]:
-        if util.owner_of(s.get("path")) not in settings.USERS or util.has_files(s, True) or s["id"] in queued_s:
+        if not in_space(d, s) or util.has_files(s, True) or s["id"] in queued_s:
             continue
-        owner = util.owner_of(s.get("path"))
         running = s.get("status") in ("continuing", "upcoming")
         if running and (s.get("monitorNewItems") == "all" or followed_after(d, s, owner) is not None):
             continue                   # (waits for new seasons: Sonarr's setting, or its user follows it)
@@ -618,7 +398,7 @@ def prune_empty(A, d, st, dry):
             continue
         kind = "movie" if app == "radarr" else "show"
         util.log(f"remove empty {kind} {it['title']} ({it.get('year')}) from {app.capitalize()} "
-            f"({util.owner_of(it.get('path'))}'s, empty for {(now - first) / 86400:.0f}+ days)", dry)
+            f"({owner}'s, empty for {(now - first) / 86400:.0f}+ days)", dry)
         if not dry:
             A[app].call("DELETE", f"/{'movie' if app == 'radarr' else 'series'}/{it['id']}",
                         {"deleteFiles": "false", "addImportExclusion": "false",

@@ -8,8 +8,10 @@ HOME = os.path.expanduser("~")
 
 CONFIG_PATH = os.environ.get("WINDARR_CONFIG") or os.path.join(HOME, ".config/windarr/config.toml")
 # From the config file (load_config(); the values here are its defaults; tests set them directly):
-USERS = {}                     # tag label -> {"volume" (their volume or folder), "downloads", "jellyfin_user",
-                               # "seerr_id", optional "margin" and "cap" (bytes), "mount": False for a folder}
+USERS = {}                     # user name -> {"volume" (their volume or folder), "downloads", "jellyfin_user",
+                               # "seerr_id", "sonarr" and "radarr" (their own servers in Seerr's settings: a
+                               # name or an id; None: Seerr's default, one user only), optional "margin" and
+                               # "cap" (bytes), "mount": False for a folder}
 SEERR_URL = "http://localhost:5055"
 SEERR_SETTINGS = None          # Seerr's settings.json (Sonarr/Radarr addresses, API keys)
 JELLYFIN_URL = "http://localhost:8096"
@@ -24,8 +26,10 @@ CLIENT_OPTIONS = {}            # [clients.<name>] sections: the settings of adap
 
 NOTIFIER_OPTIONS = {}          # [notifiers.<name>] sections: the settings of notifiers other packages add
 
-CONFIG_FORMAT = 2              # 2 (2026-11-29): the built-in plugins' settings are under their group, like any
+CONFIG_FORMAT = 3              # 3 (0.7): each user has their own Sonarr/Radarr ([users.<name>] sonarr, radarr);
+                               # 2 (2026-11-29): the built-in plugins' settings are under their group, like any
                                # plugin's ([clients.QBittorrent], [notifiers.ntfy]); 1: [qbittorrent], [ntfy]
+MIGRATION_NOTES = "the README's \"Migrating from 0.6\" section"   # (where a format 2 config is sent)
 MOVED_SECTIONS = {"ntfy": "notifiers.ntfy", "qbittorrent": "clients.QBittorrent", "sabnzbd": "clients.Sabnzbd"}
                                # (format 1's sections: refused, with where they went)
 
@@ -206,14 +210,13 @@ def load_config(path):
         raise ConfigError(f"{path}: unknown section(s) {', '.join(sorted(unknown))}")
     users = c.get("users")
     if not isinstance(users, dict) or not users:
-        raise ConfigError(f"{path}: no [users.<tag>] sections: at least one user is needed")
+        raise ConfigError(f"{path}: no [users.<name>] sections: at least one user is needed")
     new_users = {}
     for label, u in users.items():
-        if not re.fullmatch(r"[a-z0-9-]+", label):   # (Sonarr/Radarr lowercase a tag, and allow only these)
-            raise ConfigError(f"{path}: [users.{label}]: a user is named after their Sonarr/Radarr tag, and "
-                              f"tags are lowercase letters, digits and -")
+        if not re.fullmatch(r"[a-z0-9-]+", label):   # (in messages, the state file and --migrate-state)
+            raise ConfigError(f"{path}: [users.{label}]: user names are lowercase letters, digits and -")
         sec = check(u, f"users.{label}", ("volume", "folder", "downloads", "jellyfin_user", "seerr_id", "margin_gb",
-                                          "cap_gb"), ("downloads", "jellyfin_user", "seerr_id"))
+                                          "cap_gb", "sonarr", "radarr"), ("downloads", "jellyfin_user", "seerr_id"))
         if ("volume" in sec) == ("folder" in sec):
             raise ConfigError(f"{path}: [users.{label}]: " + ("volume or folder, not both" if "volume" in sec else
                               "missing volume (a mounted volume of their own) or folder (any folder)"))
@@ -226,9 +229,16 @@ def load_config(path):
         if not dls or any(not x.startswith(vol) for x in dls):
             raise ConfigError(f"{path}: [users.{label}] downloads: one or more folders in their {key} ({vol}): "
                               f"imports are hardlinks, so downloads and library share it")
+        servers = {}
+        for app in ("sonarr", "radarr"):    # a server's name in Seerr's settings, or its id there
+            v = sec.get(app)
+            if v is not None and (isinstance(v, bool) or not isinstance(v, (str, int)) or v == ""):
+                raise ConfigError(f"{path}: [users.{label}] {app} must be the name (or id) of a {app.capitalize()} "
+                                  f"server in Seerr (Settings > Services)")
+            servers[app] = v
         new_users[label] = {"volume": vol, "downloads": tuple(dls),
                             "jellyfin_user": text(sec, f"users.{label}", "jellyfin_user"),
-                            "seerr_id": sec["seerr_id"]}
+                            "seerr_id": sec["seerr_id"], **servers}
         if key == "folder":
             new_users[label]["mount"] = False   # (a volume must be mounted; a folder keeps its marker: util.space_problem)
         if "margin_gb" in sec:
@@ -244,6 +254,15 @@ def load_config(path):
         values = [u[key].casefold() if isinstance(u[key], str) else u[key] for u in new_users.values()]
         if len(set(values)) != len(values):
             raise ConfigError(f"{path}: two users have the same {key}")
+    # several users: each has their own Sonarr/Radarr, named here (one user may go with Seerr's defaults)
+    bare = [label for label, u in new_users.items() if u["sonarr"] is None and u["radarr"] is None]
+    if len(new_users) > 1 and bare:
+        if len(bare) == len(new_users):
+            raise ConfigError(f"{path}: several users and no sonarr/radarr in [users.<name>]: a config for one shared "
+                              f"Sonarr/Radarr (windarr 0.6). Each user needs their own instances now: see "
+                              f"{MIGRATION_NOTES}")
+        raise ConfigError(f"{path}: [users.{bare[0]}]: missing sonarr and radarr (with several users, each names "
+                          f"their own servers in Seerr: one of them at least)")
     seerr = section("seerr", ("url", "settings", "follow_new_seasons"), ("settings",))
     jf = section("jellyfin", ("url",))
     # plugins' settings: [clients.<name>] and [notifiers.<name>]. The built-in ones' (each class's
