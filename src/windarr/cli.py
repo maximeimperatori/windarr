@@ -416,11 +416,6 @@ def run(args, st):
         raise carrying(util.SetupProblem(problems))   # (a dry run: main() prints it, exit 1)
     clients.client_adapters(A, st)   # A["torrent"], A["usenet"]: the extras for the clients in use
     shared = apps.gather_shared(A, st)   # (Seerr, Jellyfin: everyone's; one down stops the run)
-    # failed requests with no destination go to their requester's instance, before anyone's data is
-    # gathered (a routed one leaves this run's request list; the run is a full one)
-    pre_step, pre_box = steps()
-    if pre_step(titles.route_requests, A, shared, st, args.dry_run) or pre_box["failure"]:
-        st.pop("fp", None)
     # each user's own instances: one that can't be read leaves that user out of this run, not the others
     views, data, down, unread = {}, {}, None, []
     for label in settings.USERS:
@@ -441,9 +436,11 @@ def run(args, st):
             mark(failure, [label for label in settings.USERS if label not in data], [])
             raise failure
         return
-    rest = worse(check_error, pre_box["failure"]) if pre_box["failure"] else check_error
-    # (rest: the run's failure apart from the users left out, `down`)
+    rest = check_error                  # the run's failure apart from the users left out (`down`)
     step, box = steps()
+    # failed requests with no destination go to their requester's instance (updated in the run's data,
+    # before who_has: the requester keeps a share in the title while Seerr sends it on)
+    step(titles.route_requests, A, shared, st, args.dry_run)
     step(titles.misrouted_requests, A, shared, data, st, args.dry_run)   # (requests in another user's instance)
     step(checks.check_shared_space, {"roots": [r for d in data.values() for r in d["roots"]]}, st, args.dry_run)
     step(downloads.client_stalled, A, shared, st, args.dry_run)   # (the torrent client's, once: global state)

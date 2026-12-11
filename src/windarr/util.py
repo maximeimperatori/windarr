@@ -107,6 +107,11 @@ def kept_ids(st):
     return set(st.get("deferred", [])) | set(st.get("paused_upgrades", []))
 
 
+def is_admin(seerr_user):
+    """Is this Seerr user (GET /user/{id}) an admin (permission bit 2)?"""
+    return bool(int((seerr_user or {}).get("permissions") or 0) & 2)
+
+
 def client_fields(client):
     """A Sonarr/Radarr download client entry's settings (its "fields" list) as a dict."""
     return {x.get("name"): x.get("value") for x in client.get("fields") or []}

@@ -143,11 +143,6 @@ def check_setup(A, st, dry, outages=None):
     return problems
 
 
-def is_admin(seerr_user):
-    """Is this Seerr user (GET /user/{id}) an admin (permission bit 2)?"""
-    return bool(int((seerr_user or {}).get("permissions") or 0) & 2)
-
-
 def check_routing(A, seerr_users):
     """Does Seerr send each user's requests to their own instance? This mirrors how SeerrNG routes
     TODAY, and is swapped when Seerr gains per-user default destinations; titles.misrouted_requests
@@ -173,19 +168,25 @@ def check_routing(A, seerr_users):
                     f"it takes every request that has no destination")
     stock = False
     for label, su in seerr_users.items():
-        if su is None or is_admin(su):
+        if su is None or util.is_admin(su):
             continue                   # (missing: check_setup's own problem; an admin may request anywhere)
+        name = su.get("displayName") or label
+        if int(su.get("permissions") or 0) & (16 | 8192):   # Manage Requests, Advanced Requests
+            problems[f"seerr:advanced:{label}"] = (
+                f"Seerr: {name} may manage requests or use advanced requests, so their request form ignores "
+                f"request destinations and picks the first server (Users > {name} > Settings > Permissions: "
+                f"take Manage Requests and Advanced Requests away)")
         if "requestServices" not in su:
             stock = True
             continue
         mine = A["users"].get(label) or {}
         want = {f"{app}:{mine[app + '_id']}" for app in ("sonarr", "radarr") if mine.get(app) is not None}
         got = set(su.get("requestServices") or [])
-        name = su.get("displayName") or label
         if got != want:
             problems[f"seerr:routing:{label}"] = (
                 f"Seerr: {name}'s request destinations are {', '.join(sorted(got)) or 'none'}, not "
-                f"{', '.join(sorted(want))} (Users > {name} > Settings: their own servers only)")
+                f"{', '.join(sorted(want))} (Users > {name} > Settings > Permissions > Request destinations: "
+                f"their own servers only)")
         for app in ("sonarr", "radarr"):
             srv = next((s for s in cfg.get(app) or [] if mine.get(app) is not None and s.get("id") == mine[app + "_id"]),
                        None)
@@ -195,8 +196,9 @@ def check_routing(A, seerr_users):
                     f"(Settings > Services > {srv.get('name') or app.capitalize()}: Request Button Label)")
     if stock:
         problems["seerr:routing"] = ("Seerr can't send each user's requests to their own instance (it has no "
-                                     "request destinations): use SeerrNG, whose Users > Settings set them")
-    admins = [label for label, su in seerr_users.items() if su is not None and is_admin(su)]
+                                     "request destinations): use SeerrNG, whose Users > Settings > Permissions > "
+                                     "Request destinations set them")
+    admins = [label for label, su in seerr_users.items() if su is not None and util.is_admin(su)]
     for app in ("sonarr", "radarr"):
         theirs = {(A["users"].get(label) or {}).get(f"{app}_id") for label in admins
                   if (A["users"].get(label) or {}).get(app) is not None}

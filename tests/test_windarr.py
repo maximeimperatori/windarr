@@ -4707,7 +4707,7 @@ def _t_instances(aw, ver, now, old):
     def whole_run(down=(), unmounted=(), st=None, queues=None, qbit=None, tweak=None, main=None, check_fn=None,
                   reqs=None, dry=False):
         own = {u: instance(u, down=u in down, queue=(queues or {}).get(u, ())) for u in ("alice", "bob", "carol")}
-        reqs = requests if reqs is None else reqs
+        reqs = json.loads(json.dumps(requests if reqs is None else reqs))   # (a run may update them in place)
         A = apis(aw, seerr={("GET", "/request"): {"results": reqs, "pageInfo": {"results": len(reqs)}},
                             ("GET", "/media"): {"results": [], "pageInfo": {"results": 0}},
                             # (alice is a Seerr admin: her S2 request in bob's instance is on purpose)
@@ -5011,11 +5011,13 @@ def _t_instances(aw, ver, now, old):
     try:
         _, st, e1, o1 = whole_run(reqs=requests + extra, tweak=nonadmin)
         first, seen1 = list(sent), list(st.get("misrouted_seen") or [])
+        st.pop("fp", None)              # (a full run: the check runs on those)
         _, st, e2, _ = whole_run(reqs=requests + extra, tweak=nonadmin, st=st)
         second = sent[len(first):]
         _, st, e3, _ = whole_run(reqs=requests[:2] + extra, tweak=nonadmin, st=st)   # (#3 gone)
         _, st_admin, e4, _ = whole_run(reqs=requests + extra)                           # (alice: an admin)
         n_admin = len(sent)
+        st_admin.pop("fp", None)
         own_again, _, e6, _ = whole_run(reqs=requests + extra, st=st_admin)              # (judged: no question)
         asked = [c[1] for c in aw.make_apis()["seerr"].calls if c[1].startswith("/user/")]
         _, st_dry, e5, o5 = whole_run(reqs=requests + extra, tweak=nonadmin, dry=True)
@@ -5024,7 +5026,8 @@ def _t_instances(aw, ver, now, old):
     misrouted = [b for b in first if "went to bob's Sonarr" in b]
     check(ver, "C3: a non-admin's request in another user's instance is pushed once, naming who, what and where",
           all(e is None for e in (e1, e2, e3)) and len(misrouted) == 1 and "#3" in misrouted[0]
-          and "X" in misrouted[0] and "request destinations" in misrouted[0] and seen1 == [3]
+          and "X" in misrouted[0] and "Permissions > Request destinations" in misrouted[0] and seen1 == [3]
+          and "alice (alice)" not in misrouted[0]
           and not [b for b in second if "went to" in b] and "misrouted_seen" not in st,
           f"{e1!r} {e2!r} {e3!r} first={first} second={second} seen1={seen1} st={st.get('misrouted_seen')}\n{o1}")
     check(ver, "C3: an admin's request (judged once: not asked about again), one in the requester's own instance, "
@@ -5034,31 +5037,65 @@ def _t_instances(aw, ver, now, old):
           and e6 is None and asked == []
           and e5 is None and "went to bob's Sonarr" in o5 and "misrouted_seen" not in st_dry
           and all(f"#{i}" not in "".join(first) for i in range(20, 26)), f"{e4!r} {e5!r}\n{o5}")
+    # a pending one is pushed too, saying it goes there once approved (and to change its destination);
+    # Seerr answering with an error about the requester: neither pushed nor judged (next run)
+    pending = [dict(requests[2], status=1)]
 
-    # C4: failed requests with no destination (Seerr has no default server) go to the requester's own
-    # server; not with a default server, nor for anyone else's
+    def user_error(own, A):
+        def err(p, b, f):
+            raise ApiErr("Seerr GET /user/3: HTTP 500")
+        A["seerr"].routes[("GET", "/user/3")] = err
+    sent = []
+    aw.notify = lambda title, body, urgent=False: sent.append(body) or True
+    try:
+        _, _, e7, _ = whole_run(reqs=requests[:2] + pending, tweak=nonadmin)
+        pend = list(sent)
+        sent.clear()
+        _, st8, e8, _ = whole_run(reqs=requests, tweak=user_error)
+    finally:
+        aw.notify = lambda title, body, urgent=False: None
+    check(ver, "C3: a pending request set to go to another user's instance is pushed, saying it goes there once approved",
+          e7 is None and len(pend) == 1 and "pending" in pend[0] and "once approved" in pend[0]
+          and "Requests, edit" in pend[0], f"{e7!r} {pend}")
+    check(ver, "C3: Seerr erring about the requester: nothing pushed, nothing remembered (asked again next run)",
+          e8 is None and not [b for b in sent if "#3" in b] and "misrouted_seen" not in st8, f"{e8!r} {sent} {st8.get('misrouted_seen')}")
+
+    # C4: failed requests SeerrNG marked as having no usable server ("service_unavailable") go to the
+    # requester's own server; not with a default server, nor for anyone else's, nor unmarked ones
+    def approve(p, b, f):               # (SeerrNG's answer: the request, approved at that server)
+        return {"status": 2, "serverId": b["serverId"], "updatedAt": iso(now), "type": b["mediaType"]}
+
     def alice_radarr(own, A):           # (alice also has a Radarr: server id 1, like her Sonarr)
         own["alice"]["radarr"] = apis(aw, radarr={("GET", "/queue"): {"records": []}, ("GET", "/movie"): [],
                                                   ("GET", "/tag"): []})["radarr"]
         for app in ("sonarr", "radarr"):
             A["cfg"][app] = [dict(x, isDefault=False) for x in A["cfg"][app]]
-        A["seerr"].routes[("PUT", "/request/11")] = None
-        A["seerr"].routes[("PUT", "/request/12")] = None
-    failed = [req(11, None, 3, "movie", media={"tmdbId": 77}, status=4, updatedAt=old),        # alice's movie
-              req(12, None, 2, media={"tvdbId": 500}, status=4, seasons=seasons(1), updatedAt=old)]   # bob's show
-    others = [req(13, None, 99, "movie", media={"tmdbId": 78}, status=4, updatedAt=old),       # no user of ours
-              req(14, None, 2, "movie", media={"tmdbId": 79}, status=4, updatedAt=old),        # bob: no Radarr
-              req(15, 1, 3, "movie", media={"tmdbId": 80}, status=4, updatedAt=old),           # has a destination
-              req(16, None, 3, "movie", media={"tmdbId": 81}, status=4, updatedAt=old, is4k=True),
-              req(17, None, 3, "movie", media={"tmdbId": 82}, status=2, updatedAt=old),
-              req(18, None, 3, "music", media={"tmdbId": 83}, status=4, updatedAt=old)]
-    own, st, err, out = whole_run(reqs=requests + failed + others, tweak=alice_radarr)
-    seerr_calls = [c for c in aw.make_apis()["seerr"].calls if c[0] == "PUT"]
-    puts = {c[1]: c[3] for c in seerr_calls}
-    check(ver, "C4: a failed request with no destination goes to its requester's own server (movie and tv)",
+        for i in (11, 12, 31):
+            A["seerr"].routes[("PUT", f"/request/{i}")] = approve
+    nosrv = {"failureReason": "service_unavailable"}
+    failed = [req(11, None, 3, "movie", media={"tmdbId": 77}, status=4, updatedAt=old, **nosrv),        # alice's
+              req(12, None, 2, media={"tvdbId": 500}, status=4, seasons=seasons(1), updatedAt=old, **nosrv)]   # bob's
+    others = [req(13, None, 99, "movie", media={"tmdbId": 78}, status=4, updatedAt=old, **nosrv),    # no user of ours
+              req(14, None, 2, "movie", media={"tmdbId": 79}, status=4, updatedAt=old, **nosrv),     # bob: no Radarr
+              req(15, 1, 3, "movie", media={"tmdbId": 80}, status=4, updatedAt=old, **nosrv),        # has a destination
+              req(16, None, 3, "movie", media={"tmdbId": 81}, status=4, updatedAt=old, is4k=True, **nosrv),
+              req(17, None, 3, "movie", media={"tmdbId": 82}, status=2, updatedAt=old, **nosrv),
+              req(18, None, 3, "music", media={"tmdbId": 83}, status=4, updatedAt=old, **nosrv),
+              req(26, None, 3, "movie", media={"tmdbId": 84}, status=4, updatedAt=old, failureReason=None)]   # stock
+    sent = []
+    aw.notify = lambda title, body, urgent=False: sent.append(body) or True
+    try:
+        own, st, err, out = whole_run(reqs=requests + failed + others, tweak=alice_radarr)
+    finally:
+        aw.notify = lambda title, body, urgent=False: None
+    puts = {c[1]: c[3] for c in aw.make_apis()["seerr"].calls if c[0] == "PUT"}
+    check(ver, "C4: a failed request SeerrNG found no server for goes to its requester's own server (movie and tv)",
           err is None and puts == {"/request/11": {"mediaType": "movie", "serverId": 1},
                                    "/request/12": {"mediaType": "tv", "serverId": 2, "seasons": [1]}},
           f"{err!r} puts={puts}\n{out}")
+    check(ver, "C4: a failed request without SeerrNG's no-server marker (stock Seerr, or another failure) is left "
+               "alone, and not pushed", err is None and "/request/26" not in puts and not [b for b in sent if "#26" in b]
+          and "route_pushed" not in st, f"puts={puts} sent={sent}")
 
     def with_default(own, A):
         alice_radarr(own, A)
@@ -5081,7 +5118,7 @@ def _t_instances(aw, ver, now, old):
     aw.notify = lambda title, body, urgent=False: sent.append(body) or True
     try:
         _, st, err, _ = whole_run(reqs=requests + [req(19, None, 2, media={"tvdbId": 500}, status=4, seasons=[],
-                                                       updatedAt=old)], tweak=seasonless)
+                                                       updatedAt=old, **nosrv)], tweak=seasonless)
     finally:
         aw.notify = lambda title, body, urgent=False: None
     puts = [c[1] for c in aw.make_apis()["seerr"].calls if c[0] == "PUT"]
@@ -5089,40 +5126,92 @@ def _t_instances(aw, ver, now, old):
           err is None and puts == [] and len([b for b in sent if "#19" in b and "no seasons" in b]) == 1
           and st.get("route_pushed") == [19], f"{err!r} puts={puts} sent={sent}")
 
-    # Seerr refusing: one push across two runs, tried again each run
-    def refuses(own, A):
-        alice_radarr(own, A)
+    # Seerr refusing (an error answer, or a 2xx that didn't approve it): one push across two full runs,
+    # tried again each full run; forgotten once the request is gone
+    def refusing(answer):
+        def tweak(own, A):
+            alice_radarr(own, A)
+            A["seerr"].routes[("PUT", "/request/11")] = answer
+        return tweak
 
-        def no(p, b, f):
-            raise ApiErr("Seerr PUT /request/11: HTTP 400")
-        A["seerr"].routes[("PUT", "/request/11")] = no
-    sent, tries = [], 0
-    aw.notify = lambda title, body, urgent=False: sent.append(title) or True
-    try:
-        st = {}
-        for _ in range(2):
-            _, st, err, _ = whole_run(reqs=requests + failed[:1], tweak=refuses, st=st)
-            tries += sum(1 for c in aw.make_apis()["seerr"].calls if c[:2] == ("PUT", "/request/11"))
-    finally:
-        aw.notify = lambda title, body, urgent=False: None
-    check(ver, "C4: a request Seerr won't take a destination for is pushed once, and tried again every run",
-          err is None and tries == 2 and sent.count("windarr: a request has no destination") == 1
-          and st.get("route_pushed") == [11], f"{err!r} tries={tries} sent={sent} st={st.get('route_pushed')}")
+    def no(p, b, f):
+        raise ApiErr("Seerr PUT /request/11: HTTP 400")
 
-    # a routed request for a no-window series: searched once Seerr shows it approved (not taken as a
-    # failed request that's done)
-    def bobs_no_window(own, A):
+    def not_approved(p, b, f):          # (SeerrNG: every season covered by another active request)
+        return {"message": "No seasons available to request"}
+    results = {}
+    for name, answer in (("error", no), ("202", not_approved)):
+        sent, tries = [], 0
+        aw.notify = lambda title, body, urgent=False: sent.append(body) or True
+        try:
+            st = {}
+            for _ in range(2):
+                st.pop("fp", None)      # (a full run each time: route_requests runs on those)
+                _, st, err, _ = whole_run(reqs=requests + failed[:1], tweak=refusing(answer), st=st)
+                tries += sum(1 for c in aw.make_apis()["seerr"].calls if c[:2] == ("PUT", "/request/11"))
+            pushed = list(st.get("route_pushed") or [])
+            st.pop("fp", None)
+            _, st, err2, _ = whole_run(reqs=requests, tweak=refusing(answer), st=st)       # (#11 gone)
+        finally:
+            aw.notify = lambda title, body, urgent=False: None
+        mine = [b for b in sent if "#11" in b and "no destination" in b]
+        results[name] = (err, err2, tries, len(mine), pushed, st.get("route_pushed"),
+                         name != "202" or "No seasons available" in "".join(mine))
+    check(ver, "C4: a request Seerr won't route (an error, or an answer that doesn't approve it) is pushed once, "
+               "tried again every full run, forgotten once gone",
+          all(r[:6] == (None, None, 2, 1, [11], None) and r[6] for r in results.values()), f"{results}")
+    # a non-ApiError inside it (a bug) is the run's failure, alerted
+    def buggy(p, b, f):
+        raise ValueError("a bug while routing")
+    _, _, err, _ = whole_run(reqs=requests + failed[:1], tweak=refusing(buggy))
+    check(ver, "C4: a bug while routing is the run's failure (alerted), not swallowed",
+          isinstance(err, ValueError) and "routing" in str(err), f"{err!r}")
+
+    # a routed request keeps its requester's share in the title while Seerr sends it on: another user's
+    # prune of their own empty copy doesn't clear Seerr's row (which would drop the new request)
+    def bob_movie(own, A):
         alice_radarr(own, A)
-        listing = own["bob"]["sonarr"].routes[("GET", "/series")]
-        own["bob"]["sonarr"].routes[("GET", "/series")] = lambda p, b, f: [dict(x, tags=[9]) for x in listing(p, b, f)]
-    st = {"users": {u: {"baseline_done": True, "requests_done": [1, 2, 3]} for u in ("alice", "bob", "carol")}}
-    own, st, e1, _ = whole_run(reqs=requests + failed[1:], tweak=bobs_no_window, st=st)
-    approved = [dict(failed[1], status=2, serverId=2)]
-    own, st, e2, out2 = whole_run(reqs=requests + approved, tweak=bobs_no_window, st=st)
-    searched = [c[3] for c in own["bob"]["sonarr"].calls if c[:2] == ("POST", "/command") and c[3]["name"] == "SeriesSearch"]
-    check(ver, "C4: a routed request for a no-window series is searched once Seerr shows it approved",
-          e1 is None and e2 is None and searched == [{"name": "SeriesSearch", "seriesId": 10}] and "#12" in out2,
-          f"{e1!r} {e2!r} searched={searched}\n{out2}")
+        movie = {"id": 5, "tmdbId": 77, "title": "M", "year": 2020, "path": vols["alice"] + "Movies/M",
+                 "monitored": False, "hasFile": False, "tags": []}
+        own["alice"]["radarr"].routes.update({("GET", "/movie"): [movie], ("DELETE", "/movie/5"): None})
+        own["bob"]["radarr"] = apis(aw, radarr={("GET", "/queue"): {"records": []}, ("GET", "/movie"): [],
+                                                ("GET", "/tag"): []})["radarr"]
+        A["seerr"].routes.update({("GET", "/media"): {"results": [{"id": 61, "mediaType": "movie", "tmdbId": 77,
+                                                                   "status": 5, "updatedAt": old}],
+                                                      "pageInfo": {"results": 1}},
+                                  ("DELETE", "/media/61"): None})
+    routed = req(31, None, 2, "movie", media={"tmdbId": 77}, status=4, updatedAt=old, **nosrv)
+    st = {"users": {"alice": {"prune_seen": {"movie:5": now - aw.PRUNE_AFTER - 60}}}}
+    own, st, err, out = whole_run(reqs=requests + [routed], tweak=bob_movie, st=st)
+    calls = [c[:2] for c in aw.make_apis()["seerr"].calls]
+    check(ver, "C4: a just-routed request keeps its requester's share: another user's prune doesn't clear the row",
+          err is None and ("PUT", "/request/31") in calls and ("DELETE", "/media/61") not in calls
+          and any(c[:2] == ("DELETE", "/movie/5") for c in own["alice"]["radarr"].calls), f"{err!r} calls={calls}\n{out}")
+
+    # a request for a no-window series: searched once Seerr shows it approved, routed by windarr or not
+    # (a refused one isn't taken as a failed request that's done meanwhile)
+    def bobs_no_window(answer=approve):
+        def tweak(own, A):
+            alice_radarr(own, A)
+            A["seerr"].routes[("PUT", "/request/12")] = answer
+            listing = own["bob"]["sonarr"].routes[("GET", "/series")]
+            own["bob"]["sonarr"].routes[("GET", "/series")] = lambda p, b, f: [dict(x, tags=[9]) for x in listing(p, b, f)]
+        return tweak
+    found = {}
+    for name, answer in (("routed", approve), ("refused", no)):
+        st = {"users": {u: {"baseline_done": True, "requests_done": [1, 2, 3]} for u in ("alice", "bob", "carol")}}
+        searches, outs = [], ""
+        own, st, e1, o1 = whole_run(reqs=requests + failed[1:], tweak=bobs_no_window(answer), st=st)
+        searches += [c[3] for c in own["bob"]["sonarr"].calls if c[:2] == ("POST", "/command")
+                     and c[3]["name"] == "SeriesSearch"]
+        approved = [dict(failed[1], status=2, serverId=2, failureReason=None)]
+        own, st, e2, o2 = whole_run(reqs=requests + approved, tweak=bobs_no_window(answer), st=st)
+        searches += [c[3] for c in own["bob"]["sonarr"].calls if c[:2] == ("POST", "/command")
+                     and c[3]["name"] == "SeriesSearch"]
+        found[name] = (e1, e2, searches, "#12" in o1 + o2)
+    # (routed: approved in this run's data already, so searched in this run when the series is there)
+    check(ver, "C4: a request for a no-window series is searched once Seerr shows it approved (routed or refused)",
+          all(f == (None, None, [{"name": "SeriesSearch", "seriesId": 10}], True) for f in found.values()), f"{found}")
 
     # a title stored outside its user's space: left alone, pushed once (not a setup problem), pushed
     # again only if it strays again; a dry run says it and remembers nothing
@@ -5149,6 +5238,29 @@ def _t_instances(aw, ver, now, old):
           and not season_searches(own, "bob") and season_searches(own, "alice") == [1]
           and "outside their space" in out_dry and not (st_dry["users"]["bob"].get("warned") or []),
           f"{[e1, e2, e3, e4]} sent={sent} warned={warned1} {warned3}")
+    # a show and a movie with the same id both stray: both are pushed (their marks don't mix); and a
+    # title 0.6 had logged as stored elsewhere is pushed once after --migrate-state (its mark dropped)
+    def stray_both(own, A):
+        stray(own, A)
+        film = {"id": 10, "tmdbId": 990, "title": "Film", "path": "/Volumes/Elsewhere/Film", "tags": [], "monitored": True}
+        own["bob"]["radarr"] = apis(aw, radarr={("GET", "/queue"): {"records": []}, ("GET", "/movie"): [film],
+                                                ("GET", "/tag"): []})["radarr"]
+    legacy = {"warned": [10]}
+    _, e_m, _ = run_quiet(aw.migrate, legacy, "bob", aw.USERS)
+    sent = []
+    aw.notify = lambda title, body, urgent=False: sent.append(body) or True
+    try:
+        _, st_both, e5, _ = whole_run(tweak=stray_both)
+        both = list(sent)
+        sent.clear()
+        _, _, e6, _ = whole_run(tweak=stray, st=legacy)
+    finally:
+        aw.notify = lambda title, body, urgent=False: None
+    check(ver, "C5: a stray show and a stray movie with the same id are both pushed",
+          e5 is None and len(both) == 1 and "show X" in both[0] and "movie Film" in both[0]
+          and sorted(map(str, st_both["users"]["bob"].get("warned") or [])) == ["10", "movie:10"], f"{e5!r} {both}")
+    check(ver, "C5: a title 0.6 logged as stored elsewhere is pushed once after --migrate-state",
+          e_m is None and e6 is None and len([b for b in sent if "outside their space" in b]) == 1, f"{e_m!r} {e6!r} {sent}")
 
 
 def t_seerr_rows(aw, ver):
@@ -5651,6 +5763,19 @@ def t_routing(aw, ver):
           e_w is None and list(wrong) == ["seerr:routing:bob"] and "Users > bob > Settings" in wrong["seerr:routing:bob"]
           and e_l is None and list(unlabeled) == ["seerr:sonarr:2:label"]
           and "Request Button Label" in unlabeled["seerr:sonarr:2:label"], f"wrong={wrong} unlabeled={unlabeled}")
+    extra_grant, e_x = probs(users={"alice": seerr_user("alice", 1),
+                                    "bob": dict(seerr_user("bob", 2), requestServices=["sonarr:2", "sonarr:1"])})
+    check(ver, "routing: one destination too many (another user's server) is a problem too",
+          e_x is None and list(extra_grant) == ["seerr:routing:bob"], f"{extra_grant}")
+    # a non-admin who may manage requests (16) or use advanced requests (8192): their form ignores
+    # request destinations and picks the first server; request + auto-approve (160) is fine
+    perms = {}
+    for bits in (16, 8192, 160):
+        perms[bits], _ = probs(users={"alice": seerr_user("alice", 1), "bob": dict(seerr_user("bob", 2), permissions=bits)})
+    check(ver, "routing: a non-admin with Manage Requests or Advanced Requests is a problem (their form ignores "
+               "destinations), saying where to take it away",
+          list(perms[16]) == ["seerr:advanced:bob"] and list(perms[8192]) == ["seerr:advanced:bob"] and perms[160] == {}
+          and "Users > bob > Settings > Permissions" in perms[16]["seerr:advanced:bob"], f"{perms}")
     stock = {u: {"jellyfinUsername": u, "permissions": 0} for u in ("alice", "bob")}
     st_probs, e_s = probs(users=stock)
     check(ver, "routing: a Seerr without request destinations (stock Seerr) is one problem, not one per user",
@@ -5658,9 +5783,11 @@ def t_routing(aw, ver):
     admin = {"alice": seerr_user("alice", 1, admin=True), "bob": seerr_user("bob", 2)}
     first_ok, e_f1 = probs(users=admin)
     first_bad, e_f2 = probs(users=admin, servers=[srv(2, "Bob"), srv(1, "Alice")])
+    first_4k, e_f3 = probs(users=admin, servers=[srv(3, "Bob 4K", is4k=True), srv(1, "Alice"), srv(2, "Bob")])
     check(ver, "routing: an admin's server comes first in Seerr's list (their form picks the first)",
           e_f1 is None and first_ok == {} and e_f2 is None and list(first_bad) == ["seerr:sonarr:first"]
-          and "Sonarr Bob" in first_bad["seerr:sonarr:first"], f"ok={first_ok} bad={first_bad}")
+          and "Sonarr Bob" in first_bad["seerr:sonarr:first"] and e_f3 is None and first_4k == {},
+          f"ok={first_ok} bad={first_bad} 4k={first_4k}")
 
     # make_apis: no Seerr server is two users'; one a user names must exist (by name or id)
     seerr_json = os.path.join(WORK, ver + "-routing-seerr.json")
@@ -5675,13 +5802,19 @@ def t_routing(aw, ver):
         aw.USERS = {"alice": dict(saved[0]["alice"], sonarr="Sonarr", radarr=None),
                     "bob": dict(saved[0]["bob"], sonarr="Sonarr Bob", radarr=None)}
         _, e_missing, _ = run_quiet(aw.real_make_apis)
+        with open(seerr_json, "w") as f:
+            json.dump({"sonarr": [], "radarr": [{"id": 4, "name": "Radarr", "hostname": "h", "port": 1, "apiKey": "k"}],
+                       "main": {"apiKey": "k"}, "jellyfin": {"apiKey": "k"}}, f)
+        aw.USERS = {u: dict(saved[0][u], sonarr=None, radarr=4) for u in ("alice", "bob")}
+        _, e_radarr, _ = run_quiet(aw.real_make_apis)
     finally:
         aw.USERS, aw.SEERR_SETTINGS = saved
     check(ver, "routing: two users naming the same Seerr server is a setup problem, saying whose and which",
           isinstance(e_shared, aw.SetupProblem) and "seerr:sonarr:0:shared" in e_shared.sig
           and "alice and bob have the same Sonarr server" in str(e_shared)
-          and isinstance(e_missing, aw.SetupProblem) and "no Sonarr server(s) named 'Sonarr Bob'" in str(e_missing),
-          f"{e_shared!r} {e_missing!r}")
+          and isinstance(e_missing, aw.SetupProblem) and "no Sonarr server(s) named 'Sonarr Bob'" in str(e_missing)
+          and isinstance(e_radarr, aw.SetupProblem) and "seerr:radarr:4:shared" in e_radarr.sig,
+          f"{e_shared!r} {e_missing!r} {e_radarr!r}")
 
 
 

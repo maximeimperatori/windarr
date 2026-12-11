@@ -588,8 +588,7 @@ def oversized_packs(A, st, dry, label, ctx):
 def window(A, d, st, dry, label, cfg, seen, report, pack_jobs=None, lookup_jobs=None):
     """User `label`'s window, on their own data (`A`, `d`, `st`: apps.user_view, apps.gather_user,
     state.user_state). Theirs: every series and movie in their instances not tagged no-window. One
-    stored outside their space is a setup problem (a root folder that isn't theirs): left alone,
-    logged once."""
+    stored outside their space is left alone and pushed once (stray_titles)."""
     skip, rskip = d["tags"].get(settings.SKIP_TAG), d["rtags"].get(settings.SKIP_TAG)
     vol = cfg["volume"]
     mine, movies, stray = [], [], []

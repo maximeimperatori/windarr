@@ -78,7 +78,7 @@ def covers_later(created, seasons, premiere):
 def handle_requests(A, d, st, dry, baseline):
     """Run the series search Seerr would have run, for TV requests (in this user's instance) of
     series tagged no-window: every other series is the window's job (one outside the user's space
-    is a setup problem: not searched either)."""
+    is left alone and pushed once, window.stray_titles: not searched either)."""
     if A.get("sonarr") is None:
         return                 # (Seerr takes TV requests only with a Sonarr server)
     done = set(st.get("requests_done", []))
@@ -124,23 +124,28 @@ def requester(r):
 
 
 def route_requests(A, shared, st, dry):
-    """Failed Seerr requests with no destination: Seerr has no default server for their type (with
-    one instance per user, none should be), so it couldn't send them anywhere. Each goes to its
-    requester's own server for that app (PUT /request/{id} with mediaType and serverId: Seerr
-    approves it again and sends it there). Only tv and movie requests, not 4K, of a windarr user
-    with an instance for the type. A tv request's body carries its own seasons (SeerrNG refuses one
-    without: "Missing seasons"); one with no seasons can only be refused, so it isn't sent: pushed
-    as a refusal. With a default server for the type a failed request failed for
-    another reason (the app was down) and is left alone. A routed request leaves this run's request
-    list (shared["requests"]: its data is stale now; the next run, a full one, sees it approved),
-    so nothing this run handles it twice. Seerr refusing: one push per request (st["route_pushed"],
-    request ids, kept while they're still failed without a destination), tried again every run.
-    A dry run says what it would send. Returns the routed request ids."""
+    """Failed Seerr requests with no destination: SeerrNG marks one it couldn't send anywhere (no
+    default server for its type, which with one instance per user there shouldn't be) with
+    failureReason "service_unavailable"; only those are routed (stock Seerr's requests, and ones
+    that failed for another reason, have no such marker: left alone). Each goes to its requester's
+    own server for that app (PUT /request/{id} with mediaType and serverId: Seerr approves it again
+    and sends it there, with that instance's default quality profile, root folder and tags: Seerr's
+    override rules only run when a request is made). Only tv and movie requests, not 4K, of a
+    windarr user with an instance for the type. A tv request's body carries its own seasons
+    (SeerrNG refuses one without: "Missing seasons"); one with no seasons can only be refused, so
+    it isn't sent: pushed as a refusal. With a default server for the type it's left alone too.
+    Routed: Seerr's answer is the request, approved, at that server; it's updated in place in the
+    run's request list (status, serverId, updatedAt: the users' data holds the same objects), so
+    its requester keeps their share in the title (apps.who_has) while Seerr sends it on. Any other
+    answer is a refusal: one push per request (st["route_pushed"], request ids, kept while they're
+    still failed without a destination), tried again every full run. A run-level step, on full
+    runs only. A dry run says what it would send. Returns the routed request ids."""
     users, routed, pushed = A["users"], set(), set(st.get("route_pushed") or [])
     stuck, msgs = set(), []
     for r in shared["requests"]:
         app = apps.MEDIA_APPS.get(r.get("type"))
-        if app is None or r.get("is4k") or r.get("status") != 4 or r.get("serverId") is not None:
+        if app is None or r.get("is4k") or r.get("status") != 4 or r.get("serverId") is not None \
+                or r.get("failureReason") != "service_unavailable":
             continue
         if any(s.get("isDefault") and not s.get("is4k") for s in (A["cfg"].get(app) or [])):
             continue                   # (it could have gone to the default: it failed for another reason)
@@ -161,10 +166,17 @@ def route_requests(A, shared, st, dry):
             continue
         if why is None:
             try:
-                A["seerr"].call("PUT", f"/request/{r['id']}", body=body)
+                ans = A["seerr"].call("PUT", f"/request/{r['id']}", body=body)
             except util.ApiError as e:
-                why = str(e)[:120]
-                util.log(f"  Seerr refused it: {str(e)[:150]}")
+                ans, why = None, str(e)[:120]
+            else:
+                ok = isinstance(ans, dict) and ans.get("status") == 2 and ans.get("serverId") == sid
+                if not ok:             # (a 2xx that didn't approve it, e.g. "No seasons available to request")
+                    why = (ans.get("message") if isinstance(ans, dict) else None) or "Seerr didn't approve it"
+            if why is not None:
+                util.log(f"  Seerr refused it: {why[:150]}")
+            else:                      # (the run's data: what Seerr made of it)
+                r.update(status=2, serverId=sid, updatedAt=ans.get("updatedAt") or util.utc_iso(time.time()))
         if why is not None:
             stuck.add(r["id"])
             if r["id"] not in pushed:
@@ -181,15 +193,15 @@ def route_requests(A, shared, st, dry):
             st["route_pushed"] = keep
         else:
             st.pop("route_pushed", None)
-    if routed:                         # (stale now: out of this run's list)
-        shared["requests"][:] = [r for r in shared["requests"] if r["id"] not in routed]
     return routed
 
 
 def misrouted_requests(A, shared, data, st, dry):
-    """C3: a tv or movie request (not 4K, not declined) in one windarr user's instance (its serverId:
+    """Requests that reached another user's instance: a tv or movie request (not 4K, not declined)
+    whose destination is one windarr user's instance (its serverId:
     apps.owner_of_request) made by another windarr user who isn't a Seerr admin: they can't watch it
-    there. One push per request (st["misrouted_seen"]: request ids looked at, pushed or an admin's,
+    there (a pending one: once approved). One push per request (st["misrouted_seen"]: request ids
+    looked at, pushed or an admin's,
     kept while they're still where they are). It looks only at where a request is, so it holds
     whichever way Seerr routes; nothing is changed. An admin may send a request anywhere: whether
     a requester is one is asked (GET /user) only for a request not looked at yet. A dry run says
@@ -210,8 +222,7 @@ def misrouted_requests(A, shared, data, st, dry):
             continue
         if who not in admins:
             try:
-                admins[who] = bool(int(A["seerr"].get(f"/user/{settings.USERS[who]['seerr_id']}").get("permissions")
-                                       or 0) & 2)
+                admins[who] = util.is_admin(A["seerr"].get(f"/user/{settings.USERS[who]['seerr_id']}"))
             except util.ApiError as e:
                 util.log(f"(Seerr user of {who} can't be read, looked at again next run: {str(e)[:150]})", dry)
                 admins[who] = None
@@ -229,9 +240,16 @@ def misrouted_requests(A, shared, data, st, dry):
         title = it["title"] if it else f"{r['type']} {key[:4]} {media.get(key)}"
         app = "Sonarr" if is_tv else "Radarr"
         name = (r.get("requestedBy") or {}).get("displayName") or who
-        msgs.append(f"{name} ({who}) requested {title} in Seerr (request #{r['id']}), but it went to {owner}'s {app}, "
-                    f"where {who} can't watch it. Move it to {who}'s {app} or delete it in {owner}'s, and check "
-                    f"{name}'s request destinations in Seerr (Users > {name} > Settings).")
+        whom = name if name == who else f"{name} ({who})"
+        where = (f"Seerr Users > {name} > Settings > Permissions > Request destinations")
+        if r.get("status") == 1:       # (pending: nothing is in the other instance yet)
+            msgs.append(f"{whom} requested {title} in Seerr (request #{r['id']}, pending), and once approved it goes "
+                        f"to {owner}'s {app}, where {who} can't watch it. Change its destination in Seerr "
+                        f"(Requests, edit), and check {name}'s request destinations ({where}).")
+        else:
+            msgs.append(f"{whom} requested {title} in Seerr (request #{r['id']}), but it went to {owner}'s {app}, "
+                        f"where {who} can't watch it. Move it to {who}'s {app} or delete it in {owner}'s, and check "
+                        f"{name}'s request destinations ({where}).")
     for m in msgs:
         util.log(m, dry)
     if dry:

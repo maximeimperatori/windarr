@@ -86,7 +86,9 @@ def migrate(st, label, users):
     who keeps the old instances (their ids are theirs). Others' entries in them go: a show dropped or
     followed for another user (their titles leave these instances), stuck leftovers in another
     user's folders, folder markers of another user's space (each goes to its user). 0.6's records of
-    shared titles are dropped. Refuses (ValueError) to overwrite a record the user already has.
+    shared titles are dropped, and so are its marks of titles logged as stored elsewhere (warned:
+    they'd keep those titles from being pushed). Refuses (ValueError) to overwrite a record the user
+    already has.
     Returns what moved, for the log."""
     keys = legacy_keys(st)
     mine = user_state(st, label)
@@ -95,6 +97,8 @@ def migrate(st, label, users):
         raise ValueError(f"{label} already has {', '.join(both)} in the state: not overwritten")
     for k in keys:
         v = st.pop(k)
+        if k == "warned":              # (0.6's "stored elsewhere" log marks: a push now, stray_titles)
+            continue
         if k in ("dropped", "following") and isinstance(v, dict):
             v = {sid: x for sid, x in v.items() if not isinstance(x, dict) or x.get("user") in (None, label)}
         if k == "folder_markers":      # (each to the user whose space it is)
