@@ -674,7 +674,7 @@ def t_shared(aw, ver):
         _, err, out = run_quiet(aw.check_shared, A, d, {"shared_seen": []}, False)
         moves = [c for c in A["sonarr"].calls if c[0] == "PUT" and c[1] == "/series/50"]
         check(ver, f"shared: moved only to one of Sonarr's root folders ({root}: "
-                   f"{"the requester's own, with a push" if want_push else 'as stored'})",
+                   f"{'the requester' + chr(39) + 's own, with a push' if want_push else 'as stored'})",
               err is None and len(moves) == 1 and moves[0][3]["path"] == "/Volumes/Bob/Series/X"
               and bool(sent) == want_push and (not want_push or "override rules" in sent[0]),
               f"err={err!r} moves={[m[3]['path'] for m in moves]} pushes={sent}")
