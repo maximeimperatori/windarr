@@ -14,16 +14,15 @@ example: [`src/windarr/clients/`](../src/windarr/clients/) and
 
 ## Compatibility
 
-A plugin written for one windarr version keeps working with later ones. New abilities arrive as
-optional methods and fields that windarr uses only when a plugin has them, and nothing a plugin
-must provide, or that windarr passes to it, is removed or changes meaning. The required interface
-is the same as when plugins arrived in 0.1.0. The optional additions so far:
+windarr is in early development (0.x), and the plugin interface can still change between
+versions, without keeping older plugins working. Every change is listed here and in the release
+notes:
 
-| version | added |
+| version | change |
 | --- | --- |
-| 0.3.0 | `check_client()`, in place of `check()`; the `labels` torrent key |
-| 0.5.2 | `remove(path)` for usenet adapters |
-| next release | `windarr.util.ApiError` for the client's error answers (a plain `RuntimeError` still counts as one) |
+| 0.3.0 | added `check_client()`, in place of `check()`; the `labels` torrent key |
+| 0.5.2 | added `remove(path)` for usenet adapters |
+| next release | the client's error answers are `windarr.util.ApiError`; any other exception, a plain `RuntimeError` included, is a bug |
 
 Only what this page describes is part of the interface: the methods and attributes below, and
 from windarr itself `windarr.util.Outage`, `windarr.util.ApiError` and `windarr.util.client_at`.
@@ -95,9 +94,8 @@ downloads comes from their queues. An adapter adds the extras only the client ca
 - **The client can't be reached:** raise `windarr.util.Outage("...")`. windarr then goes on
   without that adapter's extras for the run, or skips a user whose space it can't measure without
   them. A long outage gets its own push.
-- **The client answers with an error:** raise `windarr.util.ApiError("...")` (a `RuntimeError`).
-  windarr skips that action for the run, logs it, and tries again later. A plain `RuntimeError`
-  from an installed adapter counts as this too, as it always has.
+- **The client answers with an error:** raise `windarr.util.ApiError("...")`. windarr skips that
+  action for the run, logs it, and tries again later.
 - **Anything else that raises** is a bug: the run stops and you get a push. Return empty
   results rather than raising for "nothing there".
 

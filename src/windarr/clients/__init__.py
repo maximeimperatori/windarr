@@ -28,8 +28,10 @@ and for kind "torrent": torrents(), files(hash), delete(hashes), resume(hash) an
 with torrents in qBittorrent's shape (see QBittorrent; Transmission maps its own to it); for kind
 "usenet": leftovers(folders),
 what the client left behind to remove (failed jobs, empty unpack folders), and optionally
-remove(path) to remove one (else removed whole). docs/plugins.md is the spec for plugin authors. When the client can't be reached, these raise util.Outage (the run
-then goes on without the extras, or stops for a user whose space can't be measured).
+remove(path) to remove one (else removed whole). docs/plugins.md is the spec for plugin authors.
+When the client can't be reached, these raise util.Outage (the run then goes on without the
+extras, or stops for a user whose space can't be measured); when it answers with an error,
+util.ApiError (that action is skipped for the run). Anything else is a bug: alerted.
 
 One adapter per kind is used: the first (built-ins first) that covers a client Sonarr/Radarr use
 (checks.check_setup records it). The clients of another adapter of that kind are handled like
@@ -86,38 +88,8 @@ def build(options):
             adapters[name] = cls.create(options.get(name, {}))
         except Exception as e:
             problems[name] = f"its create() fails: {type(e).__name__}: {e}"
-            continue
-        if name not in CLIENTS:
-            guard(adapters[name])
     util.missing_plugins(options, classes, problems, "clients", "adapter")
     return adapters, problems
-
-
-GUARDED = ("covers", "begin_check", "check", "check_client", "torrents", "files", "delete", "resume",
-           "leftovers", "remove")
-
-
-def guard(adapter):
-    """An installed (not built-in) adapter's methods, wrapped so a plain RuntimeError counts as the
-    client answering with an error (util.ApiError), as it always has for plugins: windarr skips
-    that action for the run. The built-in adapters raise util.ApiError themselves."""
-    def wrap(fn):
-        def call(*a, **k):
-            try:
-                return fn(*a, **k)
-            except RuntimeError as e:
-                if type(e) is RuntimeError:
-                    raise util.ApiError(str(e)) from e
-                raise
-        return call
-    for m in GUARDED:
-        fn = getattr(adapter, m, None)
-        if callable(fn):
-            try:
-                setattr(adapter, m, wrap(fn))
-            except (AttributeError, TypeError):
-                pass                   # (a class that doesn't take attributes: left as it is)
-    return adapter
 
 
 def report(st, problems, dry):

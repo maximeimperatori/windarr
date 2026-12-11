@@ -4557,7 +4557,7 @@ def t_blocked_imports(aw, ver):
 def t_api_errors(aw, ver):
     """App error answers are util.ApiError: the handlers around app calls take those (and outages)
     only, so a bug surfaces; a plugin adapter's plain RuntimeError still counts as an error answer."""
-    if not hasattr(aw, "ApiError") or not hasattr(aw, "guard"):
+    if not hasattr(aw, "ApiError"):
         return check(ver, "api errors: handlers take app error answers only", False, "not in this version")
     # a bug in a grab (here: a plain RuntimeError, as Python raises for one) isn't taken for a failed grab
     def buggy(p, b, f):
@@ -4576,23 +4576,20 @@ def t_api_errors(aw, ver):
     check(ver, "api errors: an app's error answer in a pack grab is logged and retried",
           err is None and ok is False and "retrying in an hour" in out, f"err={err!r} ok={ok}\n{out}")
 
-    # a plugin adapter: its plain RuntimeError is an error answer, as it always was; other errors aren't
+    # an adapter's error answer (util.ApiError) skips the extras for the run; a plain RuntimeError is a bug
     class Plug:
         kind, name, partial_suffix = "torrent", "Plug", ""
 
+        def __init__(self, exc):
+            self.exc = exc
+
         def torrents(self):
-            raise RuntimeError("Plug: the client said no")
+            raise self.exc("Plug: the client said no")
 
-        def files(self, h):
-            raise NotImplementedError
-
-    p = aw.guard(Plug())
-    t, err, _ = run_quiet(aw.torrents, {"torrent": p}, {})
-    _, err2, _ = run_quiet(p.files, "x")
-    check(ver, "api errors: a plugin's plain RuntimeError counts as an error answer; a bug in it doesn't",
-          err is None and t is None and isinstance(err2, NotImplementedError) and isinstance(p, Plug),
-          f"err={err!r} t={t} err2={err2!r}")
-
+    t, err, _ = run_quiet(aw.torrents, {"torrent": Plug(aw.ApiError)}, {})
+    t2, err2, _ = run_quiet(aw.torrents, {"torrent": Plug(RuntimeError)}, {})
+    check(ver, "api errors: an adapter's ApiError skips its extras for the run; a plain RuntimeError surfaces",
+          err is None and t is None and type(err2) is RuntimeError, f"err={err!r} t={t} err2={err2!r}")
 
 os.path.ismount = lambda p: True   # the test folders stand in for mounted volumes
 
