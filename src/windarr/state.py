@@ -35,6 +35,18 @@ def load_state(dry=False):
         return None
 
 
+def backup(st, suffix=".before-migrate"):
+    """A copy of the state as it is, next to the state file (<state><suffix>, a number added when
+    that's taken), before a manual command changes it. Returns where."""
+    dest, n = STATE_PATH + suffix, 1
+    while os.path.exists(dest):
+        dest, n = f"{STATE_PATH}{suffix}.{n}", n + 1
+    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+    with open(dest, "w") as f:
+        json.dump(st, f, indent=1, sort_keys=True)
+    return dest
+
+
 def save_state(st):
     """Written to a temp file, flushed to disk, then put in place: a crash leaves the old or new one."""
     os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)

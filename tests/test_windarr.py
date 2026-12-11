@@ -5635,6 +5635,26 @@ def _t_state_users(aw, ver):
           f"rc3={rc3} {e3!r} store={store} rc4={rc4}\n{o3}")
     check(ver, "state users: --forget-user drops their played-file memory too",
           rc3 == 0 and store.get("played_seen") == {"bob": {}}, f"store={store}")
+    # --migrate-state (every form) and --forget-user save a copy of the state before changing it,
+    # state.json.before-migrate (numbered when taken), and say so; a dry run doesn't
+    for f in glob.glob(aw.STATE_PATH + ".before-migrate*"):
+        os.remove(f)
+    copies = []
+    for argv, before in ((("--migrate-state", "alice", "--from", "dave"), {"users": {"dave": {"deferred": [1]}}}),
+                         (("--migrate-state", "alice"), {"deferred": [3], "users": {}}),
+                         (("--forget-user", "dave"), {"users": {"dave": {"deferred": [2]}}}),
+                         (("--dry-run", "--forget-user", "dave"), {"users": {"dave": {"deferred": [2]}}})):
+        store.clear()
+        store.update(json.loads(json.dumps(before)))
+        rc, _, out = main(*argv)
+        copies.append((rc, sorted(glob.glob(aw.STATE_PATH + ".before-migrate*")), "before-migrate" in out))
+    saved = [json.load(open(p)) for p in copies[2][1]]
+    check(ver, "state users: --migrate-state and --forget-user save the state as it was (state.json.before-migrate), "
+               "numbered, said; not in a dry run",
+          [c[0] for c in copies] == [0, 0, 0, 0] and [len(c[1]) for c in copies] == [1, 2, 3, 3]
+          and all(c[2] for c in copies[:3]) and not copies[3][2]
+          and saved == [{"users": {"dave": {"deferred": [1]}}}, {"deferred": [3], "users": {}},
+                        {"users": {"dave": {"deferred": [2]}}}], f"{copies} {saved}")
     # --forget-user with --migrate-state (or --from) is refused (argparse: exit 2), nothing done
     store.clear()
     store.update({"users": {"dave": {"deferred": [1]}}})
@@ -6134,8 +6154,10 @@ class FakeArr:
     instance knows what was on disk at its last scan. A series update that changes a season's flag
     sets all that season's episodes. `ignore_monitor`: (season, episode) keys whose monitoring PUT
     is ignored; `remap`: {path: {(s, e) on disk: (s, e) it's taken for}} (a file mapped to another
-    episode). calls: every (method, path, params, body); `events` (shared): the same, in one list
-    across instances."""
+    episode). A rescan that finds a file gone unmonitors its episode or movie ("Unmonitor Deleted",
+    which windarr wants on). `no_refresh`: a refresh that makes nothing (metadata down);
+    `ignore_season_flags`: a series update whose season flags don't take. calls: every (method,
+    path, params, body); `events` (shared): the same, in one list across instances."""
     def __init__(self, app, folder, catalog, disk, first_id, titles=(), roots=(), profiles=("HD",), tags=(),
                  queue=(), files_missing=(), events=None, importlists=(), collections=()):
         self.app, self.folder, self.catalog, self.disk = app, folder, catalog, disk
@@ -6149,6 +6171,7 @@ class FakeArr:
         self.files_missing = set(files_missing)   # (paths whose scan finds nothing: verification fails)
         self.fail = {}                            # (method, path) -> exception to raise
         self.ignore_monitor, self.remap = set(), {}
+        self.no_refresh = self.ignore_season_flags = False
         self.importlists, self.collections = list(importlists), list(collections)
         self.commands, self.refreshing = {}, {}   # id -> command; command id -> title id refreshing
         for t in titles:
@@ -6182,6 +6205,8 @@ class FakeArr:
     def refresh(self, sid, monitored_eps=None):
         """The episodes the catalog has that the series hasn't yet (no files: a rescan finds them),
         each monitored as its season's flag (or `monitored_eps` for a starting title)."""
+        if self.no_refresh:
+            return
         t, have = self.items[sid], {(e["seasonNumber"], e["episodeNumber"]) for e in self.eps[sid]}
         known = {x["seasonNumber"] for x in t.get("seasons") or []}   # (a new season: by monitorNewItems)
         t.setdefault("seasons", []).extend({"seasonNumber": n, "monitored": t.get("monitorNewItems") == "all"}
@@ -6198,9 +6223,13 @@ class FakeArr:
         if self.app == "Sonarr":
             on = self.files(t["path"])
             for e in self.eps[i]:
-                e["hasFile"] = (e["seasonNumber"], e["episodeNumber"]) in on
+                had, e["hasFile"] = e["hasFile"], (e["seasonNumber"], e["episodeNumber"]) in on
+                if had and not e["hasFile"]:
+                    e["monitored"] = False        # (Unmonitor Deleted Episodes)
         else:
-            t["hasFile"] = t["path"] in self.disk and t["path"] not in self.files_missing
+            had, t["hasFile"] = t.get("hasFile"), t["path"] in self.disk and t["path"] not in self.files_missing
+            if had and not t["hasFile"]:
+                t["monitored"] = False            # (Unmonitor Deleted Movies)
 
     def view(self, t):
         t = json.loads(json.dumps(t))
@@ -6274,6 +6303,8 @@ class FakeArr:
             if method == "GET":
                 return self.view(self.items[i])
             if method == "PUT":
+                if self.app == "Sonarr" and self.ignore_season_flags:
+                    body = dict(body, seasons=self.items[i].get("seasons"))
                 if self.app == "Sonarr":   # (as Sonarr does: a season whose flag changes sets all its episodes)
                     was = {x["seasonNumber"]: x.get("monitored") for x in self.items[i].get("seasons") or []}
                     for x in body.get("seasons") or []:
@@ -6341,7 +6372,7 @@ def t_split(aw, ver):
                         tags=("chess",), roots=kw.get("roots", ("/Volumes/Chess/Series",)),
                         profiles=kw.get("profiles", ("HD",)), files_missing=kw.get("missing", ()), events=events,
                         titles=kw.get("new_titles", ()))
-        old_r = FakeArr("Radarr", dirs["old-radarr"], catalog, disk, 300, roots=("/Volumes/Chess/Movies",),
+        old_r = FakeArr("Radarr", dirs["old-radarr"], catalog, disk, kw.get("r_first", 300), roots=("/Volumes/Chess/Movies",),
                         profiles=("HD",), events=events, collections=kw.get("collections", ()),
                         titles=[{"title": "M", "tmdbId": 77, "path": "/Volumes/Chess/Movies/M", "qualityProfileId": 1,
                                  "tags": [], "monitored": kw.get("movie_monitored", True),
@@ -6350,9 +6381,11 @@ def t_split(aw, ver):
                         profiles=("HD",), events=events, files_missing=kw.get("missing", ()))
         return {"old-sonarr": old_s, "new-sonarr": new_s, "old-radarr": old_r, "new-radarr": new_r}
 
-    def run(fakes, *extra, state=None, apply=True, sonarr=True, radarr=True, new_sonarr=None, spath=None):
+    def run(fakes, *extra, state=None, apply=True, sonarr=True, radarr=True, new_sonarr=None, spath=None,
+            missing_dirs=(), empty=()):
         """The script, for chess, on `fakes` (dispatched by address) and a state file holding `state`
-        (None: none written; {} by default)."""
+        (None: none written; {} by default). Every folder exists and holds something, but
+        `missing_dirs` and `empty` (the script's dir_exists, dir_entries)."""
         by_url = {sp.instance_address(f.folder)[0]: f for f in fakes.values()}
         real_call = sp.Arr.call
         sp.Arr.call = lambda self, method, p, params=None, body=None: by_url[self.url].handle(method, p, params, body)
@@ -6367,16 +6400,29 @@ def t_split(aw, ver):
             argv += ["--old-sonarr", fakes["old-sonarr"].folder, "--new-sonarr", new_sonarr or fakes["new-sonarr"].folder]
         if radarr:
             argv += ["--old-radarr", fakes["old-radarr"].folder, "--new-radarr", fakes["new-radarr"].folder]
-        real_write = sp.write_state
+        real = {k: getattr(sp, k, None) for k in ("write_state", "dir_exists", "dir_entries")}
+        real_check = sp.Split.files_differ
 
         def write(p, st):              # (the order of things: a state write among the instances' calls)
             fakes["old-sonarr"].events.append(("state", "write"))
-            real_write(p, st)
-        sp.write_state = write
+            real["write_state"](p, st)
+
+        def files_differ(self, t, nid):   # (... and the files' comparison)
+            fakes["old-sonarr"].events.append(("check", t.get("title")))
+            return real_check(self, t, nid)
+        sp.write_state, sp.Split.files_differ = write, files_differ
+        sp.dir_exists = lambda p: p.rstrip("/") not in {x.rstrip("/") for x in missing_dirs} \
+            and (not p.startswith(base) or os.path.isdir(p))
+        sp.dir_entries = lambda p: [] if p.rstrip("/") in {x.rstrip("/") for x in empty} else ["something"]
         try:
             rc, err, out = run_quiet(sp.main, argv + list(extra))
         finally:
-            sp.Arr.call, sp.write_state = real_call, real_write
+            sp.Arr.call, sp.Split.files_differ = real_call, real_check
+            for k, v in real.items():
+                if v is None:
+                    delattr(sp, k)
+                else:
+                    setattr(sp, k, v)
         after = json.load(open(spath)) if os.path.exists(spath) else None
         return rc, err, out, after, spath
 
@@ -6496,12 +6542,12 @@ def t_split(aw, ver):
           and all(q == ({"deleteFiles": "false", "addImportExclusion": "false"} if p.startswith("/movie") else
                         {"deleteFiles": "false", "addImportListExclusion": "false"}) for p, q in deletes)
           and sorted(t["title"] for t in f["old-sonarr"].items.values()) == ["B", "C"], f"{deletes}")
-    ev = [e for e in f["old-sonarr"].events if e[0] == "state" or e[1] in (dirs["old-sonarr"], dirs["new-sonarr"])]
+    ev = [e for e in f["old-sonarr"].events if e[0] in ("state", "check") or e[1] in (dirs["old-sonarr"], dirs["new-sonarr"])]
     i_put = max((i for i, e in enumerate(ev) if e[2:4] == ("PUT", f"/series/{new_id}") and (e[4] or {}).get("monitored")),
                 default=-1)
     i_write = max((i for i, e in enumerate(ev[:i_put]) if e[0] == "state"), default=-1)
     i_del = next((i for i, e in enumerate(ev) if e[2:4] == ("DELETE", "/series/101")), -1)
-    i_check = max((i for i, e in enumerate(ev[:i_write]) if e[2:4] == ("GET", "/episode")), default=-1)
+    i_check = max((i for i, e in enumerate(ev[:i_write]) if e == ("check", "A")), default=-1)
     check(ver, "split: in order: checked, the state written, the series' own flag set, then removed from the old one",
           -1 < i_check < i_write < i_put < i_del, f"{ev}")
     check(ver, "split: warnings in the plan: the old instance's import lists, and a quality profile that differs",
@@ -6674,6 +6720,166 @@ def t_split(aw, ver):
           and "warning: the old Radarr has monitored collections (Saga)" in out, f"{radd}\n{out}")
 
 
+    # a movie's move never takes a series' records (Sonarr and Radarr ids both start at 1): movie M
+    # has the id of series A, which is queued (not moved this run)
+    f = instances(r_first=100, queue=[{"seriesId": 101}])
+    state = {"following": {"101": {"user": "chess", "after": 1, "title": "A"}},
+             "dropped": {"101": {"user": "chess", "title": "A", "ts": 1, "eps": [104]}}}
+    rc, err, out, after, _ = run(f, state=state)
+    check(ver, "split: a movie with a series' id doesn't take that series' records",
+          err is None and 101 not in f["old-radarr"].items and after.get("following") == state["following"]
+          and after.get("dropped") == state["dropped"] and "following" not in after.get("users", {}).get("chess", {}),
+          f"{after}\n{out}")
+
+    # the copy's own flag as the old one has it after its rescan: a movie whose file was deleted since
+    # Radarr's last scan is unmonitored by that rescan (Unmonitor Deleted Movies), and so is its copy
+    f = instances()
+    del f["old-radarr"].disk["/Volumes/Chess/Movies/M"]
+    rc, err, out, _, _ = run(f, sonarr=False)
+    nm = tid(f["new-radarr"], "M")
+    check(ver, "split: the copy gets the flag the old title has after its rescan (a deleted movie stays unmonitored)",
+          err is None and rc == 0 and nm and f["new-radarr"].items[nm]["monitored"] is False, f"rc={rc}\n{out}")
+
+    # the removal fails after the copy got its flag: the flag goes back (not both monitored), and the
+    # message says so; next run, an existing series copy is unmonitored before its checks
+    f = instances()
+    f["old-sonarr"].fail[("DELETE", "/series/101")] = sp.AppError("old Sonarr DELETE /series/101: HTTP 500")
+    rc1, e1, o1, _, spath = run(f, radarr=False)
+    na = tid(f["new-sonarr"], "A")
+    flag1 = f["new-sonarr"].items[na]["monitored"]
+    del f["old-sonarr"].fail[("DELETE", "/series/101")]
+    f["new-sonarr"].items[na]["monitored"] = True          # (as an older run of this left it)
+    f["new-sonarr"].files_missing.add("/Volumes/Chess/Series/A")
+    rc2, e2, o2, _, _ = run(f, radarr=False, spath=spath)
+    check(ver, "split: a removal that fails puts the copy's flag back; an existing copy is unmonitored before its checks",
+          e1 is None and rc1 == 1 and flag1 is False and "unmonitored again" in o1 and e2 is None and rc2 == 1
+          and "step 3" in o2 and f["new-sonarr"].items[na]["monitored"] is False and 101 in f["old-sonarr"].items,
+          f"flag1={flag1}\n{o1}\n{o2}")
+
+    # Ctrl-C inside the re-keying: the state file isn't left half done (nothing written), and the next
+    # run finishes it
+    f = instances()
+    old_eps = {(e["seasonNumber"], e["episodeNumber"]): e["id"] for e in f["old-sonarr"].eps[101]}
+    state = {"following": {"101": {"user": "chess", "after": 1, "title": "A"}},
+             "dropped": {"101": {"user": "chess", "title": "A", "ts": 1, "eps": [old_eps[(1, 1)]]}}}
+    real_sorted, fired = sorted, []
+
+    def sorted_(it, *a, **k):
+        import inspect
+        if not fired and inspect.stack()[1].function == "rekey_title":
+            fired.append(1)
+            raise KeyboardInterrupt
+        return real_sorted(it, *a, **k)
+    sp.sorted = sorted_
+    try:
+        run(f, radarr=False, state=state)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        del sp.sorted
+    spath = sorted(glob.glob(os.path.join(base, "state-*", "state.json")))[-1]
+    on_disk = json.load(open(spath))
+    rc, err, out, after, _ = run(f, radarr=False, spath=spath)
+    na = tid(f["new-sonarr"], "A")
+    check(ver, "split: a stop in the middle of the re-keying writes nothing half done; the next run finishes it",
+          fired and on_disk == state and err is None and rc == 0
+          and after["users"]["chess"]["dropped"] == {str(na): {"title": "A", "ts": 1,
+                                                                "eps": [f["new-sonarr"].eps[na][1]["id"]]}},
+          f"disk={on_disk} after={after}\n{out}")
+
+    # a refresh in the new instance that made nothing: the copy lacks episodes that matter (held back,
+    # monitored): refused, it stays in the old instance
+    disk = {"/Volumes/Chess/Series/A": set(), "/Volumes/Chess/Series/sub/D": {(1, 1)},   # (nothing of A yet)
+            "/Volumes/Chess/Movies/M": True}
+    f = instances(disk=disk)
+    f["new-sonarr"].no_refresh = True
+    old_eps = {(e["seasonNumber"], e["episodeNumber"]): e["id"] for e in f["old-sonarr"].eps[101]}
+    state = {"deferred": [old_eps[(1, 3)]]}
+    rc, err, out, after, _ = run(f, radarr=False, state=state)
+    check(ver, "split: a copy missing episodes that matter (its refresh made nothing) is refused, the title kept",
+          err is None and rc == 1 and 101 in f["old-sonarr"].items and "doesn't know" in out and "refresh it" in out
+          and after.get("deferred") == [old_eps[(1, 3)]], f"rc={rc}\n{out}")
+    # ... and an existing copy with no episodes is refreshed first
+    f = instances(new_titles=[{"title": "A", "tvdbId": 500, "path": "/Volumes/Chess/Series/A", "tags": [],
+                               "qualityProfileId": 1, "monitored": False, "seasons": [], "_mon": set()}])
+    na = tid(f["new-sonarr"], "A")
+    f["new-sonarr"].eps[na] = []
+    rc, err, out, _, _ = run(f, radarr=False)
+    refreshes = [c for c in f["new-sonarr"].calls if c[:2] == ("POST", "/command") and c[3]["name"] == "RefreshSeries"]
+    check(ver, "split: an existing copy with no episodes is refreshed before it's checked",
+          err is None and rc == 0 and refreshes and 101 not in f["old-sonarr"].items, f"rc={rc}\n{out}")
+    # ... and an existing monitored movie copy is unmonitored before its checks
+    f = instances()
+    f["new-radarr"].add({"title": "M", "tmdbId": 77, "path": "/Volumes/Chess/Movies/M", "qualityProfileId": 1,
+                         "tags": [], "monitored": True})
+    f["new-radarr"].files_missing.add("/Volumes/Chess/Movies/M")
+    rc, err, out, _, _ = run(f, sonarr=False)
+    nm = tid(f["new-radarr"], "M")
+    check(ver, "split: an existing monitored movie copy is unmonitored before its checks",
+          err is None and rc == 1 and f["new-radarr"].items[nm]["monitored"] is False and 301 in f["old-radarr"].items,
+          f"rc={rc}\n{out}")
+
+    # a title queued at the start gets nothing in the new instance
+    f = instances(queue=[{"seriesId": 101}])
+    run(f, radarr=False)
+    check(ver, "split: nothing of a queued title reaches the new instance",
+          not any(c[:2] == ("POST", "/series") and c[3].get("title") == "A" for c in f["new-sonarr"].calls), "")
+
+    # season flags that don't take fail the monitoring check (they decide future episodes)
+    f = instances()
+    f["new-sonarr"].ignore_season_flags = True
+    rc, err, out, _, _ = run(f, radarr=False)
+    check(ver, "split: season flags that differ fail the monitoring check", err is None and rc == 1
+          and "season flags differ" in out and 101 in f["old-sonarr"].items, out)
+
+    # the space must be there: missing or empty refuses everything; a title whose folder is gone while
+    # the old instance has files of it is refused (its rescan would clear them)
+    for name, kw in (("missing", {"missing_dirs": ("/Volumes/Chess",)}), ("empty", {"empty": ("/Volumes/Chess",)})):
+        f = instances()
+        rc, err, out, _, _ = run(f, **kw)
+        check(ver, f"split: the user's space {name}: refused, nothing changed",
+              err is None and rc == 2 and "is missing or empty" in out and not any(changes(x) for x in f.values()), out)
+    f = instances()
+    rc, err, out, _, _ = run(f, radarr=False, missing_dirs=("/Volumes/Chess/Series/A",))
+    check(ver, "split: a title whose folder is missing while it has files is refused, the rest go on",
+          err is None and rc == 1 and 101 in f["old-sonarr"].items and "folder /Volumes/Chess/Series/A is missing" in out
+          and tid(f["old-sonarr"], "D") is None
+          and not any(c[:2] == ("POST", "/command") and (c[3] or {}).get("seriesId") == 101
+                      for c in f["old-sonarr"].calls), out)
+
+    # an error answer while planning (a quality profile read for the warnings): refused, no traceback
+    f = instances()
+    orig_new = f["new-sonarr"].handle
+    seen_profiles = []
+
+    def second_read_fails(method, p, params, body):   # (the checks read the profiles; the warnings again)
+        if (method, p) == ("GET", "/qualityprofile"):
+            seen_profiles.append(1)
+            if len(seen_profiles) > 1:
+                raise sp.AppError("new Sonarr GET /qualityprofile: HTTP 500")
+        return orig_new(method, p, params, body)
+    f["new-sonarr"].handle = second_read_fails
+    rc, err, out, _, _ = run(f)
+    check(ver, "split: an error answer while planning is a refusal before anything changes, not a traceback",
+          err is None and rc == 2 and "refused, nothing changed" in out and not any(changes(x) for x in f.values()), out)
+
+    # a migrated state: the refusal names the copy windarr --migrate-state saved
+    f = instances()
+    rc, err, out, _, _ = run(f, state={"users": {"max": {"deferred": [1]}}})
+    check(ver, "split: a migrated state's refusal names state.json.before-migrate",
+          err is None and rc == 2 and "state.json.before-migrate" in out and "their records stay" in out, out)
+    # the state as it was before a run's first write: state.json.before-split (a number added when taken)
+    f = instances()
+    rc, err, out, after, spath = run(f, radarr=False, state={"following": {"101": {"user": "chess", "after": 1}}})
+    first = json.load(open(spath + ".before-split")) if os.path.exists(spath + ".before-split") else None
+    f2 = instances()
+    with open(spath, "w") as fh:
+        json.dump({"following": {"101": {"user": "chess", "after": 2}}}, fh)
+    run(f2, radarr=False, spath=spath)
+    check(ver, "split: a copy of the state before the run's first write, state.json.before-split (numbered after)",
+          err is None and first == {"following": {"101": {"user": "chess", "after": 1}}}
+          and os.path.exists(spath + ".before-split.1") and ".before-split" in out, f"{first}\n{out}")
+
 TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review, t_blocked_imports, t_api_errors, t_instances, t_seerr_rows, t_setup_users, t_state_users, t_rename, t_failures, t_routing, t_setup_errors, t_split)
 try:
     for ver, path in [("new", NEW)] + ([("base", BASE)] if BASE else []):
@@ -6682,6 +6888,8 @@ try:
         aw.real_make_apis = aw.make_apis
         aw.real_load_state, aw.real_save_state = aw.load_state, aw.save_state
         aw.make_apis = aw.save_state = aw.load_state = forbid
+        # (never the real state folder: whatever writes next to the state file, e.g. --migrate-state's copy)
+        aw.STATE_PATH = os.path.join(WORK, f"{ver}-state", "state.json")
         if hasattr(aw, "load_config"):   # main() must never read the real config file
             aw.real_load_config, aw.load_config = aw.load_config, lambda path: None
         # the setup the tests are written for (what a config file sets: load_config)

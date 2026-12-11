@@ -254,6 +254,7 @@ def migrate_state(st, label, dry, source=None):
             raise Refused(f"--from {source}: the state holds nothing of {source}")
         if users.get(label):
             raise Refused(f"{label} already has records in the state: not overwritten with {source}'s")
+        saved_copy(st, dry)
         users[label] = users.pop(source)
         # what global state keeps by user name goes along: their played files (Jellyfin's memory), and
         # which setup problems were theirs
@@ -271,13 +272,24 @@ def migrate_state(st, label, dry, source=None):
     if not keys:
         print("nothing to migrate: the state holds no records of a shared Sonarr/Radarr")
         return
+    trial = json.loads(json.dumps(st))   # (on a copy first: a refusal changes nothing)
     try:
-        moved, dropped = state.migrate(st, label, settings.USERS)
+        moved, dropped = state.migrate(trial, label, settings.USERS)
     except ValueError as e:
         raise Refused(f"not migrated: {e}") from None
+    saved_copy(st, dry)
+    st.clear()
+    st.update(trial)
     util.log(f"moved to {label}'s part of the state: {', '.join(moved) or 'nothing'}"
              + (f"; dropped: {', '.join(dropped)}" if dropped else "")
              + (" (a dry run: not saved)" if dry else ""), dry)
+
+
+def saved_copy(st, dry):
+    """Before --migrate-state or --forget-user changes the state: a copy of it as it is
+    (state.json.before-migrate), said. Not in a dry run."""
+    if not dry:
+        util.log(f"(the state as it was before this: {state.backup(st)})")
 
 
 def forget_user(st, label, dry):
@@ -286,6 +298,7 @@ def forget_user(st, label, dry):
         raise Refused(f"--forget-user {label}: {label} is still a user in the config; remove [users.{label}] first")
     if label not in st.get("users", {}):
         raise Refused(f"--forget-user {label}: the state holds nothing of {label}")
+    saved_copy(st, dry)
     st["users"].pop(label)
     for key in ("played_seen", "setup_user_problems"):   # (global state kept by user name)
         st.get(key, {}).pop(label, None)

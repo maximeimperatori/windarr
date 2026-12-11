@@ -375,12 +375,11 @@ from tags, root folders and Seerr requests. In 0.7 each user has their own insta
 the users who share the old instances to new ones of their own. One user keeps the old instances.
 Rolling back is possible (see the end), so do the steps in this order:
 
-1. **Back up.** Make a backup in Sonarr and in Radarr (System > Backup). Copy Seerr's folder
-   (the one with `settings.json`), and windarr's state (`~/.local/state/windarr/state.json`) and
-   config.
-2. **Stop windarr.** Unload the plist, disable the timer or remove the cron line. Then install
-   0.7 (`pipx upgrade windarr`). Don't run `windarr --release` first: the episodes windarr held
-   back are handled in steps 4 and 7.
+1. **Stop windarr.** Unload the plist, disable the timer or remove the cron line. Don't run
+   `windarr --release` first: the episodes windarr held back are handled in steps 4 and 7.
+2. **Back up**, now that nothing changes any more. Make a backup in Sonarr and in Radarr (System >
+   Backup). Copy Seerr's folder (the one with `settings.json`), and windarr's state
+   (`~/.local/state/windarr/state.json`) and config. Then install 0.7 (`pipx upgrade windarr`).
 3. **Create the new instances.** For each user who moves out: a Sonarr and a Radarr with their own
    data folders and ports. In each, add a root folder in the user's space, set the same media
    management settings as the old instance, and add the user's download client entries. Add the
@@ -407,10 +406,16 @@ Rolling back is possible (see the end), so do the steps in this order:
    - windarr's state file is read and updated (`--state FILE` for another one): the user's
      followed and dropped shows, and the episodes windarr was holding back for them, go to their
      part of the state. Those episodes stay unmonitored, and windarr keeps holding them.
+   - Each title is rescanned in the old instance first, so what it knows matches the disk. The
+     user's space has to be mounted.
    - A title is only removed from the old instance once the new one has files for the same
      episodes and the same monitoring. One that doesn't match, or that has a download in the old
      instance's queue, stays where it is and is listed, with what to do about it. Then run the
      same command again: it picks up where it stopped, also after an interruption.
+   - It waits for both apps to scan each title, so a large library takes a while. If the
+     terminal closes, it stops cleanly: run the same command again.
+   - Before its first change to windarr's state it keeps a copy next to it
+     (`state.json.before-split`).
    - It needs a root folder for the user's space and quality profiles with the same names in the
      new instance, and says which are missing before it changes anything. It warns when a profile
      of the same name is set up differently, and when the old instance has import lists that
@@ -429,11 +434,24 @@ Rolling back is possible (see the end), so do the steps in this order:
    that user's servers in Seerr. The user who keeps the old instances gets the old servers' names.
 7. **Move windarr's state.** Run `windarr --migrate-state KEEPER`, where KEEPER is the user who
    keeps the old instances. The state's records of the shared instances go to that user. Until
-   you do, windarr refuses to run.
+   you do, windarr refuses to run. It keeps a copy of the state as it was
+   (`state.json.before-migrate`). If you ran this too early, with a user still to move, put that
+   copy back and go on from step 4.
 8. **Check.** Run `windarr --dry-run` and read what it says.
 9. **Start windarr** again.
 
-To roll back, restore the backups and install 0.6.x again (`pipx install --force 'windarr<0.7'`).
+To roll back:
+
+1. Stop windarr, and stop the new Sonarr and Radarr instances. Left running, they'd download the
+   same titles as the old ones.
+2. Restore the Sonarr and Radarr backups from step 2 in the old instances (System > Backup): the
+   moved titles are back, with their monitoring.
+3. Put back windarr's state and config from step 2. Don't skip the state: the script and
+   `--migrate-state` rewrote it, and 0.6 can't read the parts they moved.
+4. Point Seerr back at its old folder, or restore it.
+5. Install 0.6.x again (`pipx install --force 'windarr<0.7'`) and start windarr.
+
+No file was moved or deleted at any point, so the libraries themselves are as they were.
 
 ## Run it every minute
 
