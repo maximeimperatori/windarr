@@ -1,7 +1,11 @@
 """The SABnzbd adapter (the usenet extras). See clients/__init__.py."""
 
+import json
 import os
+import ssl
 import time
+import urllib.parse
+import urllib.request
 from .. import settings, util
 
 
@@ -84,11 +88,12 @@ class SABnzbd:
         return found
 
     def remove(self, path):
-        """Remove one leftover: an _UNPACK_ folder only folder by folder (util.remove_empty_tree:
-        anything in it now leaves it be), a _FAILED_ one whole. Returns whether it's gone (False:
-        not now); raises OSError when it can't be removed."""
+        """Remove one leftover: an _UNPACK_ folder only while SABnzbd is still idle (asked again
+        right before, so only the moment between the answer and the rmdir remains) and folder by
+        folder (util.remove_empty_tree: anything in it now leaves it be), a _FAILED_ one whole.
+        Returns whether it's gone (False: not now); raises OSError when it can't be removed."""
         if os.path.basename(path).startswith("_UNPACK_"):
-            return util.remove_empty_tree(path)
+            return sab_idle() and util.remove_empty_tree(path)
         return util.remove_whole(path)
 
 
@@ -113,9 +118,10 @@ def sab_misc():
 
 
 def sab_idle():
-    """Is SABnzbd idle: nothing in its queue, nothing being verified, repaired or unpacked? Asked
-    through its API on this machine (address and key from sabnzbd.ini). False when it can't be
-    asked."""
+    """Is SABnzbd idle: nothing in its queue (Direct Unpack works on downloading jobs), nothing
+    being verified, repaired or unpacked? Asked through its API on this machine (address and key
+    from sabnzbd.ini; https when it serves only that, its own certificate accepted). False when it
+    can't be asked, or an answer lacks either count."""
     misc = sab_misc() or {}
     key, port = misc.get("api_key"), misc.get("port")
     if not key or not port:
@@ -123,12 +129,16 @@ def sab_idle():
     host = misc.get("host") or "127.0.0.1"
     host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     host = f"[{host}]" if ":" in host else host
-    base = f"http://{host}:{port}{(misc.get('url_base') or '').rstrip('/')}/api"
+    https = misc.get("enable_https") == "1" and not misc.get("https_port")   # (else plain http on port)
+    base = f"{'https' if https else 'http'}://{host}:{port}{(misc.get('url_base') or '').rstrip('/')}/api"
+    ctx = ssl._create_unverified_context() if https else None
     try:
-        api = util.Api("SABnzbd", base, {})
-        queue = api.get("", mode="queue", output="json", limit=1, apikey=key)["queue"]
-        hist = api.get("", mode="history", output="json", limit=1, apikey=key)["history"]
-        return int(queue.get("noofslots_total") or 0) == 0 and int(hist.get("ppslots") or 0) == 0
+        def ask(mode):
+            q = urllib.parse.urlencode({"mode": mode, "output": "json", "limit": 1, "apikey": key})
+            with urllib.request.urlopen(f"{base}?{q}", timeout=10, context=ctx) as r:
+                return json.load(r)
+        queue, hist = ask("queue")["queue"], ask("history")["history"]
+        return int(queue["noofslots_total"]) == 0 and int(hist["ppslots"]) == 0
     except Exception:
         return False
 

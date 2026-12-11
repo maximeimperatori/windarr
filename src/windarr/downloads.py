@@ -416,8 +416,8 @@ def remove_leftovers(A, st, folders, dry, label):
     each removed by the adapter's remove(path) when it has one (it knows what may only go when
     empty), else whole. One that can't be measured or removed is logged and pushed once
     (st["stuck_leftovers"][label], remembered while it keeps failing the same way) and tried again
-    every run; one the adapter declines (remove() returns False) waits quietly; one gone
-    meanwhile is fine. The client being down skips it all for this run. Returns the bytes freed."""
+    every run (remembered until it's removed or gone); one the adapter declines (remove() returns
+    False) waits quietly; one gone meanwhile is fine. The client being down skips it all for this run. Returns the bytes freed."""
     ad = A.get("usenet")
     if ad is None:
         return 0
@@ -427,9 +427,12 @@ def remove_leftovers(A, st, folders, dry, label):
         util.log(f"{label}: {ad.name} leftovers not checked this run: {e}", dry)
         return 0
     all_stuck = st.setdefault("stuck_leftovers", {})
-    if not isinstance(all_stuck.get(label), dict):
-        all_stuck[label] = {}
-    before, now_stuck = all_stuck[label], {}
+    for k in [k for k, v in all_stuck.items() if k not in settings.USERS or not isinstance(v, dict)]:
+        all_stuck.pop(k)               # (0.5.1's flat entries, users no longer in the config)
+    before = all_stuck.setdefault(label, {})
+    # remembered while the path is there and not removed, whether or not this run tried it (a busy
+    # client, a decline, a folder young again after a failed attempt): pushed once
+    now_stuck = {p: why for p, why in before.items() if os.path.lexists(p)}
     freed = 0
     for p in paths:
         try:
@@ -438,7 +441,6 @@ def remove_leftovers(A, st, folders, dry, label):
                 continue               # (declined: not now)
         except util.Outage as e:
             util.log(f"{label}: {ad.name} leftovers not removed this run: {e}", dry)
-            now_stuck.update({k: v for k, v in before.items() if k not in now_stuck})
             break
         except FileNotFoundError:
             if not os.path.lexists(p):
@@ -449,6 +451,7 @@ def remove_leftovers(A, st, folders, dry, label):
         else:
             util.log(f"{label}: remove {ad.name} leftover {os.path.basename(p)[:80]} ({size / 1e9:.1f} GB)", dry)
             freed += size
+            now_stuck.pop(p, None)
             continue
         msg = f"{label}: can't remove {ad.name} leftover {p} ({why}); it keeps its space until it's removed"
         if dry:

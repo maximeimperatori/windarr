@@ -27,6 +27,7 @@ import json
 import os
 import shutil
 import subprocess
+import urllib.request
 import sys
 import tempfile
 import time
@@ -1590,8 +1591,17 @@ def t_clients(aw, ver):
     os.makedirs(c + "_FAILED_job/x", exist_ok=True)
     open(c + "_FAILED_job/x/a.rar", "w").close()
     sab = aw.SABnzbd()
-    r1, e1, _ = run_quiet(sab.remove, c + "_UNPACK_race")
-    r2, e2, _ = run_quiet(sab.remove, c + "_FAILED_job")
+    saved_idle, aw.sab_idle = aw.sab_idle, (lambda: True)
+    try:
+        r1, e1, _ = run_quiet(sab.remove, c + "_UNPACK_race")
+        r2, e2, _ = run_quiet(sab.remove, c + "_FAILED_job")
+        os.makedirs(c + "_UNPACK_idle2", exist_ok=True)
+        aw.sab_idle = lambda: False    # busy by the time it's removed: it stays
+        r0, e0, _ = run_quiet(sab.remove, c + "_UNPACK_idle2")
+    finally:
+        aw.sab_idle = saved_idle
+    check(ver, "clients: SABnzbd's remove() asks again: busy by then, an empty _UNPACK_ folder stays",
+          e0 is None and r0 is False and os.path.isdir(c + "_UNPACK_idle2"), f"{e0!r} {r0}")
     check(ver, "clients: SABnzbd's remove(): an _UNPACK_ folder with a file stays, a _FAILED_ one goes whole",
           e1 is None and r1 is False and os.path.exists(p + "/part.mkv") and e2 is None and r2 is True
           and not os.path.exists(c + "_FAILED_job"), f"{e1!r} {r1} {e2!r} {r2}")
@@ -1672,6 +1682,60 @@ def t_clients(aw, ver):
     check(ver, "clients: an unreadable _FAILED_ is returned; a folder that can't be removed raises; a link is content",
           e5 is None and found == [os.path.realpath(top + "_FAILED_x")] and isinstance(e6, PermissionError) and st7[1] is True,
           f"{e5!r} found={found} {e6!r} r6={r6} st7={st7}")
+    # fourth review: a stuck leftover stays remembered through a run that doesn't try it (no second
+    # push); a subfolder vanishing mid-walk isn't "unreadable"; sab_idle fails closed
+    sent = []
+    top = os.path.join(WORK, ver, "stuck2") + "/"
+    os.makedirs(top + "stuck", exist_ok=True)
+    aw.notify = lambda title, body, urgent=False: sent.append(title)
+    try:
+        st = {}
+        run_quiet(aw.remove_leftovers, {"usenet": Plug([top + "stuck"])}, st, (top,), False, "alice")
+        run_quiet(aw.remove_leftovers, {"usenet": Plug([])}, st, (top,), False, "alice")   # not offered
+        run_quiet(aw.remove_leftovers, {"usenet": Plug([top + "stuck"])}, st, (top,), False, "alice")
+        os.rmdir(top + "stuck")        # gone: forgotten
+        run_quiet(aw.remove_leftovers, {"usenet": Plug([])}, st, (top,), False, "alice")
+    finally:
+        aw.notify = lambda title, body, urgent=False: None
+    check(ver, "clients: a stuck leftover is pushed once, also when a run in between doesn't offer it; gone, forgotten",
+          len(sent) == 1 and st["stuck_leftovers"]["alice"] == {}, f"sent={sent} st={st}")
+    vt = os.path.join(WORK, ver, "vanish") + "/"
+    os.makedirs(vt + "a/b", exist_ok=True)
+    real_walk = os.walk
+
+    def walk_vanishing(p, *a, **k):
+        for root, dirs, fs in real_walk(p, *a, **k):
+            if root.rstrip("/").endswith("vanish"):
+                shutil.rmtree(vt + "a")      # gone between listing and descending
+            yield root, dirs, fs
+    os.walk = walk_vanishing
+    try:
+        s8, e8, _ = run_quiet(aw.tree_state, vt)
+    finally:
+        os.walk = real_walk
+    saved_misc, saved_open = aw.sab_misc, urllib.request.urlopen
+    answers = {"queue": {"queue": {"noofslots_total": 0}}, "history": {"history": {}}}   # no ppslots
+
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+    aw.sab_misc = lambda: {"api_key": "k", "port": "8080", "host": "0.0.0.0"}
+    urllib.request.urlopen = lambda url, timeout=0, context=None: Resp(json.dumps(
+        answers["queue" if "mode=queue" in url else "history"]).encode())
+    try:
+        i1, e9, _ = run_quiet(aw.sab_idle)
+        answers["history"] = {"history": {"ppslots": 0}}
+        i2, _, _ = run_quiet(aw.sab_idle)
+        answers["history"] = {"history": {"ppslots": 1}}
+        i3, _, _ = run_quiet(aw.sab_idle)
+    finally:
+        aw.sab_misc, urllib.request.urlopen = saved_misc, saved_open
+    check(ver, "clients: a vanished subfolder isn't unreadable; SABnzbd idle only with both counts at 0",
+          e8 is None and s8[0] is not None and e9 is None and (i1, i2, i3) == (False, True, False),
+          f"s8={s8} {e8!r} idle={(i1, i2, i3)} {e9!r}")
     check(ver, "clients: leftovers: the client down skips the cleanup without failing the run; no remove(): whole",
           e3 is None and f3 == 0 and "not checked this run" in out3 and e4 is None, f"{e3!r} {e4!r}\n{out3}")
 

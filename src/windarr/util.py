@@ -318,28 +318,33 @@ def junk(name):
 def tree_state(path, stop_at_content=False):
     """(newest mtime anywhere in `path`, whether it holds content: a file other than macOS's
     metadata files, or a link), without following links. (None, True) when any of it can't be
-    read. stop_at_content: stop walking at the first content (its newest mtime is then partial)."""
+    read (a part vanishing meanwhile isn't that: it's skipped). stop_at_content: stop walking at
+    the first content (its newest mtime is then partial)."""
     try:
-        newest = os.lstat(path).st_mtime
+        top = os.lstat(path)
     except OSError:
         return None, True
-    if not os.path.isdir(path) or os.path.islink(path):
-        return newest, True
-    bad = []
-    content = False
-    for root, dirs, fs in os.walk(path, onerror=bad.append):
-        for n in dirs + fs:
-            p = os.path.join(root, n)
-            try:
-                newest = max(newest, os.lstat(p).st_mtime)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return None, True
-            if (n in fs and not junk(n)) or os.path.islink(p):
-                content = True
-                if stop_at_content:
-                    return newest, True
+    if not stat.S_ISDIR(top.st_mode):
+        return top.st_mtime, True
+    newest, content, bad = top.st_mtime, False, []
+
+    def fail(e):
+        if not isinstance(e, FileNotFoundError):
+            bad.append(e)
+    for root, dirs, fs in os.walk(path, onerror=fail):
+        for names, are_files in ((dirs, False), (fs, True)):
+            for n in names:
+                try:
+                    st = os.lstat(os.path.join(root, n))
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return None, True
+                newest = max(newest, st.st_mtime)
+                if stat.S_ISLNK(st.st_mode) or (are_files and not junk(n)):
+                    content = True
+                    if stop_at_content:
+                        return newest, True
     return (None, True) if bad else (newest, content)
 
 
