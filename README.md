@@ -4,7 +4,12 @@ windarr is a download and import manager for the *arr stack. It sits between See
 Sonarr/Radarr: Seerr says what each user wants, and windarr decides what Sonarr and Radarr may
 download and when, imports what they won't, replaces downloads that go bad, and cleans up after
 them. It's made for a small home media server shared by a few people, each with their own
-requests and their own space: a volume of their own, or a folder with a size cap.
+requests, their own Sonarr and Radarr, and their own space: a volume of their own, or a folder
+with a size cap.
+
+**Coming from 0.6?** Since 0.7 every user needs their own Sonarr and their own Radarr. windarr no
+longer works out who owns what in one shared Sonarr and Radarr. To move over, see
+[Migrating from 0.6](#migrating-from-06). To keep one shared Sonarr and Radarr, stay on 0.6.x.
 
 It learns what's been watched from Jellyfin or Emby, and works with qBittorrent, Transmission and
 SABnzbd out of the box. A plugin system adds other download clients and push services. It runs
@@ -33,9 +38,10 @@ was wanted. Meanwhile seeding copies of watched episodes keep taking up room.
   at all), are removed and blocklisted, and another release is searched for.
 - **Cleanup:** finished torrents once their episodes are watched and deleted (a season pack as
   soon as its first episode goes), failed and empty SABnzbd leftovers, titles that stayed empty
-  in Sonarr/Radarr, and stale entries in Seerr.
-- **Each user's space is kept apart:** titles, tags and downloads follow whose space they're in,
-  and a download landing in the wrong place gets a push.
+  in Sonarr/Radarr, and stale entries in Seerr (only when no other user has the title).
+- **Each user is kept apart:** their own Sonarr and Radarr, their own space. Seerr sends each
+  user's requests to their own instances, and a download or a title landing in the wrong place
+  gets a push. One user's instance being down doesn't stop the others.
 - **Checks and pushes:** every hour it checks the settings it relies on in the other apps, and it
   sends a push (ntfy, or a notifier plugin) only when something needs you.
 - **Plugins** add other download clients and push services.
@@ -44,6 +50,13 @@ The details of each are below.
 
 ## How it works
 
+- **An instance per user.** Every user has their own Sonarr and their own Radarr (one of the two
+  is enough). Whatever is in a user's instances is theirs, and windarr works on each user's
+  instances on their own. A Seerr request belongs to the instance it went to, whoever made it,
+  and one with no destination belongs to its requester. The same title can be in several users'
+  instances, each with its own copy, and each user's window works on theirs. Seerr keeps one entry
+  per title for everybody, so windarr only resets or clears an entry when no other user has the
+  title in their instance or an open request for it.
 - **A window per user.** Every show keeps its next 3 hours of unwatched episodes ready, on disk
   or downloading: 9 episodes of a 20-minute anime, 4 of a 45-minute drama, 3 of an hour-long
   one (`ahead_hours`; `ahead` sets a fixed number of episodes instead). Room goes by viewing time: each show gets
@@ -75,9 +88,9 @@ The details of each are below.
   `whole_season_packs = false` under `[window]`, windarr grabs a pack only if it fits at the
   show's own place in the window, and pushes otherwise. To never grab packs this way, set
   `season_pack_after_days = 0`.
-- **Seerr requests decide what's wanted.** The seasons someone requested are fetched, and new
-  seasons too if they asked for all of them. Shows nobody requested follow Sonarr's own
-  monitoring. Requested movies get space right after every show's next episodes, and are
+- **Seerr requests decide what's wanted.** The seasons requested in a user's Sonarr are fetched,
+  and new seasons too if the request was for all of them. Shows with no request there follow
+  Sonarr's own monitoring. Requested movies get space right after every show's next episodes, and are
   searched once there's room.
 - **Watched means played in Jellyfin or Emby.** windarr never deletes watched episodes itself.
   Something else has to, such as the [Media Cleaner](https://github.com/shemanaev/jellyfin-plugin-media-cleaner)
@@ -128,7 +141,6 @@ The details of each are below.
   - It imports Sonarr's re-grabs that Sonarr won't import by itself, and tells you about Radarr's
     (see [Download clients](#download-clients)).
   - It removes titles that stayed empty for a week from Sonarr/Radarr, and clears them in Seerr.
-  - It keeps each title's tag in line with whose space the title is in.
   - With `follow_new_seasons = true` under `[seerr]`, new seasons keep coming the way Sonarr's
     "monitor new seasons" would have them. When a Seerr request covered every season out at the
     time, it monitors the seasons already announced then, which Seerr leaves unmonitored. And
@@ -136,13 +148,20 @@ The details of each are below.
     season out and watched everything aired in their seasons), they follow it: every later
     season counts as requested, including ones not announced yet. Following stops if they drop
     the show.
-  - When someone requests a title that's in another user's library and has nothing on disk,
-    it moves the title to them.
-  - Also for titles in no user's space: it searches new Seerr TV requests (Seerr's own search is
-    off), switches off Sonarr seasons whose episodes are all unmonitored with nothing on disk
-    once they're done (so Seerr stops showing them as processing), and clears Seerr's entries
-    for titles with nothing on disk that Seerr shows as deleted, or as processing with nothing
-    monitored.
+  - It searches new Seerr TV requests for shows tagged `no-window` (Seerr's own search is off).
+  - It switches off Sonarr seasons whose episodes are all unmonitored with nothing on disk once
+    they're done (so Seerr stops showing them as processing), and resets or clears Seerr's
+    entries for titles with nothing on disk that Seerr shows as deleted, or as processing with
+    nothing monitored. It never touches an entry another user has a share in.
+  - A failed Seerr request with no destination (Seerr has no default server, so it had nowhere to
+    go) is sent to its requester's own instance. It gets that instance's default quality profile
+    and root folder, because Seerr's override rules only run when a request is made.
+- **Requests in the wrong place.** If a user who isn't a Seerr admin makes a request that ended up
+  in another user's instance, they can't watch it there: you get a push. A title stored outside
+  its user's space is left alone, and you get a push too.
+- **One instance down.** If one user's Sonarr or Radarr can't be reached or answers with an
+  error, that user is skipped for the run and the others go on. An instance unreachable for 15
+  minutes gets a push, once, even while another error or a setup problem is open.
 - **Checks and pushes.** Every hour it checks the settings it relies on in the other apps (see
   [Settings windarr checks](#settings-windarr-checks)). While one is wrong, it changes nothing,
   and it sends a push about each problem once (see [Pushes](#pushes)).
@@ -164,11 +183,16 @@ The full rules are described at the top of [`src/windarr/cli.py`](https://gitlab
 ## What you need
 
 - **macOS or Linux, with Python 3.11 or newer.** windarr uses only the standard library.
-- **Sonarr v4, Radarr v5, or both.** The TV parts need Sonarr and the movie parts need Radarr.
-- **[Seerr](https://github.com/seerr-team/seerr)** (or Jellyseerr), with a default server for
-  Sonarr, Radarr or both. windarr reads their addresses and API keys, and the media server's API
-  key, from Seerr's `settings.json`. So the machine running windarr must be able to read that
-  file, and reach Sonarr and Radarr at the addresses Seerr has for them.
+- **One Sonarr (v4) and one Radarr (v5) for each user**, as separate instances with their own data
+  folder and port. A user may have only one of the two.
+- **[Seerr](https://github.com/seerr-team/seerr)**, with every user's Sonarr and Radarr added as
+  servers. With one user, stock Seerr (or Jellyseerr) is enough, with one default server per app.
+  With several users, Seerr has to send each user's requests to their own instances, which stock
+  Seerr can't do. The [SeerrNG](https://github.com/snapetech-org/seerrng) fork can, with "request
+  destinations". windarr reads the
+  servers' addresses and API keys, and the media server's API key, from Seerr's `settings.json`.
+  So the machine running windarr must be able to read that file, and reach every Sonarr and Radarr
+  at the addresses Seerr has for them.
 - **Jellyfin or Emby**, with one account per user.
 - **Something that deletes watched files**, such as Media Cleaner for Jellyfin.
 - **Any download client** Sonarr/Radarr support. qBittorrent, Transmission and SABnzbd get extras (see
@@ -199,39 +223,80 @@ The source is on [GitLab](https://gitlab.com/mimperatori/windarr), with a mirror
 windarr only steers Sonarr and Radarr. Each user's downloads still have to land in that user's
 space, which is set up in the apps themselves:
 
-1. **Spaces.** Each user gets a volume or folder, with a library folder in it (as a
-   Sonarr/Radarr root folder) and one or more download folders.
-2. **Tags.** In Sonarr and Radarr, create a tag named after each user. A user's titles are the
-   ones that carry their tag and are stored in their space.
-3. **Download clients.** Give each user a download client, or a category in a shared one, that
-   saves to their download folders and carries their tag in Sonarr/Radarr. A user without
-   download clients of their own uses the untagged ones.
-4. **Seerr.** Add override rules that give each user's requests their root folder, quality
-   profile and tag. Admins skip override rules, so give each person a normal (non-admin) Seerr
-   account. Turn off "Enable Automatic Search" for Sonarr in Seerr, because windarr does the
-   searching. For Radarr it's your choice. With it off, windarr searches for a requested movie
-   once there's room for it after every show's next episodes, usually within minutes. With it
-   on, Radarr grabs the movie right away, and windarr makes room around the download. It never
-   cancels one, so a big movie on a nearly full volume can leave too little space.
+1. **Spaces.** Each user gets a volume or folder, with a library folder in it and one or more
+   download folders.
+2. **An instance for each user.** Run one Sonarr and one Radarr for each user (a user may have
+   only one of the two), each with its own data folder and its own port. In each:
+   - add a root folder in that user's space;
+   - turn on the media management settings listed below, the same on every instance;
+   - add the user's download client: an entry that saves to their download folders (see
+     [Download clients](#download-clients)). Every enabled download client of a user's instance
+     counts as theirs;
+   - add the instance to Prowlarr, so it gets your indexers.
+
+   More instances mean more indexer queries: the load grows with the number of instances.
+3. **Seerr.** In Settings > Services, add each instance as a server. For every Sonarr server,
+   turn "Enable Automatic Search" off, because windarr does the searching. For Radarr it's your
+   choice. With it off, windarr searches for a requested movie once there's room for it after
+   every show's next episodes, usually within minutes. With it on, Radarr grabs the movie right
+   away, and windarr makes room around the download. It never cancels one, so a big movie on a
+   nearly full volume can leave too little space.
+
+   Each user's Seerr account must be their Jellyfin user: have each person sign in to Seerr once
+   with their Jellyfin account, so Seerr shows availability per user. A local Seerr account
+   doesn't work.
+4. **Request destinations (with several users).** Seerr has to send each user's requests to their
+   own instances. This needs SeerrNG. In it:
+   - Settings > Services: no server is the default (turn "Default Server" off on every one).
+   - Give each user's servers a "Request Button Label", such as the user's name.
+   - For each user who isn't an admin, open Users > their name > Settings > Permissions >
+     Request destinations, and allow exactly their own servers.
+   - Don't give a non-admin user "Manage Requests" or "Advanced Requests". Their request form
+     then ignores destinations and picks the first server.
+   - Put the admin's servers first in Seerr's list (Settings > Services lists them in the order
+     they were added). An admin's request form preselects the first server.
+
+   With one user, skip this step: Seerr's one default server per app is theirs, and `sonarr` and
+   `radarr` can be left out of the config.
 5. **Deleting watched files.** Set up Media Cleaner (or similar) to delete what each user has
    watched in their space.
 6. **The settings below.** Turn on what the list below asks for. Some are off by default:
    "Unmonitor Deleted Episodes/Movies" in Sonarr and Radarr, and "Use Category paths in Manual
-   Mode" in qBittorrent. Each user's Seerr account must be their Jellyfin user (signed in with
-   Jellyfin), not a local Seerr account.
+   Mode" in qBittorrent.
+
+**Known limits for now:**
+- With SeerrNG, a show season that one user already has can't be requested by another user yet.
+  Movies can.
+- With two Seerr admins among the users, the second admin has to pick their destination by hand
+  when they request something. windarr pushes nothing if they don't.
 
 ### Settings windarr checks
 
 windarr checks these settings every hour, and on every run while one is wrong. While one is
-wrong, it changes nothing:
+wrong, it changes nothing. The Seerr servers each user's `sonarr` and `radarr` name are checked on
+every run.
 
-- In Sonarr/Radarr: "Use Hardlinks instead of Copy", "Unmonitor Deleted Episodes/Movies" and
-  "Completed Download Handling" are on.
-- For each user: a tag named after them in Sonarr or Radarr. In each app that has their tag, a
-  root folder in their space, and an enabled download client tagged for them (or an untagged one).
-- In Seerr: a default (non-4K) server for Sonarr and/or Radarr (checked on every run), "Enable
-  Automatic Search" off for Sonarr, and each user's `seerr_id` is the Seerr account of their
-  Jellyfin user.
+- In each user's own Sonarr and Radarr, each one they have:
+  - "Use Hardlinks instead of Copy" is on.
+  - "Unmonitor Deleted Episodes" (Sonarr) or "Unmonitor Deleted Movies" (Radarr) is on.
+  - "Completed Download Handling" is on.
+  - There is a root folder in their space.
+  - There is at least one enabled download client.
+- In Seerr, for the config:
+  - Seerr has at least one Sonarr or Radarr server.
+  - Each `sonarr` and `radarr` in the config names exactly one server in Seerr.
+  - No server belongs to two users.
+  - With one user and no `sonarr` or `radarr` named: Seerr has a default (non-4K) server for the
+    app.
+  - "Enable Automatic Search" is off for each user's Sonarr server.
+  - Each user's `seerr_id` is the Seerr account of their Jellyfin user.
+- In Seerr, with several users:
+  - No non-4K server is the default.
+  - Seerr has request destinations (SeerrNG), not stock Seerr.
+  - Each user who isn't an admin has exactly their own servers as request destinations.
+  - A user who isn't an admin has neither "Manage Requests" nor "Advanced Requests".
+  - Each user's server has a Request Button Label.
+  - The first non-4K server in Seerr's list for each app is an admin's.
 - For qBittorrent: it accepts windarr's login, "Use Category paths in Manual Mode" (or
   Automatic Torrent Management) is on, and each category's folders, unfinished ones too, are in
   its user's download folders.
@@ -243,7 +308,8 @@ wrong, it changes nothing:
 
 Separately, windarr sends a push once about each queued download that isn't in its user's
 download folders, since it counts against the wrong space and may be copied instead of
-hardlinked. That one doesn't stop it.
+hardlinked. That one doesn't stop it. The same goes for a title stored outside its user's
+space: it's left alone and pushed once.
 
 ## Configure
 
@@ -259,13 +325,17 @@ Only the users and Seerr's `settings.json` are required, plus `[seerr] url` and 
 when Seerr or Jellyfin isn't on this machine at its default port:
 
 ```toml
-[users.alice]                      # named after alice's Sonarr/Radarr tag
+[users.alice]                      # a short name: lowercase letters, digits and -
+sonarr = "Sonarr Alice"            # her Sonarr and Radarr: the name (or id) of the server in Seerr
+radarr = "Radarr Alice"            # (Settings > Services)
 volume = "/Volumes/Alice/"         # a volume of her own (its mount point)
 downloads = "/Volumes/Alice/Downloads/"
 jellyfin_user = "alice"
 seerr_id = 2
 
 [users.bob]
+sonarr = "Sonarr Bob"
+radarr = "Radarr Bob"
 folder = "/srv/media/bob/"         # or a folder, here with a 500 GB cap
 cap_gb = 500
 downloads = "/srv/media/bob/downloads/"
@@ -276,6 +346,13 @@ seerr_id = 3
 settings = "~/.config/seerr/settings.json"
 ```
 
+- `sonarr` and `radarr` name the user's server entry in Seerr's settings, by its name or its id.
+  Leave them out only when there is one user and Seerr has one default server per app. With
+  several users, each user needs at least one of the two. A user with no `radarr` has no movies,
+  one with no `sonarr` has no shows. Two users can't have the same server.
+- A config for several users that names no servers (a 0.6 config) is refused, with a message that
+  points to [Migrating from 0.6](#migrating-from-06).
+- Tags in Sonarr and Radarr no longer say who owns a title. The `no-window` tag stays.
 - Write paths exactly as Sonarr, Radarr and your download clients report them, letter case
   included. windarr compares them as written.
 - windarr reads the files at those paths too, and has no path mapping. If Sonarr, Radarr or a
@@ -290,6 +367,64 @@ settings = "~/.config/seerr/settings.json"
   (`chmod 600`).
 
 Then run `windarr --dry-run` and read what it would do.
+
+## Migrating from 0.6
+
+Up to 0.6, several users shared one Sonarr and one Radarr, and windarr worked out who owned what
+from tags, root folders and Seerr requests. In 0.7 each user has their own instances. This moves
+the users who share the old instances to new ones of their own. One user keeps the old instances.
+Rolling back is possible (see the end), so do the steps in this order:
+
+1. **Back up.** Make a backup in Sonarr and in Radarr (System > Backup). Copy Seerr's folder
+   (the one with `settings.json`), and windarr's state (`~/.local/state/windarr/state.json`) and
+   config.
+2. **Stop windarr.** Unload the plist, disable the timer or remove the cron line. Then install
+   0.7 (`pipx upgrade windarr`). Don't run `windarr --release` first: the episodes windarr held
+   back are handled in steps 4 and 7.
+3. **Create the new instances.** For each user who moves out: a Sonarr and a Radarr with their own
+   data folders and ports. In each, add a root folder in the user's space, set the same media
+   management settings as the old instance, and add the user's download client entries. Add the
+   new instances to Prowlarr.
+4. **Move the titles.** For each user who moves out, run
+   [`examples/split-shared-instance.py`](https://gitlab.com/mimperatori/windarr/-/blob/main/examples/split-shared-instance.py):
+
+   ```
+   python3 examples/split-shared-instance.py alice \
+       --old-sonarr ~/.config/Sonarr --new-sonarr ~/.config/Sonarr-alice \
+       --old-radarr ~/.config/Radarr --new-radarr ~/.config/Radarr-alice
+   ```
+
+   Run it first without `--apply`. That is a dry run: it prints the plan and changes nothing.
+   Read it, then run it again with `--apply`.
+   - It moves that user's titles to their new instance through the apps' APIs, at the paths
+     where they already are. No file moves on disk, and it never deletes a file.
+   - Each folder is an instance's data folder: its `config.xml` gives the port and API key. The
+     instances must be running on this machine.
+   - The user's titles are the ones stored in their space, which it reads from windarr's config
+     (`--config FILE` for another file, `--volume PATH` instead). windarr's state file is read
+     and updated too (`--state FILE` for another one): the user's followed and dropped shows go
+     with them, and episodes windarr had held back are monitored again.
+   - A title is only removed from the old instance once the new one shows the same files and
+     the same monitoring. One that doesn't match, or that has a download in the old instance's
+     queue, stays where it is and is listed. Fix what it says, or wait for the download, and run
+     the same command again: it picks up where it stopped.
+   - It needs a root folder for the user's space and quality profiles with the same names in the
+     new instance, and says which are missing before it changes anything.
+5. **Set up Seerr.** If you're on stock Seerr, switch to SeerrNG first: install it and bring your
+   Seerr data over with its migration tool (see SeerrNG's own docs), keeping the old Seerr folder
+   as it is. Then set it up as in [Set up the other apps](#set-up-the-other-apps): add the new
+   instances as servers, no default server, a Request Button Label on each user's servers, each
+   user's request destinations, and the admin's servers first. Then run Seerr's "Sonarr Scan" and
+   "Radarr Scan" jobs (Settings > Jobs & Cache), so Seerr learns where each title is now.
+6. **Update windarr's config.** Add `sonarr` and `radarr` to every `[users.NAME]`: the names of
+   that user's servers in Seerr. The user who keeps the old instances gets the old servers' names.
+7. **Move windarr's state.** Run `windarr --migrate-state KEEPER`, where KEEPER is the user who
+   keeps the old instances. The state's records of the shared instances go to that user. Until
+   you do, windarr refuses to run.
+8. **Check.** Run `windarr --dry-run` and read what it says.
+9. **Start windarr** again.
+
+To roll back, restore the backups and install 0.6.x again (`pipx install --force 'windarr<0.7'`).
 
 ## Run it every minute
 
@@ -346,14 +481,22 @@ windarr -v               a normal run that also prints the windows, when it plan
 windarr --release        monitor everything it held back again, and forget it
 windarr --undrop TITLE   stop treating a show as dropped
 windarr --config FILE    another config file (or set $WINDARR_CONFIG)
+windarr --migrate-state USER           once, coming from 0.6: the state's records of the shared
+                                       instances go to USER, who keeps them
+windarr --migrate-state NEW --from OLD   a renamed user: OLD's records go to NEW
+windarr --forget-user OLD              a removed user: drop their records
 ```
 
 - A run only plans the windows when something changed, or every 30 minutes, so `-v` usually
   prints nothing while the job runs every minute. `--dry-run` always shows them.
 - Tag a series or movie `no-window` in Sonarr/Radarr to keep it out of its user's window:
-  windarr doesn't monitor, unmonitor, search or delete its episodes. It still keeps its tag in
-  line with its space, may move it to someone who requests it, removes it once it has stayed
-  empty for a week, and searches new Seerr requests for it.
+  windarr doesn't monitor, unmonitor, search or delete its episodes. It still removes it once it
+  has stayed empty for a week, and searches new Seerr requests for it.
+- Renaming or removing a user in the config leaves their records in the state, and windarr stops
+  with a push until you say which it was. For a rename, run `windarr --migrate-state NEW --from
+  OLD` (the new name must be in the config, the old one not). For a removal, run `windarr
+  --release` before taking them out of the config, then `windarr --forget-user OLD` afterwards.
+  A dry run goes on and only warns.
 - To stop using windarr, stop the job first (unload the plist, disable the timer or remove the
   cron line), then run `windarr --release`. Sonarr then downloads everything that's monitored
   again. Shows windarr treats as dropped and seasons nobody requested stay unmonitored
@@ -371,9 +514,14 @@ windarr pushes only when something needs a look, and each problem once:
 
 - a setting it relies on is wrong (see [Settings windarr checks](#settings-windarr-checks)), or
   the config has a problem
-- an app has been unreachable for 15 minutes, or a run failed with an error
+- an app, or one user's Sonarr or Radarr, has been unreachable for 15 minutes (also while another
+  error or a setup problem is open), or a run failed with an error
 - a download that won't be imported, or one that isn't in its user's download folders
-- a request for a title that's in someone else's library
+- a request by a user who isn't a Seerr admin that ended up in another user's instance
+- a failed request with no destination that windarr couldn't send to its requester's own
+  instance
+- a title stored outside its user's space (it's left alone)
+- state left over from a user who is no longer in the config
 - episodes that can't be found, with no usable season pack, or none that fits in the user's
   space
 - a whole season that has waited 14 days for its season pack
@@ -491,8 +639,8 @@ The code is in [`src/windarr/`](https://gitlab.com/mimperatori/windarr/-/blob/ma
 | --- | --- |
 | `cli.py` | the command line, and a run from start to finish |
 | `settings.py` | the config file and the constants |
-| `apps.py` | connecting to Sonarr, Radarr, Seerr and Jellyfin, and what a run reads from them |
-| `titles.py` | Seerr requests and seasons, shared titles, pruning empty titles |
+| `apps.py` | connecting to every user's Sonarr and Radarr, Seerr and Jellyfin, and what a run reads from them |
+| `titles.py` | Seerr requests and seasons, routing requests, pruning empty titles |
 | `window.py` | the windows: each user's next episodes, dropped shows, season packs, the report |
 | `downloads.py` | queues and history, cleanup, re-grabs, imports refused for free space, fakes and stalls |
 | `checks.py` | the hourly setup check |

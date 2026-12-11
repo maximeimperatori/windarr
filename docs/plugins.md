@@ -23,6 +23,7 @@ notes:
 | 0.3.0 | added `check_client()`, in place of `check()`; the `labels` torrent key |
 | 0.5.2 | added `remove(path)` for usenet adapters |
 | 0.6.0 | the client's error answers are `windarr.util.ApiError`; any other exception, a plain `RuntimeError` included, is a bug |
+| 0.7.0 | `check()` / `check_client()` is called once per download client entry in each user's own Sonarr and Radarr (every user has their own now); the `app` in `check_client()`'s `client` is `"Sonarr (alice)"` when there are several users; `windarr.util.ApiError` takes optional `app=` and `status=` keyword arguments |
 
 Only what this page describes is part of the interface: the methods and attributes below, and
 from windarr itself `windarr.util.Outage`, `windarr.util.ApiError` and `windarr.util.client_at`.
@@ -80,9 +81,11 @@ downloads comes from their queues. An adapter adds the extras only the client ca
 
 1. **Every run** (every minute), windarr builds every available adapter with `create()`, in use
    or not. So `create()` must not contact the client.
-2. **The setup check** (every hour) calls `begin_check()`, then `covers()` for each download
-   client entry in Sonarr and Radarr, and `check()` (or `check_client()`) for each user's entry
-   that this adapter covers.
+2. **The setup check** (every hour) calls `begin_check()` once. Then, for each user, it goes
+   through the enabled download client entries in that user's own Sonarr and Radarr (every user
+   has their own): `covers()` for each, and `check()` (or `check_client()`) for each entry this
+   adapter covers. So a client that several users' instances have entries for is checked once per
+   entry, with that user's `label`.
 3. **One adapter per kind is used:** the first (built-ins first) that covers a client Sonarr or
    Radarr use, as the last setup check found. Only that adapter's extras are called: for a
    torrent adapter `torrents()`, `files()`, `delete()` and `resume()`, and for a usenet one
@@ -93,9 +96,17 @@ downloads comes from their queues. An adapter adds the extras only the client ca
 
 - **The client can't be reached:** raise `windarr.util.Outage("...")`. windarr then goes on
   without that adapter's extras for the run, or skips a user whose space it can't measure without
-  them. A long outage gets its own push.
+  them. A long outage gets its own push. Raised from a setup check, it leaves that one user's
+  setup unchecked for the run (their last result stands); the other users are checked.
 - **The client answers with an error:** raise `windarr.util.ApiError("...")`. windarr skips that
-  action for the run, logs it, and tries again later.
+  action for the run, logs it, and tries again later. Raised from a setup check, it's handled like
+  an outage: that user is left unchecked for the run.
+- **Telling errors apart:** `ApiError` takes two optional keyword arguments, `app` (which app or
+  client answered, such as `"Deluge"`) and `status` (its HTTP status, an int). windarr uses them to
+  tell one app's error answer from another's when a failed run is pushed only once: an error is
+  named by where it happened in windarr and, when given, by its `app` and `status`, so another
+  app's (or another user's instance's) error is another push. Any 5xx status counts as the same
+  one. An adapter may leave both out: `ApiError("message")` still works.
 - **Anything else that raises** is a bug: the run stops and you get a push. Return empty
   results rather than raising for "nothing there".
 
@@ -110,8 +121,9 @@ downloads comes from their queues. An adapter adds the extras only the client ca
 | `covers(client)` | whether Sonarr/Radarr's download client record `client` is the client this adapter talks to. `windarr.util.client_at(url, client)` compares host, port and path the way the built-ins do. A second instance elsewhere isn't covered: the adapter can't see its downloads. |
 | `check(label, cfg, cat, problems)` | the setup check for one user. See below. |
 
-**The setup check.** `check(label, cfg, cat, problems)` runs for each user (`label`, such as
-`"alice"`) whose download client entry this adapter covers. `cat` is that entry's category (the
+**The setup check.** `check(label, cfg, cat, problems)` runs for each download client entry this
+adapter covers in a user's own Sonarr or Radarr (`label`, such as `"alice"`, is that user's name),
+so up to twice per user and client. `cat` is that entry's category (the
 `tvCategory` or `movieCategory` setting, `""` when it has none). `cfg` is the user's settings: a
 dict with `volume` (their space) and `downloads` (a tuple of their download folders), among
 others. Check that the client saves that category's downloads into one of `cfg["downloads"]`,
@@ -134,7 +146,7 @@ when an adapter has it. `client` is a dict:
 | `directory` | the entry's Directory setting, `""` when it has none |
 | `fields` | all the entry's settings, as a dict |
 | `name` | the entry's name in Sonarr/Radarr |
-| `app` | `"Sonarr"` or `"Radarr"` |
+| `app` | `"Sonarr"` or `"Radarr"`; with several users, with the user's name: `"Sonarr (alice)"` |
 
 ### Torrent adapters (`kind = "torrent"`)
 
@@ -152,13 +164,13 @@ when an adapter has it. `client` is a dict:
 | --- | --- | --- |
 | `hash` | str | the info hash (any case: windarr compares hashes case-insensitively) |
 | `name` | str | the torrent's name |
-| `category` | str | its category or label, `""` for none. A torrent in the category of one of Sonarr's or Radarr's download clients is theirs. |
+| `category` | str | its category or label, `""` for none. A torrent in the category of a download client of any user's Sonarr or Radarr is theirs. |
 | `labels` | list of str | optional: every label, for clients that allow several (any one can match) |
 | `state` | str | one of the states below |
 | `progress` | float | 0 to 1, where 1 is finished. 0 for a magnet still fetching its file list. |
 | `size` | int | bytes of the files being downloaded |
 | `amount_left` | int | bytes still to download |
-| `save_path` | str | the folder the torrent is saved in. A torrent saved in the Directory of one of Sonarr's or Radarr's download clients is theirs too, so report the real folder. |
+| `save_path` | str | the folder the torrent is saved in. A torrent saved in the Directory of a download client of any user's Sonarr or Radarr is theirs too, so report the real folder. |
 | `content_path` | str | its file, or its top folder for several files, where the finished data is |
 | `download_path` | str | the folder unfinished data is in when the client uses a separate one, else `""` |
 | `added_on` | int | when it was added (Unix time) |
