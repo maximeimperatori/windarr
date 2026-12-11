@@ -7106,6 +7106,118 @@ def t_split(aw, ver):
           err is None and rc == 1 and held and "101" in (held[0].state["st"].get("following") or {})
           and not held[0].state["st"].get("users"), f"{held and held[0].state}\n{out}")
 
+    # the wrong old instance: the pair swapped (the "old" one is the new, empty one) is refused, dry
+    # run or not; an old instance with no titles at all is refused
+    rec2 = {"following": {"101": {"user": "chess", "title": "A"}}}
+    for apply in (False, True):
+        f = instances()
+        sw = {"old-sonarr": f["new-sonarr"], "new-sonarr": f["old-sonarr"], "old-radarr": f["new-radarr"],
+              "new-radarr": f["old-radarr"]}
+        rc, err, out, after, _ = run(sw, state=rec2, apply=apply)
+        check(ver, f"split: the old and new pair swapped is refused ({'--apply' if apply else 'dry run'})",
+              err is None and rc == 2 and "the old Sonarr has no series: is --old-sonarr the shared one?" in out
+              and after == rec2 and not any(changes(x) for x in f.values()), f"rc={rc}\n{out}")
+    f = instances()
+    f["old-radarr"].items.clear()
+    rc, err, out, _, _ = run(f)
+    check(ver, "split: an old instance with no titles at all is refused (a Radarr too)",
+          err is None and rc == 2 and "the old Radarr has no movies: is --old-radarr the shared one?" in out
+          and not any(changes(x) for x in f.values()), f"rc={rc}\n{out}")
+    # none of the user's series found in the old Sonarr, and a record of theirs for a series it doesn't
+    # have: not done, both readings said; with --leave-records, a note
+    gone_rec = {"following": {"4242": {"user": "chess", "after": 2, "title": "Gone Show"}}}
+    for leave in (False, True):
+        f = instances()
+        rc, err, out, after, _ = run(f, "--volume", "/Volumes/Other", *(["--leave-records"] if leave else []),
+                                     state=gone_rec)
+        ok = (rc == 1 and "the old Sonarr has none of chess's series" in out and "Gone Show" in out
+              and "isn't the shared Sonarr" in out and "run again with --leave-records" in out
+              and "\ndone:" not in out) if not leave else \
+            (rc == 0 and "Gone Show is for a series the old Sonarr doesn't have" in out and "\ndone:" in out)
+        check(ver, f"split: no series of the user's found, and a record of a gone series: "
+                   f"{'a note with --leave-records' if leave else 'not done'}", err is None and ok, f"rc={rc}\n{out}")
+
+    # the space spelled with other letter case than the instance's paths: refused, naming its spelling
+    f = instances()
+    rc, err, out, _, _ = run(f, "--volume", "/Volumes/chess")
+    check(ver, "split: --volume differing from the instance's paths only in letter case is refused",
+          err is None and rc == 2 and "/Volumes/Chess/Series/A" in out and "give --volume as Sonarr has it" in out
+          and not any(changes(x) for x in f.values()), f"rc={rc}\n{out}")
+
+    # ... but with titles under the exact spelling too, the other-case one is another user's volume (a
+    # case-sensitive disk): not refused, only this user's titles planned
+    f = instances()
+    f["old-sonarr"].add({"title": "E", "tvdbId": 502, "path": "/Volumes/chess/Series/E", "qualityProfileId": 2,
+                         "tags": [], "monitored": True, "seasons": [{"seasonNumber": 1, "monitored": True}],
+                         "_mon": set()}, scanned=True)
+    f["new-sonarr"].roots.append("/Volumes/chess/Series")
+    rc, err, out, _, _ = run(f, "--volume", "/Volumes/chess", radarr=False, apply=False)
+    check(ver, "split: volumes differing only in letter case, both with titles: only the exact spelling's are planned",
+          err is None and rc == 0 and "series E (/Volumes/chess/Series/E)" in out and "series A" not in out
+          and "series D" not in out and "refused" not in out and not any(changes(x) for x in f.values()),
+          f"rc={rc}\n{out}")
+
+    # a stop right after step 7's put names the title, and says its copy may be MONITORED
+    f = instances()
+    orig_new = f["new-sonarr"].handle
+
+    def stop_after_put(m, p, params, b):
+        r = orig_new(m, p, params, b)
+        if m == "PUT" and p.startswith("/series/") and (b or {}).get("monitored"):
+            raise sp.Stopped("SIGTERM")
+        return r
+    f["new-sonarr"].handle = stop_after_put
+    rc, err, out, _, spath = run(f, radarr=False, state={})
+    f["new-sonarr"].handle = orig_new
+    check(ver, "split: a stop right after step 7's put names the title and says its copy may be MONITORED",
+          err is None and rc == 1 and "series A was being moved" in out and "MONITORED" in out
+          and "run this again now" in out, f"rc={rc}\n{out}")
+    # ... rerun with something of it in the old queue now: refused, its copy put back to unmonitored
+    f["old-sonarr"].queue.append({"seriesId": 101, "title": "A.S02E01"})
+    na = tid(f["new-sonarr"], "A")
+    before = len(changes(f["new-sonarr"]))
+    rc, err, out, _, _ = run(f, radarr=False, spath=spath, apply=False)
+    check(ver, "split: a dry run doesn't touch the copy of a title refused for the old queue",
+          err is None and f["new-sonarr"].items[na]["monitored"] is True
+          and len(changes(f["new-sonarr"])) == before, out)
+    rc, err, out, _, _ = run(f, radarr=False, spath=spath)
+    check(ver, "split: a title refused for the old queue gets its copy's flag put back to unmonitored, and says so",
+          err is None and rc == 1 and f["new-sonarr"].items[na]["monitored"] is False
+          and "its copy in the new Sonarr is unmonitored again" in out, f"rc={rc}\n{out}")
+    # an instance that stops answering at step 7 after the put took effect: the flag is put back when
+    # the new instance still answers, and the stop says so
+    f = instances()
+    orig_new = f["new-sonarr"].handle
+    lost = []
+
+    def lost_answer(m, p, params, b):
+        r = orig_new(m, p, params, b)
+        if m == "PUT" and p.startswith("/series/") and (b or {}).get("monitored") and not lost:
+            lost.append(1)
+            raise sp.Unreachable("new Sonarr doesn't answer: timed out")
+        return r
+    f["new-sonarr"].handle = lost_answer
+    rc, err, out, _, _ = run(f, radarr=False, state={})
+    na = tid(f["new-sonarr"], "A")
+    check(ver, "split: no answer to step 7's put that took effect: the copy's flag is put back, and the stop says so",
+          err is None and rc == 1 and f["new-sonarr"].items[na]["monitored"] is False
+          and "series A was being moved: its copy in the new one is unmonitored again" in out, f"rc={rc}\n{out}")
+
+    # step 3's two situations: an episode one of them doesn't know (an old episode list out of date:
+    # Refresh & Scan), and a file under another episode in the two (Manage Episodes)
+    f = instances(new_catalog={**catalog, 500: [k for k in catalog[500] if k != (1, 2)]})
+    rc, err, out, _, _ = run(f, radarr=False)
+    stale = (rc == 1 and "S01E02 (the old one only)" in out and "Refresh & Scan it in the old Sonarr" in out
+             and "sits under another episode" not in out and "on disk under another episode" not in out)
+    f = instances()
+    f["old-sonarr"].remap["/Volumes/Chess/Series/A"] = {(1, 2): (1, 3)}   # (linked by hand to S01E03 there)
+    rc2, err2, out2, _, _ = run(f, radarr=False)
+    linked = (rc2 == 1 and "S01E02 (the new one only)" in out2 and "S01E03 (the old one only)" in out2
+              and "in the new Sonarr, set that file's episode as the old one has it (the series' page, Manage "
+                  "Episodes)" in out2 and "Refresh & Scan" not in out2)
+    check(ver, "split: step 3 says Refresh & Scan for an episode one doesn't know, Manage Episodes for a file linked "
+               "elsewhere", err is None and err2 is None and stale and linked, f"{out}\n{out2}")
+
     # windarr's records of the user's series still at the state's top level, by what the old Sonarr
     # says of each: in this run (its own line), gone from the old Sonarr (a note), there but outside the
     # space (left, unless --leave-records), no Sonarr given (left)

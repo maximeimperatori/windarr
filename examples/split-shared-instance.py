@@ -7,29 +7,33 @@ from the old instance to their new, empty one, through the apps' APIs. No file m
 new instance is told about each title at the path where it already is, and finds its files there.
 
   python3 examples/split-shared-instance.py USER
-      --old-sonarr DIR --new-sonarr DIR    each instance's data folder; its config.xml gives the port,
-      --old-radarr DIR --new-radarr DIR    URL base and API key (the app runs on this machine)
-      [--config ~/.config/windarr/config.toml]       [users.USER] volume: titles stored under it are USER's
-      [--volume PATH]                                 instead of reading it from the config
-      [--state ~/.local/state/windarr/state.json]    windarr's state (0.6's, not migrated yet)
-      [--apply]                                       without it: a dry run that only reads, and prints the plan
-      [--leave-records]                               leave behind USER's records of series outside their space
-      [--timeout SECONDS]                             how long to wait for one title's scan (default 600)
+      --old-sonarr DIR --new-sonarr DIR   each instance's data folder; its config.xml gives the
+      --old-radarr DIR --new-radarr DIR   port, URL base and API key (the app runs on this machine)
+      [--config FILE]       windarr's config (~/.config/windarr/config.toml): [users.USER]'s volume
+                            or folder; titles stored under it are USER's
+      [--volume PATH]       USER's volume or folder, instead of reading it from the config
+      [--state FILE]        windarr's state (~/.local/state/windarr/state.json; 0.6's, not migrated)
+      [--apply]             without it: a dry run that only reads, and prints the plan
+      [--leave-records]     leave behind USER's records of series it doesn't find in their space
+      [--timeout SECONDS]   how long to wait for one title's scan (default 600)
 
 Either pair (Sonarr or Radarr) may be left out.
 
-First, checks that change nothing if one fails: USER's volume or folder is there and isn't empty
-(is its drive mounted?), and a volume from the config is a mount point; every instance answers; old and new are two instances of the same app;
-windarr isn't running (it takes windarr's lock, <state>.lock, and holds it to the end); the state
-file is there and is windarr 0.6's, not migrated yet (windarr --migrate-state drops the records
-this needs: restore the newest state.json.before-migrate* it saved that isn't migrated); every title sits under one of the new
-instance's root folders, and its quality profile (and Sonarr v3 language profile) exists there by
-name. Warnings, which don't stop it: the old instance has import lists (or, Radarr, monitored
+First, checks that change nothing if one fails: USER's volume or folder is there and isn't empty (is
+its drive mounted?), and a volume from the config is a mount point; every instance answers; old and
+new are two instances of the same app, and the old one has titles; no title's path is under USER's
+space spelled with other letter case (give --volume as the instance has it); windarr isn't running
+(it takes windarr's lock, <state>.lock, and holds it to the end); the state file is there and is
+windarr 0.6's, not migrated yet (windarr --migrate-state drops the records this needs: restore the
+newest state.json.before-migrate* it saved that isn't migrated); every title sits under one of the
+new instance's root folders, and its quality profile (and Sonarr v3 language profile) exists there
+by name. Warnings, which don't stop it: the old instance has import lists (or, Radarr, monitored
 collections) that could add a removed title back; a quality profile of the same name allows other
 qualities, another cutoff, other upgrades or other custom format scores. USER's titles are the old
-instance's series and movies stored under their volume or folder. A title with something in the
-old instance's queue isn't moved (the rest are), nor one whose folder is missing while the old
-instance has files of it.
+instance's series and movies stored under their volume or folder. A title with something in the old
+instance's queue isn't moved (the rest are; with --apply, a copy of it already in the new instance
+at the same path is set unmonitored, and the line says so), nor one whose folder is missing while
+the old instance has files of it.
 
 Then, one title after the other (with --apply; a dry run says what it would do):
   1. the old instance rescans it, so what it knows matches the disk (with "Unmonitor Deleted" on,
@@ -43,9 +47,11 @@ Then, one title after the other (with --apply; a dry run says what it would do):
   3. the files are compared: the same episodes (season and episode number) have a file in both,
      or the movie has its file in both; and no episode that matters (monitored, with a file, held
      back by windarr, in its dropped record) is missing in the new one (a refresh that made
-     nothing, or an old episode list out of date). Either refuses it: Refresh & Scan it in both
-     instances, then run this again (if the old one then fetches a new episode, wait for that
-     download: a title with something queued is refused);
+     nothing, or an old episode list out of date: Refresh & Scan it in both instances, then run
+     this again; if the old one then fetches a new episode, wait for that download, as a title with
+     something queued is refused). An episode both know that has a file in only one of them (a
+     file linked by hand to another episode in the old one) can't be fixed by a refresh: set that
+     file's episode in the new one as the old one has it (Manage Episodes);
   4. the monitoring is copied while the title itself stays unmonitored: the season flags, then
      each episode by season and episode number. Only what the old instance knows: a season or
      episode only the new one knows keeps what the new one gives it (a new season is monitored
@@ -58,7 +64,8 @@ Then, one title after the other (with --apply; a dry run says what it would do):
      instances: windarr 0.7 keeps holding them;
   6. the old instance's queue is looked at once more: something there now stops this title here;
   7. the new copy gets the series' or movie's own monitored flag (as the old one has it now). If
-     that answers an error, the copy is read back, and put back to unmonitored when it took effect;
+     that answers an error, or no answer comes, the copy is read back, and put back to unmonitored
+     when it took effect;
   8. it's removed from the old instance, never with its files (deleteFiles=false), and without an
      import list exclusion. If that answers an error, the title is read back (up to three times):
      gone, it moved all the same; still there, the copy's own flag is put back to unmonitored;
@@ -67,13 +74,17 @@ Then, one title after the other (with --apply; a dry run says what it would do):
 A step that fails leaves the title in the old instance, says which step, what to do and what state
 the copy is in (unmonitored, unless putting its flag back failed too: then it says so), and the run
 goes on; the script exits 1. Run again, it picks up where it stopped: a copy already in the new
-instance at the same path is used. An instance that stops answering, Ctrl-C, SIGTERM or SIGHUP stop
-it; what was done so far is kept, and the state is always written before a title leaves the old
-instance.
+instance at the same path is used. An instance that stops answering, a state file that can't be
+written, Ctrl-C, SIGTERM or SIGHUP stop it; what was done so far is kept, and the state is always
+written before a title leaves the old instance. The stop names the title that was being moved: its
+copy in the new instance may be MONITORED (between steps 7 and 8, both are): run this again now,
+which unmonitors the copy first, then finishes.
 
 At the end, windarr's records of USER's series still at the state's top level (following,
 dropped) are looked at: one of this run's titles is said with it; one for a series the old Sonarr
-doesn't have is a note (windarr --migrate-state drops it); one for a series the old Sonarr has
+doesn't have is a note (windarr --migrate-state drops it), unless none of USER's series was found
+in the old Sonarr at all (the wrong instance, or the wrong --volume?): then the run isn't done,
+unless --leave-records; one for a series the old Sonarr has
 outside USER's space leaves the run not done (give --volume as Sonarr spells the path, or, when
 the show isn't USER's any more, --leave-records: then it's a note too); with no Sonarr given, any
 such record leaves it not done. A dry run says the same, and exits 1 when something would be left.
@@ -328,6 +339,8 @@ class Split:
         self.kind, self.key = ("series", "tvdbId") if self.tv else ("movie", "tmdbId")
         self.idkey = "seriesId" if self.tv else "movieId"
         self.moved, self.failed, self.refused = [], [], []   # (title, new id) / (title, why) / (title, why)
+        self.current = None            # (the title being moved, while it is: {"what", "copy"})
+        self.queued_ids = set()
         self.new_tags = None
 
     def check(self):
@@ -341,8 +354,18 @@ class Split:
                 or (so.get("appData") and so.get("appData") == sn.get("appData")):
             raise Refused(f"the old and the new {self.old.app} are the same instance ({self.old.url})")
         every = self.old.get(f"/{self.kind}") or []
+        if not every:                  # (the wrong instance given as the old one: the new one, swapped)
+            raise Refused(f"the old {self.old.app} has no {self.kind}{'' if self.tv else 's'}: is "
+                          f"--old-{self.old.app.lower()} the shared one? (If every one of them has moved already, "
+                          f"leave the {self.old.app} pair out)")
         self.listed = {t["id"]: t for t in every}          # (every title of the old instance, as it was)
         self.titles = [t for t in every if under(t.get("path"), self.vol)]
+        other_case = sorted({t["path"] for t in every if under((t.get("path") or "").lower(), self.vol.lower())
+                             and not under(t.get("path"), self.vol)})
+        if other_case and not self.titles:   # (a mistyped --volume; with titles found, the other-case
+            # spelling is another user's volume, on a case-sensitive disk, and is left alone)
+            raise Refused(f"the old {self.old.app} has {other_case[0]}{' and more' if len(other_case) > 1 else ''}, "
+                          f"under {self.vol} spelled with other letter case: give --volume as {self.old.app} has it")
         self.ids = {t["id"] for t in self.titles}           # (this run's: planned, refused, failed or moved)
         self.roots = sorted({(r.get("path") or "").rstrip("/") + "/" for r in self.new.get("/rootfolder") or []},
                             key=len, reverse=True)
@@ -354,6 +377,7 @@ class Split:
         self.languages = self.by_name("/languageprofile", "languageProfileId", "language profile") \
             if self.tv and any("languageProfileId" in t for t in self.titles) else None
         queued = self.queued()
+        self.queued_ids = {t["id"] for t in self.titles if t["id"] in queued}
         for t in [t for t in self.titles if t["id"] in queued]:
             self.refused.append((t, "something of it is in the old instance's queue: wait for it, or remove it, "
                                     "and run this again"))
@@ -457,6 +481,14 @@ class Split:
         return common
 
     def move(self, t, old_labels):
+        """move_title(), with the title in progress known (self.current) while it runs: a stop out of
+        it leaves it set, for the stop's message."""
+        self.current = {"what": f"{self.kind} {t.get('title')}", "copy": None}
+        done = self.move_title(t, old_labels)
+        self.current = None
+        return done
+
+    def move_title(self, t, old_labels):
         """Title `t`'s steps (the module docstring's 1 to 8). Returns the new id once it's removed from
         the old instance; None when it isn't (a dry run, or a step that failed: reported)."""
         what = f"{self.kind} {t.get('title')} ({t['path']})"
@@ -506,7 +538,8 @@ class Split:
                      f"first)")
             why = self.files_differ(t, nid)
             if why:
-                return self.fail(t, step, why, again, copy)
+                why, todo = why if isinstance(why, tuple) else (why, again)
+                return self.fail(t, step, why, todo, copy)
             why = self.episodes_missing(t, nid) if self.tv else None
             if why:
                 return self.fail(t, step, why, again, copy)
@@ -532,8 +565,10 @@ class Split:
             if t.get("monitored"):
                 try:
                     self.set_flag(nid, True)
-                except AppError:           # (an error answer may have taken effect: put back, said as it ends)
-                    copy = self.flag_back(t, nid)
+                except (AppError, Unreachable):   # (an error answer, or none, may have taken effect: put
+                    copy = self.flag_back(t, nid)   # back, said as it ends)
+                    if self.current:
+                        self.current["copy"] = copy
                     raise
                 copy = "its copy in the new one is MONITORED"
             step = "8 (removed from the old instance)"
@@ -560,6 +595,21 @@ class Split:
         self.moved.append((t, nid))
         self.say(f"  moved {what}: new id {nid}, removed from the old {self.old.app} (its files stay)")
         return nid
+
+    def copy_unmonitored(self, t):
+        """A title refused for the old queue: its copy in the new instance at the same path (a run
+        stopped after its step 7) gets its own flag put back to unmonitored. Says how it ends ('': no
+        copy there)."""
+        try:
+            mine = next((x for x in self.new.get(f"/{self.kind}") or [] if x.get(self.key) == t.get(self.key)
+                         and (x.get("path") or "").rstrip("/") == t["path"].rstrip("/")), None)
+        except AppError as e:
+            return f" (its copy in the new {self.new.app}, if any, can't be looked at: {e})"
+        if mine is None:
+            return ""
+        if not mine.get("monitored"):
+            return f" (its copy in the new {self.new.app} is unmonitored)"
+        return f" ({self.flag_back(t, mine['id']).replace('the new one', f'the new {self.new.app}')})"
 
     def gone(self, t):
         """Did title `t` leave the old instance? Read back up to three times, a moment apart: True (404),
@@ -641,11 +691,17 @@ class Split:
         old, new = have(self.old, t["id"]), have(self.new, nid)
         if old == new:
             return None
+        known = {(e["seasonNumber"], e["episodeNumber"]) for e in self.episodes(self.old, t["id"])} \
+            & {(e["seasonNumber"], e["episodeNumber"]) for e in self.episodes(self.new, nid)}
         diff = sorted(old ^ new)
-        return ("the episodes with a file differ: "
-                + ", ".join(f"S{s:02d}E{e:02d} ({'the old' if (s, e) in old else 'the new'} one only)"
-                            for s, e in diff[:10]) + (" ..." if len(diff) > 10 else "")
-                + ": a file is on disk under another episode number in one of them")
+        listed = lambda keys: ", ".join(f"S{s:02d}E{e:02d} ({'the old' if (s, e) in old else 'the new'} one only)"
+                                        for s, e in keys[:10]) + (" ..." if len(keys) > 10 else "")
+        if all(k in known for k in diff) and old - new and new - old:
+            # (both know them, and each has a file the other has elsewhere: one linked to another episode)
+            return (f"the episodes with a file differ, though both know them: {listed(diff)}: a file sits under "
+                    f"another episode in one of them", f"in the new {self.new.app}, set that file's episode as the "
+                    f"old one has it (the series' page, Manage Episodes), then run this again")
+        return f"the episodes with a file differ: {listed(diff)}"
 
     def sync_series(self, t, nid):
         """Monitoring as in the old instance, the series itself still unmonitored: the season flags
@@ -751,6 +807,17 @@ def rekey_title(st, user, old_id, new_id, eps):
     return st, done
 
 
+def busy(splits):
+    """For a stop: the title that was being moved, and what its copy may be."""
+    cur = next((s.current for s in splits if s.current), None)
+    if cur is None:
+        return ""
+    if cur.get("copy") and "MONITORED" not in cur["copy"]:
+        return f". {cur['what']} was being moved: {cur['copy']}; run this again now"
+    return (f". {cur['what']} was being moved: its copy in the new instance may be MONITORED (as the old one may "
+            f"be: both would fetch it): run this again now, which unmonitors the copy first, then finishes")
+
+
 def records_left(st, args, vol, split, say):
     """windarr's records of USER's series still at the state's top level (following, dropped), sorted
     by what the old Sonarr says of their series: one of this run's titles (its own line covers it);
@@ -771,11 +838,25 @@ def records_left(st, args, vol, split, say):
             f"as well before windarr --migrate-state")
         return 1
     left = 0
+    gone = sorted(str(n or f"series {k}") for k, n in recs.items()
+                  if (int(k) if str(k).isdigit() else None) not in split.listed)
+    if gone and not split.ids and not args.leave_records:
+        # (none of USER's series in the old Sonarr, and records of theirs for series it doesn't have:
+        # the wrong instance, or the wrong space, as likely as records out of date)
+        say(f"  NOT done: the old Sonarr has none of {args.user}'s series (none under {vol}), and windarr has records "
+            f"of theirs for series it doesn't have ({', '.join(gone[:10])}{' ...' if len(gone) > 10 else ''}). "
+            f"Either --old-sonarr isn't the shared Sonarr, or --volume isn't {args.user}'s space as Sonarr spells "
+            f"it: run this again with the right one. Or those records are out of date: then run again with "
+            f"--leave-records (windarr --migrate-state drops them)")
+        left += 1
+        gone = None
     for k, name in sorted(recs.items()):
         sid = int(k) if str(k).isdigit() else None
         if sid in split.ids:
             continue                   # (said with its title, counted there)
         t = split.listed.get(sid)
+        if t is None and gone is None:
+            continue                   # (said above, at once)
         if t is None:
             say(f"  note: windarr's record of {args.user}'s {name or f'series {k}'} is for a series the old Sonarr "
                 f"doesn't have (id {k}): its record stays behind; windarr --migrate-state drops it")
@@ -805,8 +886,8 @@ def main(argv=None):
                     help="windarr's state (0.6's, not migrated yet; default ~/.local/state/windarr/state.json)")
     ap.add_argument("--apply", action="store_true", help="do it (without: a dry run that only reads)")
     ap.add_argument("--leave-records", action="store_true",
-                    help="leave behind windarr's records of USER's for series the old Sonarr has outside USER's "
-                         "space (windarr --migrate-state drops them)")
+                    help="leave behind windarr's records of USER's series that aren't found in USER's space "
+                         "(outside it, or not in the old Sonarr at all); windarr --migrate-state drops them")
     ap.add_argument("--timeout", type=float, default=600,
                     help="seconds to wait for one title's scan (default 600)")
     args = ap.parse_args(argv)
@@ -864,7 +945,8 @@ def main(argv=None):
             say(f"{s.old.app}: {len(s.titles)} {s.kind} title(s) of {args.user}'s to move"
                 + (f", {len(s.refused)} refused" if s.refused else ""))
             for t, why in s.refused:
-                say(f"  NOT moved: {s.kind} {t.get('title')} ({t['path']}): {why}")
+                extra = s.copy_unmonitored(t) if args.apply and t["id"] in s.queued_ids else ""
+                say(f"  NOT moved: {s.kind} {t.get('title')} ({t['path']}): {why}{extra}")
             try:
                 old_labels = {t["id"]: t.get("label") for t in s.old.get("/tag") or []}
             except AppError as e:      # (none of this app's titles can be moved right: none is)
@@ -876,14 +958,15 @@ def main(argv=None):
                 s.move(t, old_labels)
     except Unreachable as e:
         stopped = e
-        say(f"stopped: {e}. What was done so far is kept; run this again once it answers")
+        say(f"stopped: {e}. What was done so far is kept; run this again once it answers" + busy(splits))
     except OSError as e:               # (the state can't be written: disk full, a read-only folder)
         stopped = e
         say(f"stopped: windarr's state can't be written ({e}). The title being moved stays in the old instance; "
-            f"what was done before is kept; run this again once it can")
+            f"what was done before is kept; run this again once it can" + busy(splits))
     except (KeyboardInterrupt, Stopped) as e:
         stopped = e
-        say(f"stopped ({e.args[0] if e.args else 'Ctrl-C'}). What was done so far is kept; run this again")
+        say(f"stopped ({e.args[0] if e.args else 'Ctrl-C'}). What was done so far is kept; run this again"
+            + busy(splits))
     finally:                           # (also on a bug: the lock let go; the state was written at each title's step 5)
         for sig, h in handlers.items():
             signal.signal(sig, h)
