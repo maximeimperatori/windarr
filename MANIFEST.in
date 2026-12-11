@@ -2,3 +2,4 @@
 include config.example.toml
 recursive-include examples *
 include tests/*.py
+recursive-include docs *.md

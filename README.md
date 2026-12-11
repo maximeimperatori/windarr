@@ -431,9 +431,11 @@ an adapter, the second one is handled like a client without an adapter.
 ## Writing a plugin
 
 Download client adapters and notifiers are plugins: classes a separate package can add through
-an entry point group. The built-in ones (qBittorrent, Transmission, SABnzbd and ntfy) ship with
-windarr and are set up in the same kind of section, such as `[clients.QBittorrent]` or
-`[notifiers.ntfy]`.
+an entry point group. The full spec, with every method, the record formats, the compatibility
+promise and examples, is in
+[docs/plugins.md](https://gitlab.com/mimperatori/windarr/-/blob/main/docs/plugins.md). The
+built-in ones (qBittorrent, Transmission, SABnzbd and ntfy) ship with windarr and are set up in
+the same kind of section, such as `[clients.QBittorrent]` or `[notifiers.ntfy]`.
 They show what's needed:
 
 | plugin | entry point group | built in | the methods one needs | its config section |
