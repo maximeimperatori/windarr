@@ -53,7 +53,9 @@ def make_apis():
 
 def gather(A, st):
     S, R = A.get("sonarr"), A.get("radarr")   # (either may be missing, not both: make_apis)
+    t0 = time.time()                   # (before anything is read: titles.snapshot_monitoring)
     d = {
+        "_t0": t0,
         "series": S.get("/series") if S else [],
         "tags": {t["label"]: t["id"] for t in S.get("/tag")} if S else {},
         "queue": S.get("/queue", pageSize=5000, includeUnknownSeriesItems="true")["records"] if S else [],
@@ -175,8 +177,8 @@ def episodes(A, d, sid, fresh=False):
     """Sonarr's episodes (with their files) of a series, fetched once per run. A step that changes
     monitoring before a later step reads it updates these in place (undo_rewatch_monitoring).
     fresh=True: a second copy, fetched when first asked for: the run's list can be minutes old by
-    then (an upgrade imported since makes an old path look deleted). Nothing updates that copy in
-    place: read its monitored flags only before changing them."""
+    then (an upgrade imported since makes an old path look deleted). set_monitored keeps the
+    monitored flags of both copies in line with what the run changes."""
     cache = d.setdefault("_eps_fresh" if fresh else "_eps", {})
     if sid not in cache:
         cache[sid] = A["sonarr"].get("/episode", seriesId=sid, includeEpisodeFile="true")

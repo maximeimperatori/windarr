@@ -114,8 +114,10 @@ def owner_waiting(A, d, st, it, is_tv, owner, req_seasons):
     Movies: it was monitored before this request (snapshot from the previous full run, because
     Seerr sets a requested movie to monitored); without a snapshot, assume waiting."""
     if not is_tv:
-        snap = st.get("mon_movies")
-        return True if snap is None else it["id"] in snap
+        snap, top = st.get("mon_movies"), st.get("mon_movies_max")
+        if snap is None or (top is not None and it["id"] > top):
+            return True                # (no snapshot, or newer than it: assume waiting)
+        return it["id"] in snap
     if it.get("status") in ("continuing", "upcoming") and followed_after(d, it, owner) is not None:
         return True                    # (follows it: whatever Sonarr's new-season setting)
     eps = apps.episodes(A, d, it["id"])
@@ -142,64 +144,166 @@ def undo_rewatch_monitoring(A, d, s, req_seasons):
         util.log(f"  unmonitored {len(ids)} already-watched episodes of {s['title']} again")
 
 
-def undo_request_monitoring(A, d, st, it, is_tv, req_seasons, dry):
+def undo_request_monitoring(A, d, st, it, is_tv, req_seasons, dry, who=None):
     """Seerr monitored what a request asked for in the owner's library. When check_shared leaves
     the request there (the requester can't watch it), switch off what wasn't monitored before it,
-    so nothing downloads for it: a movie not in the mon_movies snapshot; a show's episodes of the
-    requested seasons without a file that weren't monitored (mon_eps) or kept by the window, and
-    then the flag of a requested season with nothing monitored, nothing on disk and nothing kept.
-    Both snapshots are from the previous full run, before the request; without one: nothing
-    (as owner_waiting: assume the owner wanted it). Returns whether it changed something."""
+    so nothing downloads for it: a movie not monitored in the snapshot; a show's episodes of the
+    requested seasons without a file that weren't monitored in it or kept by the window, then the
+    flag of a requested season with nothing monitored, nothing on disk and nothing kept left. Only
+    with a snapshot of the title under MON_SNAP_MAX_AGE old, and only for what existed then
+    (ids up to the highest it saw): anything else might be the owner's own, so it's left as it is.
+    What's switched off is remembered (st["left_undone"]) so it comes back on if the title is
+    moved to the requester `who` later (restore_left_undone). Returns whether it changed something."""
+    now = time.time()
     if not is_tv:
-        snap = st.get("mon_movies")
-        if snap is None or it["id"] in snap or not it.get("monitored"):
+        snap, top = st.get("mon_movies"), st.get("mon_movies_max")
+        if snap is None or top is None or it["id"] > top or now - st.get("mon_movies_ts", 0) > settings.MON_SNAP_MAX_AGE \
+                or it["id"] in snap or not it.get("monitored"):
             return False
         util.log(f"  unmonitor movie {it['title']} again: only the request that was left monitored it", dry)
         if not dry:
             A["radarr"].call("PUT", "/movie/editor", body={"movieIds": [it["id"]], "monitored": False})
-        it["monitored"] = False
+            it["monitored"] = False
+            remember_left_undone(st, f"movie:{it['id']}", who, [], [])
         return True
     snap = (st.get("mon_eps") or {}).get(str(it["id"]))
-    if snap is None:
+    if not isinstance(snap, dict) or now - snap.get("ts", 0) > settings.MON_SNAP_MAX_AGE:
         return False
     kept = util.kept_ids(st)
-    before = set(snap) | kept
+    before, top = set(snap.get("mon") or ()) | kept, snap.get("max", 0)
     eps = apps.episodes(A, d, it["id"])
     ids = [e["id"] for e in eps if e["seasonNumber"] in req_seasons and e["seasonNumber"] > 0 and e["monitored"]
-           and not e.get("hasFile") and e["id"] not in before]
-    if ids:
-        util.log(f"  unmonitor {len(ids)} episodes of {it['title']} again: only the request that was left "
-                 f"monitored them", dry)
-        if not dry:
-            A["sonarr"].call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})
-            apps.set_monitored(d, ids, False)
+           and not e.get("hasFile") and e["id"] <= top and e["id"] not in before]
     off = sorted(n for n in req_seasons if n > 0 and any(e["seasonNumber"] == n for e in eps)
                  and not any(e["seasonNumber"] == n and (e["monitored"] and e["id"] not in ids or e.get("hasFile")
                                                          or e["id"] in kept) for e in eps)
                  and any(x["seasonNumber"] == n and x.get("monitored") for x in it.get("seasons", [])))
-    if off and not dry:
+    if ids:
+        util.log(f"  unmonitor {len(ids)} episodes of {it['title']} again: only the request that was left "
+                 f"monitored them", dry)
+    if off:
+        util.log(f"  switch off season(s) {', '.join(f'S{n}' for n in off)} of {it['title']} again: only the "
+                 f"request that was left switched them on", dry)
+    if dry:
+        return bool(ids or off)
+    if ids:
+        A["sonarr"].call("PUT", "/episode/monitor", body={"episodeIds": ids, "monitored": False})
+        apps.set_monitored(d, ids, False)
+    if off:
         full = A["sonarr"].get(f"/series/{it['id']}")
         for x in full["seasons"]:
             if x["seasonNumber"] in off:
                 x["monitored"] = False
         A["sonarr"].call("PUT", f"/series/{it['id']}", body=full)
-    for x in it.get("seasons", []):
-        if x["seasonNumber"] in off:
-            x["monitored"] = False
+        for x in it.get("seasons", []):
+            if x["seasonNumber"] in off:
+                x["monitored"] = False
+    if ids or off:
+        remember_left_undone(st, f"tv:{it['id']}", who, ids, off)
     return bool(ids or off)
 
 
-def snapshot_monitoring(d, st):
+def remember_left_undone(st, key, who, ids, seasons):
+    if who is None:
+        return
+    rec = st.setdefault("left_undone", {}).setdefault(key, {"user": who, "eps": [], "seasons": []})
+    if rec.get("user") != who:
+        rec.update(user=who, eps=[], seasons=[])
+    rec["eps"] = sorted(set(rec["eps"]) | set(ids))
+    rec["seasons"] = sorted(set(rec["seasons"]) | set(seasons))
+    rec["ts"] = int(time.time())
+
+
+def restore_left_undone(A, d, st, dry):
+    """What undo_request_monitoring switched off for a left request comes back on once the title
+    is in the requester's space (moved there by hand, as the push suggested): their window takes
+    it from there. Forgotten when the title is gone or after LEFT_UNDONE_KEEP."""
+    left = st.get("left_undone") or {}
+    if not left:
+        return
+    tv = {s["id"]: s for s in d["series"]}
+    mv = {m["id"]: m for m in d["movies"]}
+    now = time.time()
+    for key, rec in list(left.items()):
+        kind, _, num = key.partition(":")
+        it = (tv if kind == "tv" else mv).get(int(num)) if num.isdigit() else None
+        if it is None or now - rec.get("ts", 0) > settings.LEFT_UNDONE_KEEP:
+            left.pop(key)
+            continue
+        if util.owner_of(it.get("path")) != rec.get("user"):
+            continue
+        util.log(f"monitor {it['title']} again for {rec['user']}: it's in their library now, and their request "
+                 f"had been left in someone else's", dry)
+        if dry:
+            continue
+        if kind == "movie":
+            A["radarr"].call("PUT", "/movie/editor", body={"movieIds": [it["id"]], "monitored": True})
+            it["monitored"] = True
+        else:
+            if rec.get("eps"):
+                A["sonarr"].call("PUT", "/episode/monitor", body={"episodeIds": rec["eps"], "monitored": True})
+                apps.set_monitored(d, rec["eps"], True)
+            if rec.get("seasons"):
+                full = A["sonarr"].get(f"/series/{it['id']}")
+                for x in full["seasons"]:
+                    if x["seasonNumber"] in rec["seasons"]:
+                        x["monitored"] = True
+                A["sonarr"].call("PUT", f"/series/{it['id']}", body=full)
+                for x in it.get("seasons", []):
+                    if x["seasonNumber"] in rec["seasons"]:
+                        x["monitored"] = True
+        left.pop(key)
+
+
+def snapshot_monitoring(A, d, st):
     """What's monitored at the end of a full run, for undo_request_monitoring next run: movies
-    (mon_movies) and, per show in a user's space whose episodes this run read, its monitored
-    episodes (mon_eps; the others keep theirs). Run once every request was looked at."""
-    st["mon_movies"] = sorted(m["id"] for m in d["movies"] if m.get("monitored"))
-    snap = dict(st.get("mon_eps") or {})
-    mine = {s["id"] for s in d["series"] if util.owner_of(s.get("path")) in settings.USERS}
+    (mon_movies, as d["movies"] had them at the start of the run, with the highest id then and the
+    time) and, per show in a user's space whose episodes this run read, its monitored episodes with
+    the highest episode id and the time (mon_eps; the others are dropped: no snapshot, no undo).
+    A show or movie a Seerr request changed during the run (Seerr monitors it then) keeps its
+    previous entry, which predates that request."""
+    now = time.time()
+    t0 = d.get("_t0", now)
+    touched_tv, touched_mv = set(), set()
+    try:                               # (requests changed since the run began: newest first)
+        page = A["seerr"].get("/request", take=50, sort="modified", filter="all") if A.get("seerr") else {}
+        for r in (page or {}).get("results") or []:
+            when = util.parse_ts(r.get("updatedAt") or r.get("createdAt"))
+            if when and when.timestamp() >= t0 - 60:
+                media = r.get("media") or {}
+                (touched_tv if r.get("type") == "tv" else touched_mv).add(
+                    media.get("tvdbId") if r.get("type") == "tv" else media.get("tmdbId"))
+    except (RuntimeError, util.Outage):
+        touched_tv = touched_mv = None   # (can't tell: keep every previous entry, take no new ones)
+    old_movies = set(st.get("mon_movies") or ())
+    if touched_mv is None:
+        pass
+    else:
+        mon = set()
+        for m in d["movies"]:
+            if m.get("tmdbId") in touched_mv:
+                if m["id"] in old_movies:
+                    mon.add(m["id"])
+            elif m.get("monitored"):
+                mon.add(m["id"])
+        st["mon_movies"] = sorted(mon)
+        st["mon_movies_max"] = max((m["id"] for m in d["movies"]), default=0)
+        st["mon_movies_ts"] = int(t0)
+    old = st.get("mon_eps") or {}
+    mine = {s["id"]: s for s in d["series"] if util.owner_of(s.get("path")) in settings.USERS}
+    snap = {}
     for sid, eps in (d.get("_eps") or {}).items():
-        if sid in mine:
-            snap[str(sid)] = sorted(e["id"] for e in eps if e.get("monitored") and e["seasonNumber"] > 0)
-    st["mon_eps"] = {k: v for k, v in snap.items() if int(k) in mine}
+        if sid not in mine:
+            continue
+        if touched_tv is None or mine[sid].get("tvdbId") in touched_tv:
+            if isinstance(old.get(str(sid)), dict):
+                snap[str(sid)] = old[str(sid)]   # (changed by a request during the run: the one before)
+            continue
+        snap[str(sid)] = {"mon": sorted(e["id"] for e in eps if e.get("monitored") and e["seasonNumber"] > 0),
+                          "max": max((e["id"] for e in eps), default=0), "ts": int(t0)}
+    st["mon_eps"] = snap
+
+
 
 
 def episode_history(A, d, sid):
@@ -494,7 +598,7 @@ def check_shared(A, d, st, dry):
             msgs.append(msg)
             st.setdefault("requests_done", []).append(r["id"])
             if undo:
-                undo_request_monitoring(A, d, st, it, is_tv, req_seasons, dry)
+                undo_request_monitoring(A, d, st, it, is_tv, req_seasons, dry, who)
                 if is_tv and not dry:
                     undo_rewatch_monitoring(A, d, it, req_seasons)
 

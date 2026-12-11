@@ -4374,13 +4374,17 @@ def t_left_requests(aw, ver):
     """A request left in another user's library: what Seerr monitored for it is switched off again."""
     if not hasattr(aw, "undo_request_monitoring"):
         return check(ver, "left requests: Seerr's monitoring undone", False, "not in this version")
+    now = time.time()
 
     def eps(mon2, file1=True):
         return [{"id": 1, "seasonNumber": 1, "episodeNumber": 1, "monitored": True, "hasFile": file1},
                 {"id": 2, "seasonNumber": 2, "episodeNumber": 1, "monitored": mon2, "hasFile": False},
                 {"id": 3, "seasonNumber": 2, "episodeNumber": 2, "monitored": mon2, "hasFile": False}]
 
-    def setup(st, ep_list):
+    def snap(mon, top=3, age=60):
+        return {"50": {"mon": mon, "max": top, "ts": now - age}}
+
+    def setup(st, ep_list, dry=False):
         show = {"id": 50, "tvdbId": 500, "title": "X", "year": 2020, "path": "/Volumes/Alice/Series/X", "tags": [],
                 "statistics": {"episodeFileCount": 1}, "status": "ended", "seriesType": "standard",
                 "seasons": [{"seasonNumber": 1, "monitored": True}, {"seasonNumber": 2, "monitored": True}]}
@@ -4394,52 +4398,91 @@ def t_left_requests(aw, ver):
         sent = []
         aw.notify = lambda title, body, urgent=False: sent.append(body)
         try:
-            _, err, out = run_quiet(aw.check_shared, A, d, st, False)
+            _, err, out = run_quiet(aw.check_shared, A, d, st, dry)
         finally:
             aw.notify = lambda title, body, urgent=False: None
         offs = [c[3]["episodeIds"] for c in A["sonarr"].calls
                 if c[:2] == ("PUT", "/episode/monitor") and c[3]["monitored"] is False]
         flags = [{x["seasonNumber"]: x["monitored"] for x in c[3]["seasons"]} for c in A["sonarr"].calls
                  if c[:2] == ("PUT", "/series/50")]
-        return err, offs, flags, sent, out
+        return err, offs, flags, sent, out, d
 
     # bob asks for S2 of alice's show (S1 on her disk): S2 wasn't monitored before, so it's switched
-    # off again, episodes and flag; the push still goes out
-    err, offs, flags, sent, out = setup({"shared_seen": [], "mon_eps": {"50": [1]}}, eps(True))
+    # off again, episodes and flag, and remembered for bob; the push still goes out
+    st = {"shared_seen": [], "mon_eps": snap([1])}
+    err, offs, flags, sent, out, d = setup(st, eps(True))
     check(ver, "left requests: a show's episodes and season Seerr monitored for it are switched off again",
-          err is None and offs == [[2, 3]] and flags == [{1: True, 2: False}] and sent and "nothing downloaded" in sent[0],
-          f"err={err!r} offs={offs} flags={flags} sent={sent}\n{out}")
+          err is None and offs == [[2, 3]] and flags == [{1: True, 2: False}] and sent and "nothing downloaded" in sent[0]
+          and st.get("left_undone", {}).get("tv:50", {}).get("user") == "bob" and "switch off season(s) S2" in out,
+          f"err={err!r} offs={offs} flags={flags} sent={sent} st={st}\n{out}")
     # what the owner had monitored, or the window held back, stays
-    err, offs, flags, sent, _ = setup({"shared_seen": [], "mon_eps": {"50": [1, 2]}, "deferred": [3]}, eps(True))
+    err, offs, flags, *_ = setup({"shared_seen": [], "mon_eps": snap([1, 2]), "deferred": [3]}, eps(True))
     check(ver, "left requests: what the owner had monitored or held back stays",
           err is None and offs == [] and flags == [], f"err={err!r} offs={offs} flags={flags}")
-    # no snapshot yet (the first run after the update): nothing undone
-    err, offs, flags, sent, _ = setup({"shared_seen": []}, eps(True))
-    check(ver, "left requests: without a snapshot nothing is undone", err is None and offs == [] and flags == [],
-          f"err={err!r} offs={offs} flags={flags}")
+    # no snapshot, an old one, or episodes newer than it: nothing undone (they may be the owner's own)
+    for name, st in (("no snapshot", {"shared_seen": []}), ("an old snapshot", {"shared_seen": [], "mon_eps": snap([1], age=3 * 3600)}),
+                     ("episodes newer than it", {"shared_seen": [], "mon_eps": snap([1], top=1)})):
+        err, offs, flags, *_ = setup(st, eps(True))
+        check(ver, f"left requests: nothing undone with {name}", err is None and offs == [] and flags == [],
+              f"err={err!r} offs={offs} flags={flags}")
+    # a dry run says it, changes nothing, not even the run's data
+    err, offs, flags, sent, out, d = setup({"shared_seen": [], "mon_eps": snap([1])}, eps(True), dry=True)
+    check(ver, "left requests: a dry run only says it",
+          err is None and offs == [] and flags == [] and "unmonitor 2 episodes" in out
+          and d["series"][0]["seasons"][1]["monitored"] is True and d["_eps"][50][1]["monitored"] is True,
+          f"err={err!r} offs={offs} flags={flags}\n{out}")
 
-    # a movie: unmonitored again unless it was monitored before (the mon_movies snapshot)
-    for snap, want in (([], True), ([60], False), (None, False)):
-        m = {"id": 60, "title": "M", "monitored": True}
+    # a movie: unmonitored again unless it was monitored before, or is newer than the snapshot
+    for snap_m, top, mid, want in (([], 70, 60, True), ([60], 70, 60, False), (None, None, 60, False), ([], 50, 60, False)):
+        m = {"id": mid, "title": "M", "monitored": True}
         A = apis(aw, radarr={("PUT", "/movie/editor"): None})
-        st = {} if snap is None else {"mon_movies": snap}
-        res, err, _ = run_quiet(aw.undo_request_monitoring, A, {}, st, m, False, set(), False)
+        st = {} if snap_m is None else {"mon_movies": snap_m, "mon_movies_max": top, "mon_movies_ts": now - 60}
+        res, err, _ = run_quiet(aw.undo_request_monitoring, A, {}, st, m, False, set(), False, "bob")
         calls = [c[3] for c in A["radarr"].calls if c[:2] == ("PUT", "/movie/editor")]
-        check(ver, f"left requests: a movie {'not ' if want else ''}monitored before "
-                   f"{'(no snapshot) ' if snap is None else ''}is {'unmonitored again' if want else 'left'}",
-              err is None and bool(calls) == want and (not want or calls[0] == {"movieIds": [60], "monitored": False}),
+        what = "no snapshot" if snap_m is None else "newer than the snapshot" if mid > top else \
+            "monitored before" if mid in snap_m else "not monitored before"
+        check(ver, f"left requests: a movie ({what}) is {'unmonitored again' if want else 'left'}",
+              err is None and bool(calls) == want and (not want or calls[0] == {"movieIds": [mid], "monitored": False}),
               f"err={err!r} calls={calls}")
+    w, err, _ = run_quiet(aw.owner_waiting, apis(aw), {}, {"mon_movies": [], "mon_movies_max": 50}, {"id": 60}, False, "alice", set())
+    check(ver, "left requests: a movie newer than the snapshot counts as one its owner waits for", err is None and w is True,
+          f"err={err!r} w={w}")
 
-    # the snapshot: what's monitored at the end of the run, the window's own changes included
-    d = {"movies": [{"id": 60, "monitored": True}, {"id": 61, "monitored": False}],
-         "series": [{"id": 50, "path": "/Volumes/Alice/Series/X"}, {"id": 51, "path": "/Volumes/Other/Y"}],
-         "_eps": {50: eps(False), 51: eps(True)}}
+    # moved to bob by hand later: what was switched off comes back on, once
+    show = {"id": 50, "title": "X", "path": "/Volumes/Bob/Series/X",
+            "seasons": [{"seasonNumber": 1, "monitored": True}, {"seasonNumber": 2, "monitored": False}]}
+    d = {"series": [show], "movies": [], "_eps": {50: eps(False)}}
+    st = {"left_undone": {"tv:50": {"user": "bob", "eps": [2, 3], "seasons": [2], "ts": now - 60},
+                          "tv:99": {"user": "bob", "eps": [9], "seasons": [], "ts": now - 60}}}
+    A = apis(aw, sonarr={("GET", "/series/50"): lambda p, b, f: json.loads(json.dumps(show)),
+                         ("PUT", "/series/50"): None, ("PUT", "/episode/monitor"): None})
+    _, err, out = run_quiet(aw.restore_left_undone, A, d, st, False)
+    ons = [c[3]["episodeIds"] for c in A["sonarr"].calls if c[:2] == ("PUT", "/episode/monitor") and c[3]["monitored"]]
+    flags = [{x["seasonNumber"]: x["monitored"] for x in c[3]["seasons"]} for c in A["sonarr"].calls if c[:2] == ("PUT", "/series/50")]
+    check(ver, "left requests: once moved to the requester, what was switched off comes back on (gone titles forgotten)",
+          err is None and ons == [[2, 3]] and flags == [{1: True, 2: True}] and st["left_undone"] == {}
+          and d["_eps"][50][1]["monitored"] is True, f"err={err!r} ons={ons} flags={flags} st={st}\n{out}")
+
+    # the snapshot: what's monitored at the end of the run (the window's own changes included), shows
+    # in a user's space whose episodes were read; one a request changed during the run keeps its old entry
+    d = {"_t0": now - 120,
+         "movies": [{"id": 60, "tmdbId": 600, "monitored": True}, {"id": 61, "tmdbId": 610, "monitored": True}],
+         "series": [{"id": 50, "tvdbId": 500, "path": "/Volumes/Alice/Series/X"},
+                    {"id": 52, "tvdbId": 520, "path": "/Volumes/Alice/Series/Z"},
+                    {"id": 51, "tvdbId": 510, "path": "/Volumes/Other/Y"}],
+         "_eps": {50: eps(False), 51: eps(True), 52: eps(True)}}
     aw.set_monitored(d, [2], True)               # (as after the window's "monitor (entered window)")
-    st = {"mon_eps": {"50": [9], "52": [8]}}
-    aw.snapshot_monitoring(d, st)
-    check(ver, "left requests: the snapshot holds the run's own changes, shows in a user's space only",
-          st["mon_movies"] == [60] and st["mon_eps"] == {"50": [1, 2]}, f"st={st}")
-
+    st = {"mon_movies": [], "mon_eps": {"52": {"mon": [1], "max": 3, "ts": now - 1800}, "53": {"mon": [8], "max": 9, "ts": 0}}}
+    changed = {"results": [{"type": "tv", "media": {"tvdbId": 520}, "updatedAt": iso(now - 30)},
+                           {"type": "movie", "media": {"tmdbId": 610}, "updatedAt": iso(now - 30)},
+                           {"type": "tv", "media": {"tvdbId": 500}, "updatedAt": iso(now - 9000)}]}
+    A = apis(aw, seerr={("GET", "/request"): changed})
+    _, err, _ = run_quiet(aw.snapshot_monitoring, A, d, st)
+    check(ver, "left requests: the snapshot holds the run's own changes; a request during the run keeps the old entry",
+          err is None and st["mon_movies"] == [60] and st["mon_movies_max"] == 61
+          and st["mon_eps"]["50"]["mon"] == [1, 2] and st["mon_eps"]["50"]["max"] == 3
+          and st["mon_eps"]["52"] == {"mon": [1], "max": 3, "ts": now - 1800} and set(st["mon_eps"]) == {"50", "52"},
+          f"err={err!r} st={st}")
 
 def t_blocked_imports(aw, ver):
     """A finished download Sonarr/Radarr won't import is replaced after BLOCKED, unless it's a setup problem."""

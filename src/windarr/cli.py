@@ -249,6 +249,7 @@ def run(args, st):
             return None
 
     titles.load_following(d, st)                 # (before check_shared: a followed show stays)
+    step(titles.restore_left_undone, A, d, st, args.dry_run)   # (a left request's title moved to its requester)
     step(titles.check_shared, A, d, st, args.dry_run)   # it may move titles to their requester
     moved = d.get("_moved", False)               # also when it failed after moving something
     step(titles.handle_requests, A, d, st, args.dry_run, baseline)
@@ -278,6 +279,8 @@ def run(args, st):
         if stale and A.get("sonarr"):
             util.log(f"re-monitor {len(stale)} episodes of series no longer managed ({key})", args.dry_run)
             retry = [] if args.dry_run else remonitor(A["sonarr"], stale)
+            if not args.dry_run:
+                apps.set_monitored(d, [i for i in stale if i not in retry], True)
             st[key] = [i for i in st.get(key, []) if i in seen or i in retry]
     if st.get("torrent_clients_without_adapter"):   # (the adapters' clients: the windows handle theirs)
         step(downloads.stuck_regrabs, A, d, st, args.dry_run)  # (after the windows: a slow history doesn't hold them up)
@@ -333,7 +336,7 @@ def run(args, st):
     # what was monitored before the next request comes in (owner_waiting); only once check_shared
     # looked at every request, or a request it didn't get to would be baked into the snapshot
     if not args.dry_run and d.get("_shared_done"):
-        titles.snapshot_monitoring(d, st)
+        titles.snapshot_monitoring(A, d, st)
     # cleanup keeps a download whose Sonarr/Radarr lookup failed (it's retried every full run): if
     # that happens in LOOKUP_ALERT_RUNS full runs in a row that tried, leftovers would pile up
     # unseen: push once. Runs that looked nothing up (e.g. windows postponed) don't count either way
