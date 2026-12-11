@@ -1,16 +1,23 @@
 #!/usr/bin/env -S python3 -IB
 """Name check for the windarr package (or the folder given), from the standard library only and
 without importing anything: undefined global names in each module (what pyflakes would catch), and
-`sibling.name` references to a windarr module that doesn't define `name`. Exit code 1 when it finds any.
+`sibling.name` references to a windarr module that doesn't define `name`. Without a folder, the
+example scripts that stand alone (examples/*.py) too. Exit code 1 when it finds any.
   tests/namecheck.py [PACKAGE_DIR]"""
 import ast, builtins, os, symtable, sys
-root = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "windarr")
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+root = sys.argv[1] if len(sys.argv) > 1 else os.path.join(REPO, "src", "windarr")
 files = {}
 for dp, _, fs in os.walk(root):
     for f in fs:
         if f.endswith(".py"):
             rel = os.path.relpath(os.path.join(dp, f), root)[:-3].replace(os.sep, ".")
             files[rel.removesuffix(".__init__").removesuffix("__init__") or "."] = os.path.join(dp, f)
+if len(sys.argv) <= 1:                 # (the stand-alone example scripts: no package around them)
+    ex = os.path.join(REPO, "examples")
+    for f in sorted(os.listdir(ex)) if os.path.isdir(ex) else []:
+        if f.endswith(".py"):
+            files["examples:" + f[:-3]] = os.path.join(ex, f)
 
 
 def top_names(tree):
