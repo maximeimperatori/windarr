@@ -1528,6 +1528,20 @@ def t_clients(aw, ver):
                             os.path.join(WORK, ver) + "/", False, "alice", set(), frozenset(), (top,))
     check(ver, "clients: failed SABnzbd leftovers in a download folder's subfolder are removed",
           err is None and not os.path.exists(top + "complete/_FAILED_job"), f"err={err!r}\n{out}")
+    # empty _UNPACK_ folders (nested empty folders too) go once old; one with a file, or young, stays
+    top = os.path.join(WORK, ver, "unpack") + "/"
+    for n in ("_UNPACK_empty/sub", "_UNPACK_busy", "_UNPACK_young"):
+        os.makedirs(top + "complete/" + n, exist_ok=True)
+    open(top + "complete/_UNPACK_busy/part.mkv", "w").close()
+    old = time.time() - aw.FAILED_AGE - 60
+    for n in ("_UNPACK_empty", "_UNPACK_busy"):
+        os.utime(top + "complete/" + n, (old, old))
+    _, err, out = run_quiet(aw.cleanup_downloads, apis(aw), {"queue": [], "rqueue": [], "_torrents": []}, {},
+                            os.path.join(WORK, ver) + "/", False, "alice", set(), frozenset(), (top,))
+    left = sorted(os.listdir(top + "complete"))
+    check(ver, "clients: empty old _UNPACK_ folders are removed; one with files, or young, stays",
+          err is None and left == ["_UNPACK_busy", "_UNPACK_young"] and "empty unpack folder" in out,
+          f"err={err!r} left={left}\n{out}")
 
 
 # ------------------------------------------------------------------ client adapters (2026-11-29)

@@ -389,7 +389,7 @@ downloads from their queues. An adapter adds what only the client itself can do:
   unfinished downloads. Turn on remote access, and
   if it requires authentication, set `username` and `password` under `[clients.Transmission]`.
   A refused login isn't tried again until they change, as with qBittorrent.
-- **SABnzbd:** removes failed jobs' `_FAILED_` folders, and checks its category folders ahead of
+- **SABnzbd:** removes failed jobs' `_FAILED_` folders and the empty `_UNPACK_` folders it sometimes leaves, and checks its category folders ahead of
   time, read from `sabnzbd.ini` (see `[clients.Sabnzbd]` in the config).
 
 **Re-grabs with another torrent client.** Sonarr/Radarr remember every download they've imported

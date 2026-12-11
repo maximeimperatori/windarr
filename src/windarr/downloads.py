@@ -407,9 +407,11 @@ def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset()
         d["_torrents"] = [t for t in d["_torrents"] if t["hash"] not in deleted]
         for t in out:
             (linked or {}).pop(t["hash"].upper(), None)
-    for p in A["usenet"].leftovers(folders) if A.get("usenet") else []:   # failed usenet jobs
+    for p in A["usenet"].leftovers(folders) if A.get("usenet") else []:   # failed usenet jobs, empty unpacks
         size = util.tree_bytes(p)
-        util.log(f"{label}: remove failed {A['usenet'].name} leftover {os.path.basename(p)[8:70]} ({size / 1e9:.1f} GB)", dry)
+        what = "empty unpack folder" if os.path.basename(p).startswith("_UNPACK_") else "failed"
+        util.log(f"{label}: remove {what} {A['usenet'].name} leftover {os.path.basename(p)[8:70]} "
+                 f"({size / 1e9:.1f} GB)", dry)
         if not dry:
             shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
         freed += size

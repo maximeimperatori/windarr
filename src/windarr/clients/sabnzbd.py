@@ -37,7 +37,9 @@ class SABnzbd:
 
     def leftovers(self, folders):
         """Failed jobs' _FAILED_ folders older than FAILED_AGE in `folders`, or one level down (e.g.
-        Downloads/complete)."""
+        Downloads/complete), and _UNPACK_ folders as old with no file in them: SABnzbd leaves an
+        empty one behind now and then (a job with nothing to unpack and a very long name). One
+        still unpacking holds files, or is younger."""
         def entries(folder):
             try:
                 return os.listdir(folder)
@@ -46,18 +48,22 @@ class SABnzbd:
         places = []
         for top in folders:
             places.append(top.rstrip("/"))
-            places += [os.path.join(top, x) for x in entries(top) if not x.startswith((".", "_FAILED_"))
+            places += [os.path.join(top, x) for x in entries(top) if not x.startswith((".", "_FAILED_", "_UNPACK_"))
                        and os.path.isdir(os.path.join(top, x))]
         found = []
         for c in dict.fromkeys(os.path.realpath(x) for x in places):   # (each folder once)
             for n in entries(c):
                 path = os.path.join(c, n)
-                if n.startswith("_FAILED_"):
+                if n.startswith(("_FAILED_", "_UNPACK_")):
                     try:
-                        if time.time() - os.lstat(path).st_mtime > settings.FAILED_AGE:
-                            found.append(path)
+                        if time.time() - os.lstat(path).st_mtime <= settings.FAILED_AGE:
+                            continue
                     except OSError:
-                        pass
+                        continue
+                    if n.startswith("_UNPACK_") and (not os.path.isdir(path) or os.path.islink(path)
+                                                     or any(fs for _, _, fs in os.walk(path))):
+                        continue           # (files in it: unpacking, or not ours to judge)
+                    found.append(path)
         return found
 
 
