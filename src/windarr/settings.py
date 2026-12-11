@@ -125,9 +125,6 @@ GHOST_MIN_AGE = 5 * 60         # a ghost added this recently may be a grab Sonar
 UNSETTLED = ("missingFiles", "error", "checkingUP", "checkingDL", "checkingResumeData", "moving")
 FAILED_AGE = 3600              # _FAILED_ and empty _UNPACK_ SABnzbd folders must be this old (their newest
                                # change anywhere in them) before they're removed
-MON_SNAP_MAX_AGE = 2 * 3600    # a monitoring snapshot older than this isn't trusted to undo a request's monitoring
-LEFT_UNDONE_KEEP = 30 * 86400   # how long what was switched off for a left request is remembered, to switch it
-                               # back on if the title is moved to the requester by hand
 PLAYED_MEMORY = 30 * 86400     # how long a played file is remembered after Jellyfin stops listing it
 DELETED_MAX_BACK = 2 * 86400   # Sonarr's MissingFromDisk history is never read further back than this
 # how often to look up releases for a requested movie that's out but still missing: often right

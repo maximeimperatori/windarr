@@ -249,7 +249,6 @@ def run(args, st):
             return None
 
     titles.load_following(d, st)                 # (before check_shared: a followed show stays)
-    step(titles.restore_left_undone, A, d, st, args.dry_run)   # (a left request's title moved to its requester)
     step(titles.check_shared, A, d, st, args.dry_run)   # it may move titles to their requester
     moved = d.get("_moved", False)               # also when it failed after moving something
     step(titles.handle_requests, A, d, st, args.dry_run, baseline)
@@ -336,7 +335,7 @@ def run(args, st):
     # what was monitored before the next request comes in (owner_waiting); only once check_shared
     # looked at every request, or a request it didn't get to would be baked into the snapshot
     if not args.dry_run and d.get("_shared_done"):
-        titles.snapshot_monitoring(A, d, st)
+        titles.snapshot_monitoring(d, st)
     # cleanup keeps a download whose Sonarr/Radarr lookup failed (it's retried every full run): if
     # that happens in LOOKUP_ALERT_RUNS full runs in a row that tried, leftovers would pile up
     # unseen: push once. Runs that looked nothing up (e.g. windows postponed) don't count either way

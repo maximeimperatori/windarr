@@ -53,9 +53,7 @@ def make_apis():
 
 def gather(A, st):
     S, R = A.get("sonarr"), A.get("radarr")   # (either may be missing, not both: make_apis)
-    t0 = time.time()                   # (before anything is read: titles.snapshot_monitoring)
     d = {
-        "_t0": t0,
         "series": S.get("/series") if S else [],
         "tags": {t["label"]: t["id"] for t in S.get("/tag")} if S else {},
         "queue": S.get("/queue", pageSize=5000, includeUnknownSeriesItems="true")["records"] if S else [],
