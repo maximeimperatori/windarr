@@ -168,4 +168,9 @@ def sab_category_dirs():
                 complete = v
             elif section == "categories" and cat and k == "dir":
                 raw[cat] = v
-    return {c: v if os.path.isabs(v) else os.path.join(complete, v) if v else complete for c, v in raw.items()}
+    # (relative folders: SABnzbd resolves them against the home folder, and ~ as usual)
+    complete = os.path.expanduser(complete)
+    if complete and not os.path.isabs(complete):
+        complete = os.path.join(settings.HOME, complete)
+    return {c: (os.path.expanduser(v) if os.path.isabs(os.path.expanduser(v)) else os.path.join(complete, v))
+            if v else complete for c, v in raw.items()}

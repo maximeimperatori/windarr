@@ -3,6 +3,7 @@ from 4.0 on, Sonarr/Radarr put their category on a torrent as a label, and tell 
 apart by it. See clients/__init__.py."""
 
 import base64
+import http.client
 import json
 import os
 import urllib.error
@@ -65,13 +66,14 @@ class Rpc:
                 if e.code == 403:
                     raise RuntimeError("Transmission refused this address (Settings > Remote: only allow "
                                        "these addresses)") from None
-                raise RuntimeError(f"Transmission {(body or {}).get('method')}: HTTP {e.code} {e.read()[:300]!r}") from None
-            except OSError as e:
-                raise util.Outage(f"Transmission unreachable: {e}") from None
+                raise RuntimeError(f"Transmission {(body or {}).get('method')}: HTTP {e.code} "
+                                   f"{util.error_body(e)!r}") from None
+            except (OSError, http.client.HTTPException) as e:
+                raise util.Outage(f"Transmission unreachable: {type(e).__name__}: {e}") from None
         if not self.ok:
             forget_refused("transmission")   # (in: a refusal remembered before is over)
             self.ok = True
-        return json.loads(raw) if raw.strip() else None
+        return util.answer_json("Transmission", raw)
 
 
 class Transmission:

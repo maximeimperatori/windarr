@@ -286,15 +286,28 @@ def run(args, st):
     # movie release lookups and season packs (slow lookups) after every user's window, so none waits
     # on another's lookup. API errors are logged and retried later; for season packs an outage goes
     # to main()'s outage handling
-    window.movie_lookups(A, st, args.dry_run, lookup_jobs)
-    for label, ctx in pack_jobs:
+    def late(fn, *a):                  # (an outage here doesn't hide an earlier real error, nor escape over it)
+        nonlocal failure
         try:
-            window.season_packs(A, st, args.dry_run, label, ctx)
+            fn(*a)
         except RuntimeError as e:
-            util.log(f"{label}: season pack step failed, trying again later: {str(e)[:150]}", args.dry_run)
+            util.log(f"{fn.__name__} failed, trying again later: {str(e)[:150]}", args.dry_run)
+        except Exception as e:
+            if failure is None or (isinstance(failure, util.Outage) and not isinstance(e, util.Outage)):
+                failure = e
+    late(window.movie_lookups, A, st, args.dry_run, lookup_jobs)
+    for label, ctx in pack_jobs:
+        late(window.season_packs, A, st, args.dry_run, label, ctx)
 
-    # a pack grabbed but not yet linked to its download: look again soon (full run next time)
-    again |= any(pk.get("result") == "grabbed" and not pk.get("dl") for pk in st.get("packs", {}).values())
+    # a pack grabbed but not yet linked to its download: look again soon (full run next time), for
+    # the first two hours (season_packs gives up on one after an hour); one for a series gone from
+    # Sonarr is forgotten
+    packs, sids, now = st.get("packs", {}), {s["id"] for s in d["series"]}, time.time()
+    for k in [k for k, pk in packs.items() if pk.get("result") == "grabbed" and not pk.get("dl")
+              and pk.get("sid") is not None and pk["sid"] not in sids]:
+        packs.pop(k)
+    again |= any(pk.get("result") == "grabbed" and not pk.get("dl") and now - (pk.get("ts") or 0) < 7200
+                 for pk in packs.values())
     # a young ghost's import or removal waits until it's GHOST_MIN_AGE old, and nothing in the
     # fingerprint changes then: full run next time too (without postponing anything, unlike `again`)
     young = any(q.get("ghost") and q.get("young") for q in d["queue"])
@@ -372,7 +385,8 @@ def alert(title, msg):
 
 
 class Stopped(BaseException):
-    """SIGTERM in the middle of a run (systemd's time limit, launchctl bootout). A BaseException, so
+    """SIGTERM in the middle of a run (systemd's time limit, launchctl bootout), or SIGINT/SIGHUP by
+    hand (Ctrl-C, a closed terminal); args[0] is the signal. A BaseException, so
     no `except Exception` on the way stops it: main() saves what the run did so far (the windows
     write unmonitored episodes into the state before unmonitoring them)."""
 
@@ -401,82 +415,97 @@ def main():
         return 0
     st = state.load_state() or {}
     before = json.dumps(st, sort_keys=True)
+    lost = state.LOST                  # (a state file that couldn't be read: moved aside, starting afresh)
     rc = 0
     by_hand = manual or sys.stdout.isatty()   # (said, not pushed: the scheduled job still alerts it once)
     util.UNSENT.clear()
 
     def stop(signum, frame):
-        raise Stopped()
-    signal.signal(signal.SIGTERM, stop)
+        raise Stopped(signum)
+    stops = [signal.SIGTERM, signal.SIGINT] + ([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])
+    for sig in stops:                  # (Ctrl-C or a closed terminal by hand too: what was done gets saved)
+        signal.signal(sig, stop)
     try:
-        settings.load_config(args.config)      # a problem in it alerts once, like any other error (below)
-        util.NOTIFIERS, notifier_problems = notifiers.build(settings.NOTIFIER_OPTIONS)
-        util.PUSHES_ON = bool(util.NOTIFIERS or notifier_problems)
-        notifiers.report(st, notifier_problems, args.dry_run)
-        run(args, st)
-        if st.get("last_error") or st.get("outage_alerted"):
-            util.log("recovered")
-        st.pop("last_error", None)
-        st.pop("outage_since", None)
-        st.pop("outage_alerted", None)
-    except Stopped:
-        util.log("stopped (SIGTERM): saving what this run did so far")
-        rc = 143
-    except util.Outage as e:
-        if args.dry_run:
-            raise
-        st.setdefault("outage_since", time.time())
-        if by_hand:                         # by hand: said right away (the job waits before it alerts)
-            util.log(f"{e}; nothing done")
-            rc = 1
-        elif time.time() - st["outage_since"] > settings.OUTAGE_ALERT_AFTER and not st.get("outage_alerted"):
-            msg = f"{e} (for over {settings.OUTAGE_ALERT_AFTER // 60} minutes)"
-            util.log(msg)
-            st["outage_alerted"] = True
-            rc = alert("windarr: an app can't be reached", msg)
-    except settings.ConfigError as e:
-        if by_hand:                         # by hand: always said; the scheduled job still alerts it once
-            print(f"config problem, nothing done: {e}")
-            return 1
-        sig = f"config: {e}"
-        if st.get("last_error") != sig:          # alert once per distinct problem
-            msg = f"config problem, windarr does nothing until it's fixed: {e}"
-            util.log(msg)
-            st["last_error"] = sig
-            # its notifiers come from the config: ntfy, if a topic is known without it (else exit 1:
-            # notify-on-fail's push)
-            url = os.environ.get("NTFY_URL") or settings.notify_on_fail_url()
-            util.NOTIFIERS = [notifiers.ntfy.Ntfy(url)] if url else []
-            rc = alert("windarr: config problem", msg)
-    except Exception as e:
-        if args.dry_run:
-            if isinstance(e, util.SetupProblem):     # (e.g. from make_apis, before run()'s own check)
-                print(f"setup problem: a real run stops here, changes nothing and pushes this:\n{e}")
+        try:
+            settings.load_config(args.config)      # a problem in it alerts once, like any other error (below)
+            util.NOTIFIERS, notifier_problems = notifiers.build(settings.NOTIFIER_OPTIONS)
+            util.PUSHES_ON = bool(util.NOTIFIERS or notifier_problems)
+            notifiers.report(st, notifier_problems, args.dry_run)
+            if lost:
+                msg = (f"the state file couldn't be read ({lost[1]}), so windarr started afresh; it's kept at "
+                       f"{lost[0]}. Episodes windarr had unmonitored are no longer remembered: check Sonarr "
+                       f"for shows missing their next episodes.")
+                util.log(msg)
+                if not args.dry_run:
+                    alert("windarr: its state file was unreadable", msg)
+            run(args, st)
+            if st.get("last_error") or st.get("outage_alerted"):
+                util.log("recovered")
+            st.pop("last_error", None)
+            st.pop("outage_since", None)
+            st.pop("outage_alerted", None)
+        except Stopped:
+            raise                          # (the outer handler: saved below)
+        except util.Outage as e:
+            if args.dry_run:
+                raise
+            st.setdefault("outage_since", time.time())
+            if by_hand:                         # by hand: said right away (the job waits before it alerts)
+                util.log(f"{e}; nothing done")
+                rc = 1
+            elif time.time() - st["outage_since"] > settings.OUTAGE_ALERT_AFTER and not st.get("outage_alerted"):
+                msg = f"{e} (for over {settings.OUTAGE_ALERT_AFTER // 60} minutes)"
+                util.log(msg)
+                st["outage_alerted"] = True
+                rc = alert("windarr: an app can't be reached", msg)
+        except settings.ConfigError as e:
+            if by_hand:                         # by hand: always said; the scheduled job still alerts it once
+                print(f"config problem, nothing done: {e}")
                 return 1
-            raise
-        st.pop("outage_since", None)             # the apps answered: not an outage
-        st.pop("outage_alerted", None)
-        if isinstance(e, util.SetupProblem):
-            # one line per problem (a push takes the last 15 lines, 200 characters each: alert());
-            # a new or different set of problems alerts again, the same one doesn't
-            sig, msg = e.sig, f"setup problem, windarr changes nothing until it's fixed:\n{e}"
-        else:
-            # identify the error by its type and where it happened, not its message (which can hold
-            # a path or number that differs every run and would make the alert repeat)
-            pkg = os.path.dirname(os.path.realpath(__file__)) + os.sep   # (frames in windarr's own files)
-            here = [f for f in traceback.extract_tb(e.__traceback__) if os.path.realpath(f.filename).startswith(pkg)]
-            mod = os.path.splitext(os.path.relpath(os.path.realpath(here[-1].filename), pkg))[0] if here else ""
-            mod = mod.replace(os.sep, ".").removesuffix("__init__").rstrip(".")
-            where = f"{mod}.{here[-1].name}:{here[-1].lineno}" if here else "?"
-            sig, msg = f"{type(e).__name__} in {where}", "error:\n" + traceback.format_exc()
-        if by_hand:                              # (always said; not remembered, so the scheduled job alerts it)
-            util.log(msg)
-            rc = 1
-        elif st.get("last_error") != sig:        # alert once per distinct error
-            util.log(msg)
-            st["last_error"] = sig
-            rc = alert("windarr: setup problem" if isinstance(e, util.SetupProblem) else "windarr failed", msg)
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)   # (the state gets saved, then it exits)
+            sig = f"config: {e}"
+            if st.get("last_error") != sig:          # alert once per distinct problem
+                msg = f"config problem, windarr does nothing until it's fixed: {e}"
+                util.log(msg)
+                st["last_error"] = sig
+                # its notifiers come from the config: ntfy, if a topic is known without it (else exit 1:
+                # notify-on-fail's push)
+                url = os.environ.get("NTFY_URL") or settings.notify_on_fail_url()
+                util.NOTIFIERS = [notifiers.ntfy.Ntfy(url)] if url else []
+                rc = alert("windarr: config problem", msg)
+        except Exception as e:
+            if args.dry_run:
+                if isinstance(e, util.SetupProblem):     # (e.g. from make_apis, before run()'s own check)
+                    print(f"setup problem: a real run stops here, changes nothing and pushes this:\n{e}")
+                    return 1
+                raise
+            st.pop("outage_since", None)             # the apps answered: not an outage
+            st.pop("outage_alerted", None)
+            if isinstance(e, util.SetupProblem):
+                # one line per problem (a push takes the last 15 lines, 200 characters each: alert());
+                # a new or different set of problems alerts again, the same one doesn't
+                sig, msg = e.sig, f"setup problem, windarr changes nothing until it's fixed:\n{e}"
+            else:
+                # identify the error by its type and where it happened, not its message (which can hold
+                # a path or number that differs every run and would make the alert repeat)
+                pkg = os.path.dirname(os.path.realpath(__file__)) + os.sep   # (frames in windarr's own files)
+                here = [f for f in traceback.extract_tb(e.__traceback__) if os.path.realpath(f.filename).startswith(pkg)]
+                mod = os.path.splitext(os.path.relpath(os.path.realpath(here[-1].filename), pkg))[0] if here else ""
+                mod = mod.replace(os.sep, ".").removesuffix("__init__").rstrip(".")
+                where = f"{mod}.{here[-1].name}:{here[-1].lineno}" if here else "?"
+                sig, msg = f"{type(e).__name__} in {where}", "error:\n" + traceback.format_exc()
+            if by_hand:                              # (always said; not remembered, so the scheduled job alerts it)
+                util.log(msg)
+                rc = 1
+            elif st.get("last_error") != sig:        # alert once per distinct error
+                util.log(msg)
+                st["last_error"] = sig
+                rc = alert("windarr: setup problem" if isinstance(e, util.SetupProblem) else "windarr failed", msg)
+    except Stopped as e:               # (also one that came while an error above was being handled)
+        signum = e.args[0] if e.args else signal.SIGTERM
+        util.log(f"stopped ({signal.Signals(signum).name}): saving what this run did so far")
+        rc = 128 + int(signum)
+    for sig in stops:
+        signal.signal(sig, signal.SIG_IGN)   # (the state gets saved, then it exits)
     if util.UNSENT:                              # pushes no notifier got: last in the output (notify-on-fail
         util.log("not pushed (no notifier got them):")   # pushes its last 15 lines), and exit 1
         for title, body in util.UNSENT[-7:]:

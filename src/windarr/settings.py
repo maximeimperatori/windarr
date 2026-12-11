@@ -292,8 +292,9 @@ def load_config(path):
         raise ConfigError(f"{path}: [shared_volume] clear_above_gb must be at least alert_below_gb")
     profiles = sizes.get("profiles", {})
     if not isinstance(profiles, dict) or any(not k.isdigit() or isinstance(v, bool) or not isinstance(v, (int, float))
-                                             for k, v in profiles.items()):
-        raise ConfigError(f"{path}: [size_estimates] profiles must map Sonarr quality profile ids to MB per minute")
+                                             or v <= 0 for k, v in profiles.items()):
+        raise ConfigError(f"{path}: [size_estimates] profiles must map Sonarr quality profile ids to MB per "
+                          f"minute (above 0)")
 
     # everything is checked before anything is set: a refused config changes nothing
     new = {"USERS": new_users,
@@ -327,7 +328,8 @@ def load_config(path):
            "STALL": num(dsec, "downloads", "stall_hours", D["STALL"], 3600),
            "PRUNE_AFTER": num(prune, "prune", "after_days", D["PRUNE_AFTER"], 86400),
            "EST_PER_MIN": {int(k): v * 1e6 for k, v in profiles.items()},
-           "EST_PER_MIN_DEFAULT": num(sizes, "size_estimates", "default_mb_per_min", D["EST_PER_MIN_DEFAULT"], 1e6)}
+           "EST_PER_MIN_DEFAULT": num(sizes, "size_estimates", "default_mb_per_min", D["EST_PER_MIN_DEFAULT"], 1e6,
+                                      minimum=0.001)}
     globals().update(new)
 
 

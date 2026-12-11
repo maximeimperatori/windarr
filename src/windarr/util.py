@@ -1,6 +1,7 @@
 """Small helpers every part of windarr uses: logging, pushes, the API client, paths and users."""
 
 import errno
+import http.client
 import json
 import os
 import shutil
@@ -57,13 +58,32 @@ class Api:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 raw = r.read()
         except urllib.error.HTTPError as e:
-            raise RuntimeError(f"{self.name} {method} {path}: HTTP {e.code} {e.read()[:300]!r}")
-        except OSError as e:  # connection refused, timeouts, ...
-            raise Outage(f"{self.name} unreachable: {e}")
-        return json.loads(raw) if raw.strip() else None
+            raise RuntimeError(f"{self.name} {method} {path}: HTTP {e.code} {error_body(e)!r}")
+        except (OSError, http.client.HTTPException) as e:  # refused, timeouts, an answer cut off (a restart)
+            raise Outage(f"{self.name} unreachable: {type(e).__name__}: {e}")
+        return answer_json(self.name, raw)
 
     def get(self, path, timeout=30, **params):
         return self.call("GET", path, params or None, timeout=timeout)
+
+
+def error_body(e):
+    """The start of an HTTP error's body (b"" when it can't be read)."""
+    try:
+        return e.read()[:300]
+    except (OSError, http.client.HTTPException):
+        return b""
+
+
+def answer_json(name, raw):
+    """An answer's JSON (None when empty); one that isn't JSON (cut off, a proxy's page while the
+    app restarts) counts as the app not answering: an outage, alerted only if it lasts."""
+    if not raw.strip():
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise Outage(f"{name} answered with something that isn't JSON: {raw[:80]!r}") from None
 
 
 def has_files(it, is_tv):

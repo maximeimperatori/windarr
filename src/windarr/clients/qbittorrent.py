@@ -1,11 +1,12 @@
 """The qBittorrent adapter (the torrent extras). See clients/__init__.py."""
 
+import http.client
 import os
 import urllib.error
 import urllib.parse
 import urllib.request
 from .. import settings, util
-from .login import LoginFailed, refused_before, remember_refused, forget_refused
+from .login import LoginFailed, refused_before, remember_refused, forget_refused, _marker as login_marker
 
 
 class Session(util.Api):
@@ -32,7 +33,8 @@ class Session(util.Api):
     def login(self):
         who = (self.base, self.username, self.password)
         refused = (f"qBittorrent refused the login as '{self.username}' ([clients.QBittorrent] username and "
-                   f"password); not tried again until they change (failed logins get this address banned)")
+                   f"password); not tried again until they change (failed logins get this address banned), or "
+                   f"until {login_marker('qbittorrent')} is deleted (after fixing the password in qBittorrent)")
         if refused_before("qbittorrent", *who):
             raise LoginFailed(refused)
         origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(self.base))
@@ -44,9 +46,9 @@ class Session(util.Api):
                 answer = r.read().decode(errors="replace").strip()
                 cookies = [c.split(";", 1)[0].strip() for c in r.headers.get_all("Set-Cookie") or []]
         except urllib.error.HTTPError as e:   # 403: this address is banned for now (wrong logins)
-            raise RuntimeError(f"qBittorrent POST /auth/login: HTTP {e.code} {e.read()[:300]!r}")
-        except OSError as e:
-            raise util.Outage(f"qBittorrent unreachable: {e}")
+            raise RuntimeError(f"qBittorrent POST /auth/login: HTTP {e.code} {util.error_body(e)!r}")
+        except (OSError, http.client.HTTPException) as e:
+            raise util.Outage(f"qBittorrent unreachable: {type(e).__name__}: {e}")
         if answer != "Ok.":
             remember_refused("qbittorrent", *who)
             raise LoginFailed(refused)
@@ -123,6 +125,13 @@ class QBittorrent:
                 prefs, cats = self.api.get("/app/preferences"), self.api.get("/torrents/categories")
             except LoginFailed as e:
                 problems["qbit:login"] = str(e)
+                return
+            except RuntimeError as e:
+                if "HTTP 403" not in str(e) or isinstance(self.api, Session):
+                    raise
+                problems["qbit:login"] = ("qBittorrent asks for a login: set [clients.QBittorrent] username and "
+                                          "password, or turn 'Bypass authentication for clients on localhost' "
+                                          "back on (Options > Web UI)")
                 return
             if not (prefs.get("auto_tmm_enabled") or prefs.get("use_category_paths_in_manual_mode")):
                 problems["qbit:category-paths"] = ("qBittorrent: 'Use Category paths in Manual Mode' is off (Options > "
