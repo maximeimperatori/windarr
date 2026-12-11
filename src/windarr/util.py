@@ -21,7 +21,12 @@ class Outage(Exception):
 
 class ApiError(RuntimeError):
     """An app or download client answered with an error (an HTTP error, a failed RPC): a RuntimeError,
-    so everything that handles those still does; told apart from a bug where that matters."""
+    so everything that handles those still does; told apart from a bug where that matters. Optional
+    `app` (which one answered: "Sonarr (alice)") and `status` (its HTTP status): what tells one error
+    answer from another for main()'s "alert once" (an adapter may leave them out)."""
+    def __init__(self, *args, app=None, status=None):
+        super().__init__(*args)
+        self.app, self.status = app, status
 
 
 class SetupProblem(Exception):
@@ -63,7 +68,8 @@ class Api:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 raw = r.read()
         except urllib.error.HTTPError as e:
-            raise ApiError(f"{self.name} {method} {path}: HTTP {e.code} {error_body(e)!r}")
+            raise ApiError(f"{self.name} {method} {path}: HTTP {e.code} {error_body(e)!r}", app=self.name,
+                           status=e.code)
         except (OSError, http.client.HTTPException) as e:  # refused, timeouts, an answer cut off (a restart)
             raise Outage(f"{self.name} unreachable: {type(e).__name__}: {e}")
         return answer_json(self.name, raw)

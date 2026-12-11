@@ -299,11 +299,22 @@ def worse(failure, e):
     (e.windarr_outage): main() keeps its own bookkeeping going (its alert after a while)."""
     if failure is None:
         return e
-    real, out = (e, failure) if isinstance(failure, util.Outage) and not isinstance(e, util.Outage) else \
-        (failure, e) if isinstance(e, util.Outage) and not isinstance(failure, util.Outage) else (failure, None)
+    if isinstance(failure, util.Outage) and isinstance(e, util.Outage):
+        return failure                 # (two outages: the first)
+    real, other = (e, failure) if isinstance(failure, util.Outage) else (failure, e)
+    # the other's outage: itself, or (two real errors) the one it carries
+    out = other if isinstance(other, util.Outage) else getattr(other, "windarr_outage", None)
     if out is not None and getattr(real, "windarr_outage", None) is None:
         real.windarr_outage = out
     return real
+
+
+def mark(failure, left, ran):
+    """For main()'s by-hand message: who was left out for an outage and who the run went on for,
+    on `failure` and on the outage it carries (worse())."""
+    for x in (failure, getattr(failure, "windarr_outage", None)):
+        if x is not None:
+            x.windarr_left, x.windarr_ran = list(left), list(ran)
 
 
 def left_out(e):
@@ -371,9 +382,7 @@ def run(args, st):
         if not args.dry_run:
             st.pop("fp", None)
         if failure is not None:
-            for x in (failure, getattr(failure, "windarr_outage", None)):
-                if x is not None:
-                    x.windarr_left, x.windarr_ran = [u for u in settings.USERS if u not in done], done
+            mark(failure, [u for u in settings.USERS if u not in done], done)
             raise failure
         return
     if args.undrop:
@@ -381,9 +390,9 @@ def run(args, st):
         return
     # first, before anything is fetched or changed: a wrong setting elsewhere stops the run (pushed
     # once by main()). A check that fails keeps the last result and is alerted after the run
-    check_error = None
+    check_error, outages = None, []
     try:
-        problems = checks.check_setup(A, st, args.dry_run)
+        problems = checks.check_setup(A, st, args.dry_run, outages)
     except util.Outage:
         raise                           # (only while a problem is known: nothing runs, outage alert)
     except Exception as e:
@@ -391,7 +400,10 @@ def run(args, st):
             raise                       # a problem is known and its fix can't be checked: alert this
         check_error, problems = e, {}   # nothing was wrong: the run goes on, this is alerted after it
     if problems:
-        raise util.SetupProblem(problems)   # (a dry run: main() prints it, exit 1)
+        e = util.SetupProblem(problems)     # (a dry run: main() prints it, exit 1)
+        if outages:                     # (a user's instance down meanwhile: main() keeps its outage clock)
+            e.windarr_outage = outages[0]
+        raise e
     clients.client_adapters(A, st)   # A["torrent"], A["usenet"]: the extras for the clients in use
     shared = apps.gather_shared(A, st)   # (Seerr, Jellyfin: everyone's; one down stops the run)
     # each user's own instances: one that can't be read leaves that user out of this run, not the others
@@ -410,9 +422,9 @@ def run(args, st):
     now = time.time()
     if not args.dry_run and st.get("fp") == fp and now - st.get("last_full", 0) < settings.FULL_RUN_EVERY:
         if check_error or down:         # nothing else to do: report it now (an outage: every run, as before)
-            if down is not None:
-                down.windarr_left = [label for label in settings.USERS if label not in data]
-            raise worse(check_error, down) if down is not None else check_error
+            failure = worse(check_error, down) if down is not None else check_error
+            mark(failure, [label for label in settings.USERS if label not in data], [])
+            raise failure
         return
     rest = check_error                  # the run's failure apart from the users left out (`down`)
     step, box = steps()
@@ -476,6 +488,11 @@ def run(args, st):
         for _, ctx in u["pack_jobs"]:
             late(u, label, f"{label}: season pack step", window.season_packs, views[label], ust, args.dry_run, label,
                  ctx)
+    # (main(), by hand: who was left out for an outage, from each user's own failure, before they're
+    # merged below: worse() hands one user's outage on to the failure it merges into)
+    left = [label for label in settings.USERS if label not in users
+            or isinstance(users[label]["failure"], util.Outage)
+            or getattr(users[label]["failure"], "windarr_outage", None) is not None]
     young = False
     for label, u in users.items():
         U, d, ust, again = views[label], data[label], state.user_state(st, label), u["again"]
@@ -516,13 +533,8 @@ def run(args, st):
         if st.pop("lookup_alerted", None):
             util.log("lookups for leftover downloads work again", args.dry_run)
     failure = worse(rest, down) if down is not None else rest
-    # (main(), by hand: who was left out for an outage, and who the run went on for)
-    left = [label for label in settings.USERS if label not in users
-            or isinstance(users[label]["failure"], util.Outage)
-            or getattr(users[label]["failure"], "windarr_outage", None) is not None]
-    for x in (failure, getattr(failure, "windarr_outage", None)):
-        if x is not None:
-            x.windarr_left, x.windarr_ran = left, [label for label in users if label not in left]
+    if failure is not None:
+        mark(failure, left, [label for label in users if label not in left])
     # users left out for an unreachable instance alone: the rest of the run counts (the early exit
     # works while that stays so); any other failure: next run is a full one
     if rest is None and all(isinstance(e, util.Outage) for e in unread):
@@ -765,6 +777,11 @@ def main():
                 where = f"{mod}.{here[-1].name}:{here[-1].lineno}" if here else "?"
                 kind = "RuntimeError" if type(e) is util.ApiError else type(e).__name__   # (as before ApiError)
                 sig, msg = f"{kind} in {where}", "error:\n" + traceback.format_exc()
+                # an app's error answer: which app (whose) and its HTTP status (never its path or body,
+                # which can differ every run): another instance's error is another alert
+                app, status = getattr(e, "app", None), getattr(e, "status", None)
+                if isinstance(e, util.ApiError) and (app or status):
+                    sig += f" ({app or '?'}: HTTP {status or '?'})"
             if by_hand:                              # (always said; not remembered, so the scheduled job alerts it)
                 util.log(msg)
                 rc = 1

@@ -167,15 +167,18 @@ def share_back(shared, d):
             shared[k] = d[k]
 
 
+MEDIA_APPS = {"tv": "sonarr", "movie": "radarr"}   # the media types windarr knows (Seerr's type -> app)
+
+
 def owner_of_request(r, users):
     """The user whose instance a Seerr request belongs to: the one whose server for its type has the
     request's serverId, whoever made it. A request with no serverId (made before Seerr recorded one,
     or without a destination) belongs to its requester's instance (by Seerr user id); with one user,
     to them (Seerr sent it to its default server: theirs). None: no user's (another server, a 4K one,
-    a requester windarr doesn't know)."""
-    if r.get("is4k"):
+    a requester windarr doesn't know, or not a show or a movie: SeerrNG has music, books, ...)."""
+    if r.get("is4k") or r.get("type") not in MEDIA_APPS:
         return None
-    app = "sonarr" if r.get("type") == "tv" else "radarr"
+    app = MEDIA_APPS[r["type"]]
     sid = r.get("serverId")
     if sid is not None:
         return next((label for label, u in users.items() if u.get(f"{app}_id") == sid and u.get(app)), None)
@@ -217,7 +220,7 @@ def who_has(data, users, requests, now=None):
         for m in d["movies"]:
             add(("movie", m.get("tmdbId")), label)
     for r in requests:
-        if open_request(r, now):
+        if r.get("type") in MEDIA_APPS and open_request(r, now):   # (music, books, ...: no share in ours)
             media = r.get("media") or {}
             key = ("tv", media.get("tvdbId")) if r.get("type") == "tv" else ("movie", media.get("tmdbId"))
             add(key, owner_of_request(r, users))
@@ -287,7 +290,8 @@ def fingerprint(shared, users, down=()):
     fp = {
         "played": shared["played"],
         "torrents": shared.get("torrents_fp"),
-        "requests": [[r["id"], r.get("status"), r.get("updatedAt")] for r in shared["requests"]],
+        "requests": [[r["id"], r.get("status"), r.get("updatedAt")] for r in shared["requests"]
+                     if r.get("type") in MEDIA_APPS],   # (music, books, ...: nothing of windarr's)
         "users": {},
         "down": sorted(down),
     }

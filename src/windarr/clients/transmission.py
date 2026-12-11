@@ -67,7 +67,7 @@ class Rpc:
                     raise util.ApiError("Transmission refused this address (Settings > Remote: only allow "
                                        "these addresses)") from None
                 raise util.ApiError(f"Transmission {(body or {}).get('method')}: HTTP {e.code} "
-                                   f"{util.error_body(e)!r}") from None
+                                   f"{util.error_body(e)!r}", app="Transmission", status=e.code) from None
             except (OSError, http.client.HTTPException) as e:
                 raise util.Outage(f"Transmission unreachable: {type(e).__name__}: {e}") from None
         if not self.ok:

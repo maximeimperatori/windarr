@@ -342,6 +342,8 @@ def tidy_seerr_deleted(A, d, dry, others):
         touched = util.parse_ts(m.get("updatedAt"))
         if touched is None or touched.timestamp() > recent:
             continue                        # possibly a request from this very minute: next time
+        if m.get("mediaType") not in apps.MEDIA_APPS:
+            continue                        # (music, books, ...: SeerrNG's, never windarr's)
         is_tv = m["mediaType"] == "tv"
         if A.get("sonarr" if is_tv else "radarr") is None:
             continue                        # (not an app of theirs: nothing of it is theirs to judge)

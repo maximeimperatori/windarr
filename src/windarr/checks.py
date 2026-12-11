@@ -5,15 +5,19 @@ import time
 from . import settings, util
 
 
-def check_setup(A, st, dry):
+def check_setup(A, st, dry, outages=None):
     """The settings in other apps windarr relies on: a wrong one breaks things quietly, so run()
     stops before fetching or changing anything (SetupProblem: main() pushes once per distinct set of
     problems). Checked hourly, and on every run while something is wrong (the fix is picked up right
     away). Returns {key: one-line message}: empty when fine or not due.
     One user's instances unreachable or answering with an error (check_user): their last result
     stands (st["setup_user_problems"]: which problems were theirs), the others' is new, and the
-    check is due again next run (st["setup_down"]); an error answer is still raised when there's
-    no problem to stop on (run() alerts it after the run). Seerr unreachable (its users' check):
+    check is due again next run (st["setup_down"]). An error answer is still raised, after that's
+    recorded, when there's no problem to stop on (run() alerts it after the run) or when that
+    user's problems are kept ones that can't be checked now (run() raises it: an error, alerted,
+    not the same setup problem again). An outage goes into `outages` (a list run() passes): the
+    setup problem run() stops on carries it, so main() keeps its outage bookkeeping (its alert
+    after a while). Seerr unreachable (its users' check):
     with no known problem the run goes on (the steps that follow report the outage), with one
     it's raised: run() stops on it. Any other error is raised: run() stops on it while a problem is
     known, or alerts it after the run when nothing was wrong.
@@ -40,17 +44,21 @@ def check_setup(A, st, dry):
         adapter.begin_check()
     # each user's instances: one that can't be reached keeps its last result (its problems, and what
     # its clients added to the client data), and the check is due again next run; the others' count
-    keys_of, down, api_error = dict(st.get("setup_user_problems") or {}), [], None
+    keys_of, down, api_error, stale_error = dict(st.get("setup_user_problems") or {}), [], None, False
     try:
         for label, cfg in settings.USERS.items():
             try:
                 r = check_user(A, label, cfg)
             except (util.Outage, util.ApiError) as e:   # (anything else is a bug: it propagates)
                 util.log(f"({label}: their setup can't be checked this run: {str(e)[:150]})", dry)
+                kept = {k: last[k] for k in keys_of.get(label, []) if k in last}
                 if isinstance(e, util.ApiError):
                     api_error = api_error or e  # (raised after the others' results are kept: run() alerts it)
+                    stale_error |= bool(kept)   # (their kept problems can't be checked: the error is what's new)
+                elif outages is not None:
+                    outages.append(e)
                 down.append(label)
-                problems.update({k: last[k] for k in keys_of.get(label, []) if k in last})
+                problems.update(kept)
                 continue
             keys_of[label] = sorted(r["problems"])
             problems.update(r["problems"])
@@ -120,8 +128,9 @@ def check_setup(A, st, dry):
         st["setup_problems"] = problems
         st["setup_user_problems"] = {label: keys_of[label] for label in settings.USERS if label in keys_of}
         st["setup_down"] = down        # (the check is due again next run while one is)
-    if api_error is not None and not problems:
-        raise api_error                # (nothing to stop on: run() goes on, and alerts this after the run)
+    if api_error is not None and (stale_error or not problems):
+        raise api_error                # (nothing to stop on: run() goes on and alerts it after the run; a
+                                       # kept problem of that user's: run() raises it, a known problem)
     return problems
 
 
