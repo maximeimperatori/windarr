@@ -28,6 +28,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import urllib.request
 import sys
@@ -5212,6 +5213,21 @@ def _t_instances(aw, ver, now, old):
     check(ver, "C4: a bug while routing is the run's failure (alerted), not swallowed",
           isinstance(err, ValueError) and "routing" in str(err), f"{err!r}")
 
+    # a routed request's media row counts as just changed (its updatedAt in the run's data: now), so its
+    # requester's own tidy doesn't clear it while Seerr sends it on (SeerrNG's rows have no updatedAt)
+    def bob_routed(own, A):
+        alice_radarr(own, A)
+        own["bob"]["radarr"] = apis(aw, radarr={("GET", "/queue"): {"records": []}, ("GET", "/movie"): [],
+                                                ("GET", "/tag"): []})["radarr"]
+        A["seerr"].routes.update({("GET", "/media"): {"results": [{"id": 61, "mediaType": "movie", "tmdbId": 77,
+                                                                   "status": 7}], "pageInfo": {"results": 1}},
+                                  ("DELETE", "/media/61"): None})
+    routed = req(31, None, 2, "movie", media={"id": 61, "tmdbId": 77}, status=4, updatedAt=old, **nosrv)
+    own, st, err, out = whole_run(reqs=requests + [routed], tweak=bob_routed)
+    calls = [c[:2] for c in aw.make_apis()["seerr"].calls]
+    check(ver, "C4: a just-routed request's media row isn't cleared by its requester's tidy in the same run",
+          err is None and ("PUT", "/request/31") in calls and ("DELETE", "/media/61") not in calls, f"{err!r} {calls}")
+
     # a routed request keeps its requester's share in the title while Seerr sends it on: another user's
     # prune of their own empty copy doesn't clear Seerr's row (which would drop the new request)
     def bob_movie(own, A):
@@ -5387,6 +5403,26 @@ def t_seerr_rows(aw, ver):
     check(ver, "seerr rows: SeerrNG's media list (no 'all' filter, a sort, no updatedAt): reset and cleared as they "
                "should be; a row whose request changed a minute ago is left alone",
           e7 is None and calls == [("DELETE", "/media/83"), ("POST", "/media/81/unknown")], f"{e7!r} calls={calls}\n{out7}")
+    # the guard looks at every user's requests, not only this user's own: a row whose only recent
+    # request is another user's is left alone
+    A = apis(aw, seerr={("GET", "/media"): ng_media, ("POST", "/media/81/unknown"): None,
+                        ("DELETE", "/media/82"): None, ("DELETE", "/media/83"): None})
+    fresh = {k: v for k, v in d.items() if k != "_seerr_media"}   # (the list fetched again)
+    _, e8, _ = tidy(A, dict(fresh, requests=[], all_requests=reqs), {})
+    calls = sorted(c[:2] for c in A["seerr"].calls if c[0] != "GET")
+    check(ver, "seerr rows: a row whose only recent request is another user's is left alone (every user's requests count)",
+          e8 is None and ("DELETE", "/media/82") not in calls and ("DELETE", "/media/83") in calls, f"{calls}")
+    # a row Seerr changed while the list was paged comes twice: it's handled once
+    def paged_twice(p, b, f):
+        first = [{"id": 84, "mediaType": "movie", "tmdbId": 940, "status": 7}, {"id": 85, "mediaType": "movie",
+                                                                               "tmdbId": 950, "status": 1}]
+        page = first if int(p.get("skip", 0)) == 0 else [first[0]]
+        return {"results": page, "pageInfo": {"results": 3}}
+    A = apis(aw, seerr={("GET", "/media"): paged_twice, ("DELETE", "/media/84"): None})
+    _, e9, _ = tidy(A, {"user": "alice", "series": [], "movies": [], "requests": [], "all_requests": []}, {})
+    dels = [c[1] for c in A["seerr"].calls if c[0] == "DELETE"]
+    check(ver, "seerr rows: a row repeated while Seerr's list was paged is cleared once", e9 is None and dels == ["/media/84"],
+          f"{e9!r} {dels}")
     # a pruned title another user has too keeps its Seerr row (and every user's requests on it)
     A = apis(aw, seerr=dict(routes))
     d = {"user": "alice", "_seerr_media": [row(91, "movie", 900)]}
@@ -6089,21 +6125,32 @@ def _t_setup_errors(aw, ver, sent):
 
 # ------------------------------------------------------------------ examples/split-shared-instance.py (0.7)
 class FakeArr:
-    """An in-memory Sonarr or Radarr for the split script: series/movies, their episodes (from a
-    shared catalog of what exists, and a shared "disk" of which files are where), tags, root
-    folders, profiles, the queue and commands. A scan of a title it was told about finds the
-    files on the disk. calls: every (method, path, params, body)."""
+    """An in-memory Sonarr or Radarr for the split script. What it models: series/movies, their
+    episodes (from a catalog of what exists, its own per instance), and which files are where (a
+    shared "disk": path -> {(season, episode)} or True for a movie); tags, root folders, quality
+    profiles (names, or whole profiles), import lists and Radarr collections, the queue. Adding a
+    title starts a refresh (GET /command shows it running until polled once; it makes the episodes,
+    without their files); only a rescan (RescanSeries/RescanMovie) reads the disk, and an old
+    instance knows what was on disk at its last scan. A series update that changes a season's flag
+    sets all that season's episodes. `ignore_monitor`: (season, episode) keys whose monitoring PUT
+    is ignored; `remap`: {path: {(s, e) on disk: (s, e) it's taken for}} (a file mapped to another
+    episode). calls: every (method, path, params, body); `events` (shared): the same, in one list
+    across instances."""
     def __init__(self, app, folder, catalog, disk, first_id, titles=(), roots=(), profiles=("HD",), tags=(),
-                 queue=(), files_missing=()):
+                 queue=(), files_missing=(), events=None, importlists=(), collections=()):
         self.app, self.folder, self.catalog, self.disk = app, folder, catalog, disk
-        self.next_id, self.calls = first_id, []
+        self.next_id, self.calls, self.events = first_id, [], events if events is not None else []
         self.items, self.eps = {}, {}         # id -> title; series id -> [episodes]
         self.tags = {i + 1: label for i, label in enumerate(tags)}
         self.roots = list(roots)
-        self.profiles = {i + 1: name for i, name in enumerate(profiles)}
+        self.profiles = [dict(p, id=i + 1) if isinstance(p, dict) else {"id": i + 1, "name": p}
+                         for i, p in enumerate(profiles)]
         self.queue = list(queue)
         self.files_missing = set(files_missing)   # (paths whose scan finds nothing: verification fails)
         self.fail = {}                            # (method, path) -> exception to raise
+        self.ignore_monitor, self.remap = set(), {}
+        self.importlists, self.collections = list(importlists), list(collections)
+        self.commands, self.refreshing = {}, {}   # id -> command; command id -> title id refreshing
         for t in titles:
             self.add(dict(t), monitored_eps=t.get("_mon"), scanned=True)
 
@@ -6111,18 +6158,49 @@ class FakeArr:
         self.next_id += 1
         return self.next_id
 
+    def files(self, path):
+        if path in self.files_missing:
+            return set()
+        on = set(self.disk.get(path, ()))
+        remap = self.remap.get(path, {})
+        return {remap.get(k, k) for k in on}
+
     def add(self, t, monitored_eps=None, scanned=False):
         t.pop("_mon", None)
         t["id"] = t.get("id") or self.new_id()
         self.items[t["id"]] = t
         if self.app == "Sonarr":
-            files = set() if t["path"] in self.files_missing else set(self.disk.get(t["path"], ()))
-            self.eps[t["id"]] = [{"id": self.new_id(), "seriesId": t["id"], "seasonNumber": sn, "episodeNumber": en,
-                                  "monitored": (sn, en) in (monitored_eps or ()), "hasFile": (sn, en) in files}
-                                 for sn, en in self.catalog[t["tvdbId"]]]
+            self.eps[t["id"]] = []
+            if scanned:
+                self.refresh(t["id"], monitored_eps)
+                self.rescan(t["id"])
+        else:
+            t["hasFile"] = bool(scanned and self.files(t["path"]) if not isinstance(self.disk.get(t["path"]), bool)
+                                else scanned and t["path"] in self.disk and t["path"] not in self.files_missing)
+        return t
+
+    def refresh(self, sid, monitored_eps=None):
+        """The episodes the catalog has that the series hasn't yet (no files: a rescan finds them),
+        each monitored as its season's flag (or `monitored_eps` for a starting title)."""
+        t, have = self.items[sid], {(e["seasonNumber"], e["episodeNumber"]) for e in self.eps[sid]}
+        known = {x["seasonNumber"] for x in t.get("seasons") or []}   # (a new season: by monitorNewItems)
+        t.setdefault("seasons", []).extend({"seasonNumber": n, "monitored": t.get("monitorNewItems") == "all"}
+                                           for n in sorted({sn for sn, _ in self.catalog[t["tvdbId"]]} - known))
+        flags = {x["seasonNumber"]: x.get("monitored") for x in t.get("seasons") or []}
+        for sn, en in self.catalog[t["tvdbId"]]:
+            if (sn, en) not in have:
+                self.eps[sid].append({"id": self.new_id(), "seriesId": sid, "seasonNumber": sn, "episodeNumber": en,
+                                      "monitored": (sn, en) in monitored_eps if monitored_eps is not None
+                                      else bool(flags.get(sn)), "hasFile": False})
+
+    def rescan(self, i):
+        t = self.items[i]
+        if self.app == "Sonarr":
+            on = self.files(t["path"])
+            for e in self.eps[i]:
+                e["hasFile"] = (e["seasonNumber"], e["episodeNumber"]) in on
         else:
             t["hasFile"] = t["path"] in self.disk and t["path"] not in self.files_missing
-        return t
 
     def view(self, t):
         t = json.loads(json.dumps(t))
@@ -6132,6 +6210,7 @@ class FakeArr:
 
     def handle(self, method, path, params, body):
         self.calls.append((method, path, params, body))
+        self.events.append((self.app, self.folder, method, path, json.loads(json.dumps(body))))
         if (method, path) in self.fail:
             raise self.fail[(method, path)]
         kind = "series" if self.app == "Sonarr" else "movie"
@@ -6147,13 +6226,30 @@ class FakeArr:
         if path == "/rootfolder":
             return [{"path": r} for r in self.roots]
         if path == "/qualityprofile":
-            return [{"id": i, "name": n} for i, n in self.profiles.items()]
+            return json.loads(json.dumps(self.profiles))
+        if path == "/importlist":
+            return self.importlists
+        if path == "/collection":
+            return self.collections
         if path == "/queue":
             return {"records": self.queue}
         if path == "/command":
             if method == "POST":
-                return {"id": 1, "name": body["name"]}
-            return []
+                cid = len(self.commands) + 1
+                self.commands[cid] = dict(body=body, name=body["name"], status="completed", id=cid)
+                key = "seriesId" if self.app == "Sonarr" else "movieId"
+                if body["name"] in ("RescanSeries", "RescanMovie") and body.get(key) in self.items:
+                    self.rescan(body[key])
+                if body["name"] == "RefreshSeries" and body.get("seriesId") in self.items:
+                    self.refresh(body["seriesId"])
+                return {"id": cid, "name": body["name"]}
+            running = [dict(c) for c in self.commands.values() if c["status"] == "started"]
+            for c in self.commands.values():     # (a refresh an add started: done once it has been seen running)
+                if c["status"] == "started":
+                    c["status"] = "completed"
+                    if c["name"] == "RefreshSeries":
+                        self.refresh(c["body"]["seriesId"])
+            return running
         if parts[0] == "command":
             return {"id": int(parts[1]), "status": "completed"}
         if path == "/episode":
@@ -6161,12 +6257,17 @@ class FakeArr:
         if path == "/episode/monitor":
             for eps in self.eps.values():
                 for e in eps:
-                    if e["id"] in body["episodeIds"]:
+                    if e["id"] in body["episodeIds"] and (e["seasonNumber"], e["episodeNumber"]) not in self.ignore_monitor:
                         e["monitored"] = body["monitored"]
             return None
         if parts[0] == kind and len(parts) == 1:
             if method == "POST":
-                return self.view(self.add(dict(body, monitored=body.get("monitored"))))
+                t = self.add(dict(body, monitored=body.get("monitored")))
+                if self.app == "Sonarr":         # (its refresh runs in the background)
+                    cid = len(self.commands) + 1
+                    self.commands[cid] = {"id": cid, "name": "RefreshSeries", "status": "started",
+                                          "body": {"seriesId": t["id"]}}
+                return self.view(t)
             return [self.view(t) for t in self.items.values()]
         if parts[0] == kind:
             i = int(parts[1])
@@ -6208,227 +6309,369 @@ def t_split(aw, ver):
         return d
     dirs = {name: folder(name, port) for name, port in
             (("old-sonarr", 8989), ("new-sonarr", 8990), ("old-radarr", 7878), ("new-radarr", 7879))}
-    catalog = {500: [(0, 1), (1, 1), (1, 2), (1, 3), (2, 1), (2, 2)], 501: [(1, 1), (1, 2)], 502: [(1, 1)]}
-    disk = {"/Volumes/Chess/Series/A": {(1, 1), (1, 2)}, "/Volumes/Chess2/Series/B": {(1, 1)},
-            "/Volumes/Max/Series/C": {(1, 1)}, "/Volumes/Chess/Movies/M": True}
+    catalog = {500: [(0, 1), (1, 1), (1, 2), (1, 3), (2, 1), (2, 2)], 501: [(1, 1), (1, 2)], 502: [(1, 1)],
+               503: [(1, 1), (1, 2)]}
 
     def instances(**kw):
-        """The old and new instances: the old ones hold chess's A (ids from 100) and movie M, chess2's B,
-        the keeper's C; the new ones are empty, with chess's root folders and profiles."""
+        """The old and new instances: the old ones hold chess's A (id 101) and D, movie M (id 301),
+        chess2's B and the keeper's C; the new ones are empty, with chess's root folders and profiles."""
+        disk = kw.get("disk") or {"/Volumes/Chess/Series/A": {(1, 1), (1, 2)}, "/Volumes/Chess/Series/sub/D": {(1, 1)},
+                                  "/Volumes/Chess2/Series/B": {(1, 1)}, "/Volumes/Max/Series/C": {(1, 1)},
+                                  "/Volumes/Chess/Movies/M": True}
+        events = []
         old_s = FakeArr("Sonarr", dirs["old-sonarr"], catalog, disk, 100, tags=("chess", "no-window"),
                         roots=("/Volumes/Chess/Series", "/Volumes/Chess2/Series", "/Volumes/Max/Series"),
-                        profiles=("SD", "HD"), queue=kw.get("queue", ()), titles=[
+                        profiles=("SD", "HD"), queue=kw.get("queue", ()), events=events,
+                        importlists=kw.get("importlists", ()), titles=[
             {"title": "A", "tvdbId": 500, "path": "/Volumes/Chess/Series/A", "qualityProfileId": 2, "tags": [1, 2],
-             "seriesType": "standard", "seasonFolder": True, "monitorNewItems": "all", "monitored": True,
+             "seriesType": "standard", "seasonFolder": True, "monitorNewItems": kw.get("new_items", "all"),
+             "monitored": True,
              # (by hand: a special monitored in the unmonitored specials, S1E2 unmonitored in monitored S1,
-             # S2E1 monitored in unmonitored S2)
+             # S2E1 monitored in unmonitored S2; S1E3 held back by windarr: deferred)
              "seasons": [{"seasonNumber": 0, "monitored": False}, {"seasonNumber": 1, "monitored": True},
                          {"seasonNumber": 2, "monitored": False}],
              "_mon": {(0, 1), (1, 1), (2, 1)}},
+            {"title": "D", "tvdbId": 503, "path": "/Volumes/Chess/Series/sub/D", "qualityProfileId": 2, "tags": [],
+             "monitored": True, "seasons": [{"seasonNumber": 1, "monitored": True}], "_mon": {(1, 1), (1, 2)}},
             {"title": "B", "tvdbId": 501, "path": "/Volumes/Chess2/Series/B", "qualityProfileId": 2, "tags": [],
              "monitored": True, "seasons": [{"seasonNumber": 1, "monitored": True}], "_mon": {(1, 1)}},
             {"title": "C", "tvdbId": 502, "path": "/Volumes/Max/Series/C", "qualityProfileId": 1, "tags": [],
              "monitored": True, "seasons": [{"seasonNumber": 1, "monitored": True}], "_mon": set()}])
-        new_s = FakeArr("Sonarr", kw.get("new_dir", dirs["new-sonarr"]), catalog, disk, 1000, tags=("chess",),
-                        roots=kw.get("roots", ("/Volumes/Chess/Series",)), profiles=kw.get("profiles", ("HD",)),
-                        files_missing=kw.get("missing", ()))
+        new_s = FakeArr("Sonarr", kw.get("new_dir", dirs["new-sonarr"]), kw.get("new_catalog", catalog), disk, 1000,
+                        tags=("chess",), roots=kw.get("roots", ("/Volumes/Chess/Series",)),
+                        profiles=kw.get("profiles", ("HD",)), files_missing=kw.get("missing", ()), events=events,
+                        titles=kw.get("new_titles", ()))
         old_r = FakeArr("Radarr", dirs["old-radarr"], catalog, disk, 300, roots=("/Volumes/Chess/Movies",),
-                        profiles=("HD",), titles=[{"title": "M", "tmdbId": 77, "path": "/Volumes/Chess/Movies/M",
-                                                   "qualityProfileId": 1, "tags": [], "monitored": False,
-                                                   "minimumAvailability": "released"}])
+                        profiles=("HD",), events=events, collections=kw.get("collections", ()),
+                        titles=[{"title": "M", "tmdbId": 77, "path": "/Volumes/Chess/Movies/M", "qualityProfileId": 1,
+                                 "tags": [], "monitored": kw.get("movie_monitored", True),
+                                 "minimumAvailability": "released"}])
         new_r = FakeArr("Radarr", dirs["new-radarr"], catalog, disk, 3000, roots=("/Volumes/Chess/Movies",),
-                        profiles=("HD",))
+                        profiles=("HD",), events=events, files_missing=kw.get("missing", ()))
         return {"old-sonarr": old_s, "new-sonarr": new_s, "old-radarr": old_r, "new-radarr": new_r}
 
-    def run(fakes, *extra, state=None, apply=True, sonarr=True, radarr=True, new_sonarr=None):
-        """The script, for chess, on `fakes` (dispatched by address) and a state file holding `state`."""
-        by_url = {}
-        for name, f in fakes.items():
-            by_url[sp.instance_address(f.folder)[0]] = f
+    def run(fakes, *extra, state=None, apply=True, sonarr=True, radarr=True, new_sonarr=None, spath=None):
+        """The script, for chess, on `fakes` (dispatched by address) and a state file holding `state`
+        (None: none written; {} by default)."""
+        by_url = {sp.instance_address(f.folder)[0]: f for f in fakes.values()}
         real_call = sp.Arr.call
         sp.Arr.call = lambda self, method, p, params=None, body=None: by_url[self.url].handle(method, p, params, body)
-        sdir = os.path.join(base, f"state-{time.time()}")
-        os.makedirs(sdir)
-        spath = os.path.join(sdir, "state.json")
-        if state is not None:
+        if spath is None:
+            sdir = os.path.join(base, f"state-{time.time()}")
+            os.makedirs(sdir)
+            spath = os.path.join(sdir, "state.json")
             with open(spath, "w") as f:
-                json.dump(state, f)
+                json.dump({} if state is None else state, f)
         argv = ["chess", "--volume", "/Volumes/Chess", "--state", spath] + (["--apply"] if apply else [])
         if sonarr:
             argv += ["--old-sonarr", fakes["old-sonarr"].folder, "--new-sonarr", new_sonarr or fakes["new-sonarr"].folder]
         if radarr:
             argv += ["--old-radarr", fakes["old-radarr"].folder, "--new-radarr", fakes["new-radarr"].folder]
+        real_write = sp.write_state
+
+        def write(p, st):              # (the order of things: a state write among the instances' calls)
+            fakes["old-sonarr"].events.append(("state", "write"))
+            real_write(p, st)
+        sp.write_state = write
         try:
             rc, err, out = run_quiet(sp.main, argv + list(extra))
         finally:
-            sp.Arr.call = real_call
+            sp.Arr.call, sp.write_state = real_call, real_write
         after = json.load(open(spath)) if os.path.exists(spath) else None
         return rc, err, out, after, spath
 
     def changes(f):
         return [c for c in f.calls if c[0] != "GET"]
 
-    # whose titles: under chess's volume, not chess2's (/Volumes/Chess/ isn't /Volumes/Chess2/)
-    f = instances()
-    rc, err, out, _, _ = run(f, apply=False)
-    check(ver, "split: a user's titles are those under their volume (a trailing slash: not /Volumes/Chess2)",
-          err is None and rc == 0 and "series A" in out and "series B" not in out and "series C" not in out
-          and "movie M" in out, f"rc={rc} {err!r}\n{out}")
-    check(ver, "split: a dry run changes nothing anywhere (no tag made, no state written)",
-          not any(changes(x) for x in f.values()) and "dry run" in out, f"{[changes(x) for x in f.values()]}")
+    def mon(f, sid):
+        return sorted((e["seasonNumber"], e["episodeNumber"]) for e in f.eps[sid] if e["monitored"])
 
-    # refusals before anything changes: a root folder, a profile name missing; old == new; the lock
-    for name, kw, want in (("root folder", {"roots": ()}, "no root folder /Volumes/Chess/Series"),
-                           ("profile", {"profiles": ("SD",)}, "no quality profile named HD")):
-        f = instances(**kw)
-        rc, err, out, _, _ = run(f)
-        check(ver, f"split: a missing {name} in the new instance refuses everything, naming it",
-              err is None and rc == 2 and want in out and not any(changes(x) for x in f.values()), f"rc={rc}\n{out}")
+    def tid(f, title):
+        return next((i for i, x in f.items.items() if x["title"] == title), None)
+
+    def lock_free(spath):
+        try:
+            with open(spath + ".lock", "a") as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+
+    # whose titles, and a dry run: under chess's volume (not chess2's), nothing changed anywhere (no
+    # rescan, no tag, no state written), the lock let go
     f = instances()
-    rc, err, out, _, _ = run(f, new_sonarr=dirs["old-sonarr"])
-    check(ver, "split: the same instance as old and new is refused",
-          err is None and rc == 2 and "same instance" in out and not any(changes(x) for x in f.values()), f"rc={rc}\n{out}")
+    rc, err, out, after, spath = run(f, apply=False, state={"deferred": [5]})
+    check(ver, "split: a user's titles are those under their volume (a trailing slash: not /Volumes/Chess2)",
+          err is None and rc == 0 and "series A" in out and "series D" in out and "series B" not in out
+          and "series C" not in out and "movie M" in out, f"rc={rc} {err!r}\n{out}")
+    check(ver, "split: a dry run changes nothing anywhere (no rescan, no tag, no state written), and lets go of the lock",
+          not any(changes(x) for x in f.values()) and "dry run" in out and after == {"deferred": [5]}
+          and not any(e[0] == "state" for e in f["old-sonarr"].events) and lock_free(spath),
+          f"{[changes(x) for x in f.values()]} {after}")
+
+    # refusals before anything changes
+    def refused(name, want, **kw):
+        state = kw.pop("state", {})
+        f = instances(**kw)
+        rc, err, out, _, _ = run(f, state=state, **({"new_sonarr": dirs["old-sonarr"]} if name == "same" else {}))
+        check(ver, f"split: refused, nothing changed: {name}",
+              err is None and rc == 2 and want in out and not any(changes(x) for x in f.values()), f"rc={rc}\n{out}")
+    refused("a title under no root folder of the new instance", "no root folder that /Volumes/Chess/Series",
+            roots=("/Volumes/Chess/Ser",))
+    refused("a missing profile name", "no quality profile named HD", profiles=("SD",))
+    refused("same", "same instance")
+    refused("a state migrated already", "migrated already", state={"users": {"max": {"deferred": [1]}}})
+    f = instances()
+    rc, err, out, _, _ = run(f, spath=os.path.join(base, "nowhere", "state.json"))
+    check(ver, "split: refused, nothing changed: a missing state file",
+          err is None and rc == 2 and "no state file" in out and not any(changes(x) for x in f.values()), out)
     sdir = os.path.join(base, "locked")
     os.makedirs(sdir, exist_ok=True)
+    with open(os.path.join(sdir, "state.json"), "w") as fh:
+        json.dump({}, fh)
     held = open(os.path.join(sdir, "state.json.lock"), "a")
     fcntl.flock(held, fcntl.LOCK_EX)
     try:
-        f = instances()
-        by_url = {sp.instance_address(x.folder)[0]: x for x in f.values()}
-        real_call = sp.Arr.call
-        sp.Arr.call = lambda self, method, p, params=None, body=None: by_url[self.url].handle(method, p, params, body)
-        try:
-            rc, err, out = run_quiet(sp.main, ["chess", "--volume", "/Volumes/Chess", "--state",
-                                               os.path.join(sdir, "state.json"), "--apply", "--old-sonarr",
-                                               dirs["old-sonarr"], "--new-sonarr", dirs["new-sonarr"]])
-        finally:
-            sp.Arr.call = real_call
+        outs = [run(instances(), spath=os.path.join(sdir, "state.json"), apply=a) for a in (True, False)]
     finally:
         held.close()
-    check(ver, "split: refused while windarr runs (its lock is taken)",
-          err is None and rc == 2 and "windarr is running" in out and not any(changes(x) for x in f.values()), out)
+    check(ver, "split: refused while windarr runs (its lock is taken), a dry run too",
+          all(o[1] is None and o[0] == 2 and "windarr is running" in o[2] for o in outs), f"{[o[2] for o in outs]}")
 
-    # a queued title isn't moved (the rest are)
+    # a title queued at the start isn't moved (the rest are)
     f = instances(queue=[{"seriesId": 101}])
     rc, err, out, _, _ = run(f)
     check(ver, "split: a title with something in the old queue isn't moved, the rest are (exit 1)",
           err is None and rc == 1 and "queue" in out and 101 in f["old-sonarr"].items
-          and 301 not in f["old-radarr"].items, f"rc={rc} {err!r}\n{out}")
+          and tid(f["old-sonarr"], "D") is None and 301 not in f["old-radarr"].items, f"rc={rc} {err!r}\n{out}")
 
-    # the move: added at the same path, nothing monitored, no search, tags by label (no-window made);
-    # monitoring copied by season and episode number (ids differ); verified; removed from the old one
-    # without its files; held-back episodes (deferred, paused) of chess's series monitored again
-    f = instances()
+    # the whole move
+    f = instances(importlists=[{"name": "Trakt", "enabled": True, "enableAutomaticAdd": True}],
+                  profiles=({"name": "HD", "upgradeAllowed": True},))
     old_eps = {(e["seasonNumber"], e["episodeNumber"]): e["id"] for e in f["old-sonarr"].eps[101]}
+    for k in ((1, 3),):                 # (windarr held S1E3 back: unmonitored, deferred)
+        next(e for e in f["old-sonarr"].eps[101] if (e["seasonNumber"], e["episodeNumber"]) == k)["monitored"] = False
     state = {"deferred": [old_eps[(1, 3)], 999], "paused_upgrades": [old_eps[(1, 1)]],
              "following": {"101": {"user": "chess", "after": 1, "title": "A"}, "103": {"user": "max", "after": 2}},
              "dropped": {"101": {"user": "chess", "title": "A", "ts": 1, "eps": [old_eps[(1, 1)]],
-                                 "wanted": [old_eps[(2, 1)]]},
-                         "103": {"user": "max", "title": "C", "ts": 1, "eps": [5]}},
-             "users": {"max": {"deferred": [7]}}}
-    rc, err, out, after, _ = run(f, state=state)
+                                 "wanted": [old_eps[(2, 1)]]}}}
+    state["following"]["101x"] = {"user": "max"}     # (another user's record: untouched)
+    tid_d = tid(f["old-sonarr"], "D")
+    rc, err, out, after, spath = run(f, state=state)
+    new_id = tid(f["new-sonarr"], "A")
     adds = [c for c in f["new-sonarr"].calls if c[:2] == ("POST", "/series")]
-    body = adds[0][3] if adds else {}
-    new_id = next(iter(f["new-sonarr"].items), None)
-    new_eps = f["new-sonarr"].eps.get(new_id, [])
-    mon_new = sorted((e["seasonNumber"], e["episodeNumber"]) for e in new_eps if e["monitored"])
-    by_num = {(e["seasonNumber"], e["episodeNumber"]): e["id"] for e in new_eps}
+    body = next((c[3] for c in adds if c[3]["title"] == "A"), {})
+    body_d = next((c[3] for c in adds if c[3]["title"] == "D"), {})
+    new_eps = {(e["seasonNumber"], e["episodeNumber"]): e for e in f["new-sonarr"].eps.get(new_id, [])}
     cmds = [c[3]["name"] for x in f.values() for c in x.calls if c[:2] == ("POST", "/command")]
     deletes = [(c[1], c[2]) for x in f.values() for c in x.calls if c[0] == "DELETE"]
-    check(ver, "split: added at the same path, nothing monitored, no search, profile and tags by name (no-window made)",
-          err is None and rc == 0 and len(adds) == 1 and body.get("path") == "/Volumes/Chess/Series/A"
+    check(ver, "split: added at the same path under its root folder, unmonitored, no search, profile and tags by name "
+               "(no-window made)",
+          err is None and rc == 0 and body.get("path") == "/Volumes/Chess/Series/A" and body.get("monitored") is False
           and body.get("qualityProfileId") == 1 and all(not x["monitored"] for x in body.get("seasons", [1]))
           and body.get("addOptions") == {"monitor": "none", "searchForMissingEpisodes": False,
                                          "searchForCutoffUnmetEpisodes": False}
+          and body_d.get("rootFolderPath") == "/Volumes/Chess/Series"
           and sorted(f["new-sonarr"].tags[i] for i in body.get("tags", [])) == ["chess", "no-window"]
           and all("Search" not in c for c in cmds), f"rc={rc} {err!r} body={body} cmds={cmds}\n{out}")
     check(ver, "split: monitoring copied by season and episode number (ids differ), the season flags too; episodes "
                "monitored or not by hand against their season's flag (specials too) stay so",
-          mon_new == [(0, 1), (1, 1), (1, 3), (2, 1)] and new_id is not None and new_id != 101
-          and [x["monitored"] for x in f["new-sonarr"].items[new_id]["seasons"]] == [False, True, False],
-          f"mon={mon_new} {f['new-sonarr'].items.get(new_id)}")
-    check(ver, "split: held-back episodes of the user's series are monitored again; other users' ids stay",
-          after is not None and after.get("deferred") == [999] and after.get("paused_upgrades") == [],
-          f"{after}")
+          new_id is not None and mon(f["new-sonarr"], new_id) == [(0, 1), (1, 1), (2, 1)]
+          and [x["monitored"] for x in f["new-sonarr"].items[new_id]["seasons"]] == [False, True, False]
+          and f["new-sonarr"].items[new_id]["monitored"] is True, f"{f['new-sonarr'].items.get(new_id)}\n{out}")
+    users = (after or {}).get("users", {}).get("chess", {})
+    check(ver, "split: held-back episodes stay unmonitored in both instances; their ids go to the user's lists under "
+               "the new ids, other ids stay",
+          not new_eps.get((1, 3), {}).get("monitored", True) and users.get("deferred") == [new_eps[(1, 3)]["id"]]
+          and users.get("paused_upgrades") == [new_eps[(1, 1)]["id"]] and after.get("deferred") == [999]
+          and after.get("paused_upgrades") == [], f"{after}")
+    check(ver, "split: windarr's following and dropped records move to the user, under the new ids; other users' stay",
+          users.get("following") == {str(new_id): {"after": 1, "title": "A"}}
+          and users.get("dropped") == {str(new_id): {"title": "A", "ts": 1, "eps": [new_eps[(1, 1)]["id"]],
+                                                     "wanted": [new_eps[(2, 1)]["id"]]}}
+          and after.get("following") == {"103": {"user": "max", "after": 2}, "101x": {"user": "max"}}
+          and after.get("dropped") == {}, f"{after}")
     check(ver, "split: verified titles leave the old instance, never with their files",
-          sorted(deletes) == [("/movie/301", {"deleteFiles": "false", "addImportExclusion": "false"}),
-                              ("/series/101", {"deleteFiles": "false", "addImportListExclusion": "false"})]
-          and sorted(t["title"] for t in f["old-sonarr"].items.values()) == ["B", "C"]
-          and not any("true" in str(p) for _, p in deletes), f"{deletes}")
-    users = (after or {}).get("users", {})
-    check(ver, "split: windarr's following and dropped records move to the user, under the new ids",
-          users.get("chess", {}).get("following") == {str(new_id): {"after": 1, "title": "A"}}
-          and users.get("chess", {}).get("dropped") == {str(new_id): {"title": "A", "ts": 1, "eps": [by_num[(1, 1)]],
-                                                                       "wanted": [by_num[(2, 1)]]}}
-          and after.get("following") == {"103": {"user": "max", "after": 2}}
-          and list(after.get("dropped")) == ["103"] and users.get("max") == {"deferred": [7]}, f"{after}")
+          sorted(p for p, _ in deletes) == sorted(["/movie/301", "/series/101", f"/series/{tid_d}"])
+          and all(q == ({"deleteFiles": "false", "addImportExclusion": "false"} if p.startswith("/movie") else
+                        {"deleteFiles": "false", "addImportListExclusion": "false"}) for p, q in deletes)
+          and sorted(t["title"] for t in f["old-sonarr"].items.values()) == ["B", "C"], f"{deletes}")
+    ev = [e for e in f["old-sonarr"].events if e[0] == "state" or e[1] in (dirs["old-sonarr"], dirs["new-sonarr"])]
+    i_put = max((i for i, e in enumerate(ev) if e[2:4] == ("PUT", f"/series/{new_id}") and (e[4] or {}).get("monitored")),
+                default=-1)
+    i_write = max((i for i, e in enumerate(ev[:i_put]) if e[0] == "state"), default=-1)
+    i_del = next((i for i, e in enumerate(ev) if e[2:4] == ("DELETE", "/series/101")), -1)
+    i_check = max((i for i, e in enumerate(ev[:i_write]) if e[2:4] == ("GET", "/episode")), default=-1)
+    check(ver, "split: in order: checked, the state written, the series' own flag set, then removed from the old one",
+          -1 < i_check < i_write < i_put < i_del, f"{ev}")
+    check(ver, "split: warnings in the plan: the old instance's import lists, and a quality profile that differs",
+          "warning: the old Sonarr has import lists" in out and "Trakt" in out
+          and "warning: the quality profile HD differs" in out, out)
 
-    radd = [c[3] for c in f["new-radarr"].calls if c[:2] == ("POST", "/movie")]
-    check(ver, "split: a movie is added at the same path, its monitored flag kept, without a search",
-          len(radd) == 1 and radd[0]["path"] == "/Volumes/Chess/Movies/M" and radd[0]["monitored"] is False
-          and radd[0]["addOptions"]["searchForMovie"] is False and radd[0]["minimumAvailability"] == "released"
-          and not f["old-radarr"].items, f"{radd}")
-
-    # an instance that stops answering stops the script; what was done so far is kept (the state too)
+    # another user's follow under the moved series' id (0.6 kept one owner per id) stays where it is
     f = instances()
-    f["new-radarr"].fail[("POST", "/movie")] = sp.Unreachable("new Radarr doesn't answer")
-    state = {"following": {"101": {"user": "chess", "after": 1, "title": "A"}}}
-    rc, err, out, after, _ = run(f, state=state)
-    check(ver, "split: an instance that stops answering stops it, keeping what was done (the series moved, recorded)",
-          err is None and rc == 1 and "stopped" in out and 101 not in f["old-sonarr"].items
-          and 301 in f["old-radarr"].items and list((after or {}).get("users", {}).get("chess", {}).get("following", {}))
-          == [str(next(iter(f["new-sonarr"].items)))], f"rc={rc} {after}\n{out}")
+    rc, err, out, after, _ = run(f, radarr=False, state={"following": {"101": {"user": "max", "after": 3}}})
+    check(ver, "split: another user's record under a moved series' id isn't touched",
+          err is None and rc == 0 and after.get("following") == {"101": {"user": "max", "after": 3}}
+          and "following" not in after.get("users", {}).get("chess", {}), f"{after}")
 
-    # anything else stopping it midway (Ctrl-C, a bug): the series already moved keep their re-keyed
-    # records in the state file, and the lock is let go
+    # verification: a file the new scan doesn't find, or takes for another episode (the same count),
+    # fails; the copy stays unmonitored at series (or movie) level, the title in the old instance
+    f = instances(missing=("/Volumes/Chess/Series/A", "/Volumes/Chess/Movies/M"))
+    rc, err, out, _, _ = run(f)
+    na, nm = tid(f["new-sonarr"], "A"), tid(f["new-radarr"], "M")
+    check(ver, "split: a title that doesn't verify stays in the old instance, its copy unmonitored (a movie's too); exit 1",
+          err is None and rc == 1 and 101 in f["old-sonarr"].items and 301 in f["old-radarr"].items
+          and "step 3" in out and "Manual Import" in out and na and f["new-sonarr"].items[na]["monitored"] is False
+          and nm and f["new-radarr"].items[nm]["monitored"] is False, f"rc={rc}\n{out}")
+    f = instances()
+    f["new-sonarr"].remap["/Volumes/Chess/Series/A"] = {(1, 2): (1, 3)}   # ("A - 103.mkv": taken for S01E03)
+    rc, err, out, _, _ = run(f, radarr=False)
+    check(ver, "split: a file the new instance takes for another episode fails verification (the same count)",
+          err is None and rc == 1 and 101 in f["old-sonarr"].items and "S01E02" in out and "S01E03" in out, out)
+    f = instances()
+    f["new-sonarr"].ignore_monitor = {(1, 2)}                        # (its monitoring doesn't take)
+    rc, err, out, _, _ = run(f, radarr=False)
+    check(ver, "split: monitoring that differs after the copy fails verification",
+          err is None and rc == 1 and 101 in f["old-sonarr"].items and "step 4" in out, out)
+
+    # the old instance rescans first: a file deleted since its last scan doesn't fail verification
+    f = instances()
+    f["old-sonarr"].disk["/Volumes/Chess/Series/A"] = {(1, 1)}        # (S1E2 deleted by a cleaner meanwhile)
+    rc, err, out, _, _ = run(f, radarr=False)
+    check(ver, "split: the old instance rescans the title first (what it knows matches the disk)",
+          err is None and rc == 0 and 101 not in f["old-sonarr"].items, out)
+
+    # a copy already in the new instance at another path: refused, it stays in the old one
+    disk = {"/Volumes/Chess/Series/A": {(1, 1), (1, 2)}, "/Volumes/Chess/TV/A": {(1, 1)},
+            "/Volumes/Chess/Series/sub/D": {(1, 1)}, "/Volumes/Chess/Movies/M": True}
+    f = instances(disk=disk, new_titles=[{"title": "A", "tvdbId": 500, "path": "/Volumes/Chess/TV/A", "tags": [],
+                                          "qualityProfileId": 1, "monitored": True, "seasons": [], "_mon": set()}])
+    rc, err, out, _, _ = run(f, radarr=False)
+    check(ver, "split: a copy in the new instance at another path: refused for that title, it stays in the old one",
+          err is None and rc == 1 and 101 in f["old-sonarr"].items and "/Volumes/Chess/TV/A" in out
+          and tid(f["old-sonarr"], "D") is None, out)
+
+    # something queued for it while it's being moved: stopped before the removal (records written)
+    f = instances()
+    orig = f["new-sonarr"].handle
+
+    def grab(method, p, params, body):
+        if (method, p) == ("PUT", "/episode/monitor"):
+            f["old-sonarr"].queue[:] = [{"seriesId": 101}]
+        return orig(method, p, params, body)
+    f["new-sonarr"].handle = grab
+    rc, err, out, after, _ = run(f, radarr=False, state={"following": {"101": {"user": "chess", "after": 1}}})
+    na = tid(f["new-sonarr"], "A")
+    check(ver, "split: something queued for a title meanwhile stops it before the removal (copy unmonitored, records kept)",
+          err is None and rc == 1 and 101 in f["old-sonarr"].items and "step 6" in out
+          and f["new-sonarr"].items[na]["monitored"] is False
+          and list(after["users"]["chess"]["following"]) == [str(na)], out)
+
+    # what only the new instance knows: an episode keeps what its season's flag gives it; a season is
+    # monitored when the series monitors new seasons
+    new_cat = {**catalog, 500: catalog[500] + [(1, 4), (3, 1)]}
+    for items, want in (("all", True), ("none", False)):
+        f = instances(new_catalog=new_cat, new_items=items)
+        rc, err, out, _, _ = run(f, radarr=False)
+        na = tid(f["new-sonarr"], "A")
+        e = {(x["seasonNumber"], x["episodeNumber"]): x["monitored"] for x in f["new-sonarr"].eps.get(na, [])}
+        check(ver, f"split: an episode only the new instance knows keeps its season's flag; a new season follows "
+                   f"monitorNewItems ({items})",
+              err is None and rc == 0 and e.get((1, 4)) is True and e.get((3, 1)) is want and "only the new" in out,
+              f"rc={rc} {e}\n{out}")
+
+    # anything stopping it: the moved titles' records are in the state file (written per title)
     f = instances()
     f["new-radarr"].fail[("POST", "/movie")] = KeyboardInterrupt()
-    state = {"following": {"101": {"user": "chess", "after": 1, "title": "A"}}}
+    sdir = os.path.join(base, f"kb-{time.time()}")
+    os.makedirs(sdir)
+    spath = os.path.join(sdir, "state.json")
+    with open(spath, "w") as fh:
+        json.dump({"following": {"101": {"user": "chess", "after": 1, "title": "A"}}}, fh)
     try:
-        rc, err, out, after, spath = run(f, state=state)
+        run(f, spath=spath)
     except KeyboardInterrupt:
-        rc, err, out, after, spath = "interrupted", None, "", None, None
-    if spath is None:                   # (run() didn't get to read the state: find it)
-        spath = sorted(glob.glob(os.path.join(base, "state-*", "state.json")))[-1]
-        after = json.load(open(spath))
-    lock_free = True
-    try:
-        with open(spath + ".lock", "a") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        lock_free = False
-    check(ver, "split: stopped midway by anything (Ctrl-C here), the moved series' records are still written, the "
-               "lock let go",
-          101 not in f["old-sonarr"].items and lock_free
-          and list((after or {}).get("users", {}).get("chess", {}).get("following", {}))
-          == [str(next(iter(f["new-sonarr"].items)))], f"rc={rc} {after}")
+        pass
+    after = json.load(open(spath))
+    check(ver, "split: stopped midway (Ctrl-C), the moved series' records are in the state file, the lock let go",
+          101 not in f["old-sonarr"].items and lock_free(spath)
+          and list(after.get("users", {}).get("chess", {}).get("following", {})) == [str(tid(f["new-sonarr"], "A"))],
+          f"{after}")
+    # SIGTERM (or SIGHUP) is a clean stop too: exit 1, the moved series' records written
+    f = instances()
+    orig_movie = f["new-radarr"].handle
+    f["new-radarr"].handle = lambda m, p, params, b: (os.kill(os.getpid(), signal.SIGTERM), orig_movie(m, p, params, b))[1] \
+        if (m, p) == ("POST", "/movie") else orig_movie(m, p, params, b)
+    rc, err, out, after, spath = run(f, state={"following": {"101": {"user": "chess", "after": 1, "title": "A"}}})
+    check(ver, "split: SIGTERM stops it cleanly: what was moved is recorded, the lock let go, exit 1",
+          err is None and rc == 1 and "SIGTERM" in out and 301 in f["old-radarr"].items and lock_free(spath)
+          and list(after.get("users", {}).get("chess", {}).get("following", {})) == [str(tid(f["new-sonarr"], "A"))],
+          f"rc={rc} {err!r} {after}\n{out}")
+    # ... and a process killed outright (kill -9, a power cut) after the series were removed keeps them too
+    sdir = os.path.join(base, f"kill-{time.time()}")
+    os.makedirs(sdir)
+    spath = os.path.join(sdir, "state.json")
+    with open(spath, "w") as fh:
+        json.dump({"following": {"101": {"user": "chess", "after": 1, "title": "A"}}}, fh)
+    pid = os.fork()
+    if pid == 0:                        # (the child: killed while the movie is being added)
+        try:
+            f = instances()
+            orig = f["new-radarr"].handle
+            f["new-radarr"].handle = lambda m, p, params, b: os._exit(137) if (m, p) == ("POST", "/movie") \
+                else orig(m, p, params, b)
+            with contextlib.redirect_stdout(io.StringIO()):
+                run(f, spath=spath)
+        finally:
+            os._exit(1)
+    _, status = os.waitpid(pid, 0)
+    after = json.load(open(spath))
+    check(ver, "split: killed outright after the series were removed, their records are in the state file already",
+          os.waitstatus_to_exitcode(status) == 137 and "101" not in after.get("following", {})
+          and len(after.get("users", {}).get("chess", {}).get("following", {})) == 1, f"{after}")
 
-    # a title whose scan doesn't find its files stays in the old instance; exit 1
-    f = instances(missing=("/Volumes/Chess/Series/A",))
-    rc, err, out, _, _ = run(f, state={})
-    check(ver, "split: a title that doesn't verify stays in the old instance, and the script exits 1",
-          err is None and rc == 1 and 101 in f["old-sonarr"].items and "NOT moved" in out
-          and not any(c[:2] == ("DELETE", "/series/101") for c in f["old-sonarr"].calls), f"rc={rc}\n{out}")
+    # an instance that stops answering stops it; what was done is kept
+    f = instances()
+    f["new-radarr"].fail[("POST", "/movie")] = sp.Unreachable("new Radarr doesn't answer")
+    rc, err, out, after, _ = run(f, state={"following": {"101": {"user": "chess", "after": 1, "title": "A"}}})
+    check(ver, "split: an instance that stops answering stops it, keeping what was done; it says not to migrate yet",
+          err is None and rc == 1 and "stopped" in out and 101 not in f["old-sonarr"].items
+          and 301 in f["old-radarr"].items and "Do NOT run windarr --migrate-state" in out
+          and list(after.get("users", {}).get("chess", {}).get("following", {})) == [str(tid(f["new-sonarr"], "A"))],
+          f"rc={rc} {after}\n{out}")
 
-    # twice: an app's error answer while removing leaves the title in both; the next run finds it in the
-    # new instance (not added again), verifies it and removes it from the old one
+    # twice: the removal fails (an error answer); the next run uses the copy, repairs it, removes the title
     f = instances()
     f["old-sonarr"].fail[("DELETE", "/series/101")] = sp.AppError("old Sonarr DELETE /series/101: HTTP 500")
-    rc1, e1, o1, _, _ = run(f, state={}, radarr=False)
+    rc1, e1, o1, after1, spath = run(f, radarr=False, state={"following": {"101": {"user": "chess", "after": 1}}})
     del f["old-sonarr"].fail[("DELETE", "/series/101")]
-    copy = next(iter(f["new-sonarr"].items.values()))  # (and its copy's monitoring wrong meanwhile: all of S1
-    for e in f["new-sonarr"].eps[copy["id"]]:          # monitored, every season flag off)
+    na = tid(f["new-sonarr"], "A")
+    for e in f["new-sonarr"].eps[na]:       # (and its monitoring wrong meanwhile)
         e["monitored"] = e["seasonNumber"] == 1
-    for x in copy["seasons"]:
+    for x in f["new-sonarr"].items[na]["seasons"]:
         x["monitored"] = False
     for x in f.values():
         x.calls.clear()
-    rc2, e2, o2, _, _ = run(f, state={}, radarr=False)
+    rc2, e2, o2, after2, _ = run(f, radarr=False, spath=spath)
     adds2 = [c for c in f["new-sonarr"].calls if c[:2] == ("POST", "/series")]
-    check(ver, "split: running twice picks up where it stopped (not added again, its monitoring repaired, then "
-               "removed from the old one)",
-          e1 is None and rc1 == 1 and e2 is None and rc2 == 0 and not adds2 and 101 not in f["old-sonarr"].items
-          and len(f["new-sonarr"].items) == 1, f"rc={rc1},{rc2}\n{o1}\n{o2}")
+    check(ver, "split: running twice picks up where it stopped (the copy used, its monitoring repaired, then removed "
+               "from the old one; the records once, under the new id)",
+          e1 is None and rc1 == 1 and "Do NOT run windarr --migrate-state" in o1 and e2 is None and rc2 == 0
+          and not adds2 and 101 not in f["old-sonarr"].items and mon(f["new-sonarr"], na) == [(0, 1), (1, 1), (2, 1)]
+          and list(after2["users"]["chess"]["following"]) == [str(na)] and "nothing left" in o2,
+          f"rc={rc1},{rc2}\n{o1}\n{o2}")
+
+    # the movie: added unmonitored at the same path; its own flag set once it's checked
+    f = instances(collections=[{"title": "Saga", "monitored": True, "movies": [{"tmdbId": 77}]}])
+    rc, err, out, _, _ = run(f, sonarr=False)
+    radd = [c[3] for c in f["new-radarr"].calls if c[:2] == ("POST", "/movie")]
+    nm = tid(f["new-radarr"], "M")
+    check(ver, "split: a movie is added unmonitored at the same path without a search, its flag set once it's checked",
+          err is None and rc == 0 and len(radd) == 1 and radd[0]["path"] == "/Volumes/Chess/Movies/M"
+          and radd[0]["monitored"] is False and radd[0]["addOptions"]["searchForMovie"] is False
+          and f["new-radarr"].items[nm]["monitored"] is True and not f["old-radarr"].items
+          and "warning: the old Radarr has monitored collections (Saga)" in out, f"{radd}\n{out}")
 
 
 TESTS = (t_cleanup, t_ghost_done, t_lookup_and_media, t_setup, t_throttle, t_prune, t_users, t_room, t_one_app, t_config, t_review5, t_review6, t_clients, t_adapters, t_plugins, t_notifiers, t_folders, t_review9, t_window, t_jf, t_review10, t_review11, t_qbit_login, t_sigterm, t_free_early, t_whole, t_bad, t_transmission, t_later_seasons, t_follow, t_ahead_hours, t_general_review, t_final_review, t_blocked_imports, t_api_errors, t_instances, t_seerr_rows, t_setup_users, t_state_users, t_rename, t_failures, t_routing, t_setup_errors, t_split)

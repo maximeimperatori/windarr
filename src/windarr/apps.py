@@ -336,7 +336,12 @@ def seerr_media(A, d):
     Everything, sorted by when it changed: no filter (SeerrNG refuses "all", stock Seerr's default is
     everything), and a sort both know (SeerrNG refuses a query without one)."""
     if "_seerr_media" not in d:
-        d["_seerr_media"] = util.paged(A["seerr"], "/media", sort="modified")
+        rows, seen = [], set()
+        for m in util.paged(A["seerr"], "/media", sort="modified"):
+            if m.get("id") not in seen:   # (a row Seerr changed while it was paged comes twice: once)
+                seen.add(m.get("id"))
+                rows.append(m)
+        d["_seerr_media"] = rows
     return d["_seerr_media"]
 
 

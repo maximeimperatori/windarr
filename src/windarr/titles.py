@@ -141,7 +141,8 @@ def route_requests(A, shared, st, dry):
     list as gathered (failed: still open, so its requester keeps their share in the title,
     apps.who_has, and nothing this run takes it as approved: Seerr sends it to Sonarr/Radarr only
     after answering, so a search now would come before its seasons are monitored); the next run
-    sees it approved. Any other
+    sees it approved; only its updatedAt is set to now in the run's data, so its media row counts as
+    just changed (row_touched: no tidy clears it this run). Any other
     answer is a refusal: one push per request (st["route_pushed"], request ids, kept while they're
     still failed without a destination), tried again every full run. A run-level step, on full
     runs only. A dry run says what it would send. Returns the routed request ids."""
@@ -191,6 +192,8 @@ def route_requests(A, shared, st, dry):
                                  f"covers them)")
             if why is not None:
                 util.log(f"  Seerr refused it: {why[:150]}")
+            else:                      # (its media row just changed: its requester's tidy leaves it, row_touched)
+                r["updatedAt"] = util.utc_iso(time.time())
         if why is not None:
             stuck.add(r["id"])
             if r["id"] not in pushed:
