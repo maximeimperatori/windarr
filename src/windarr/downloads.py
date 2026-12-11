@@ -21,7 +21,9 @@ def misplaced_downloads(d, st, dry):
     (its import would be a copy, on someone else's volume). Pushed once per download, not a setup
     problem: one download can land there without the setup being wrong (a title moved to another
     user while it was downloading), and windarr can't move it. Failed downloads don't count: one
-    stays in the client's unfinished folder, and Sonarr/Radarr grab another release."""
+    stays in the client's unfinished folder (Sonarr/Radarr grab another release if "Redownload
+    Failed" is on). Nor does a usenet download until it's complete: SABnzbd keeps a job in its
+    unfinished folder while verifying and unpacking it, and after a failed unpack (a full disk)."""
     seen = st.get("misplaced_seen")
     seen = seen if isinstance(seen, dict) else {}
     now = time.time()
@@ -31,9 +33,11 @@ def misplaced_downloads(d, st, dry):
         owner = util.owner_of(apps.series_path(d, q.get("seriesId")) or (q.get("movie") or {}).get("path"))
         if not dl or q.get("ghost") or not owner or not out:
             continue
-        if str(q.get("status") or "").casefold() == "failed" \
-                or str(q.get("trackedDownloadState") or "").casefold().startswith("failed"):
-            continue                   # a failed download stays where it was (SABnzbd's incomplete folder)
+        status = str(q.get("status") or "").casefold()
+        if status == "failed" or str(q.get("trackedDownloadState") or "").casefold().startswith("failed"):
+            continue                   # a failed download stays where it was (SABnzbd's unfinished folder)
+        if q.get("protocol") == "usenet" and status != "completed":
+            continue                   # verifying, unpacking, or failed for a full disk ("warning"): not there yet
         if not util.in_folders(out, settings.USERS[owner]["downloads"]) and dl not in seen:
             seen[dl] = int(now)
             msgs.append(f"{q.get('title', dl)[:70]} is for {owner} but downloads to {out[:80]}, outside their "
