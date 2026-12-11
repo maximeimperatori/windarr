@@ -305,6 +305,58 @@ def folder_bytes(path):
     return total
 
 
+JUNK_FILES = (".DS_Store",)        # (and "._*": macOS metadata, not content)
+
+
+def junk(name):
+    return name in JUNK_FILES or name.startswith("._")
+
+
+def tree_state(path):
+    """(newest mtime anywhere in `path`, whether it holds a file other than macOS's metadata
+    files), without following links. (None, True) when any of it can't be read."""
+    try:
+        newest = os.lstat(path).st_mtime
+    except OSError:
+        return None, True
+    if not os.path.isdir(path) or os.path.islink(path):
+        return newest, True
+    bad = []
+    files = False
+    for root, dirs, fs in os.walk(path, onerror=bad.append):
+        for n in dirs + fs:
+            try:
+                newest = max(newest, os.lstat(os.path.join(root, n)).st_mtime)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None, True
+        files = files or any(not junk(f) for f in fs)
+    return (None, True) if bad else (newest, files)
+
+
+def remove_empty_tree(path):
+    """Remove a folder holding nothing but folders and macOS metadata files, bottom up with rmdir,
+    which refuses a folder something was written into meanwhile. Returns whether it's gone."""
+    try:
+        for root, dirs, fs in os.walk(path, topdown=False):
+            for f in fs:
+                if not junk(f):
+                    return False
+                os.remove(os.path.join(root, f))
+            for n in dirs:
+                p = os.path.join(root, n)
+                if os.path.islink(p):
+                    return False
+                os.rmdir(p)
+        os.rmdir(path)
+        return True
+    except FileNotFoundError:
+        return not os.path.exists(path)
+    except OSError:
+        return False
+
+
 def tree_bytes(path):
     """Disk use of a file or folder, counting only single-link files (hardlinked ones are in the
     library already). Files vanishing meanwhile are skipped; unreadable folders raise."""

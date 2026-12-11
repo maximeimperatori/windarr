@@ -185,7 +185,7 @@ client whose states and fields differ from qBittorrent's.
 
 | member | what it does |
 | --- | --- |
-| `leftovers(folders)` | paths (folders or files) that windarr should remove from a user's download folders: what the client left behind and won't use again, such as failed jobs. `folders` is that user's download folders. windarr logs each one with its size and removes it. Return only what's safe to delete. A job the client may still be working on must not be in the list. |
+| `leftovers(folders)` | paths (folders or files) that windarr should remove from a user's download folders: what the client left behind and won't use again, such as failed jobs. `folders` is that user's download folders. windarr logs each one with its size and removes it: a folder holding no files (macOS's `.DS_Store` and `._*` aside) folder by folder, so anything written into it meanwhile stops the removal, and anything else whole. Return only what's safe to delete. A job the client may still be working on must not be in the list. |
 
 ## Notifiers
 

@@ -6,8 +6,8 @@ from .. import settings, util
 
 
 class SABnzbd:
-    """The usenet extras: removing failed jobs' leftovers (its _FAILED_ folders) from the users'
-    download folders (cleanup_downloads); plus a setup check of its category folders, read from
+    """The usenet extras: removing what it leaves behind (failed jobs' _FAILED_ folders, empty
+    _UNPACK_ folders) from the users' download folders (cleanup_downloads); plus a setup check of its category folders, read from
     sabnzbd.ini ([clients.Sabnzbd] config: Sonarr/Radarr hide its API key)."""
     kind, name = "usenet", "SABnzbd"
     config_keys = ("config",)          # [clients.Sabnzbd] (read into settings.SAB_INI)
@@ -36,10 +36,12 @@ class SABnzbd:
                                       f"{where or 'no folder (not set up in SABnzbd)'}: not in {label}'s download folders")
 
     def leftovers(self, folders):
-        """Failed jobs' _FAILED_ folders older than FAILED_AGE in `folders`, or one level down (e.g.
-        Downloads/complete), and _UNPACK_ folders as old with no file in them: SABnzbd leaves an
-        empty one behind now and then (a job with nothing to unpack and a very long name). One
-        still unpacking holds files, or is younger."""
+        """Failed jobs' _FAILED_ folders in `folders`, or one level down (e.g. Downloads/complete),
+        and _UNPACK_ folders with no file in them (Finder's .DS_Store and ._* aside): SABnzbd
+        leaves an empty one behind now and then (a job with nothing to unpack and a very long
+        name). Each must be FAILED_AGE old, judged by the newest change anywhere in it. Links, and
+        folders that can't be read all the way down, are left alone. (windarr removes an empty
+        one folder by folder, util.remove_empty_tree, so one SABnzbd starts using meanwhile stays.)"""
         def entries(folder):
             try:
                 return os.listdir(folder)
@@ -54,16 +56,14 @@ class SABnzbd:
         for c in dict.fromkeys(os.path.realpath(x) for x in places):   # (each folder once)
             for n in entries(c):
                 path = os.path.join(c, n)
-                if n.startswith(("_FAILED_", "_UNPACK_")):
-                    try:
-                        if time.time() - os.lstat(path).st_mtime <= settings.FAILED_AGE:
-                            continue
-                    except OSError:
-                        continue
-                    if n.startswith("_UNPACK_") and (not os.path.isdir(path) or os.path.islink(path)
-                                                     or any(fs for _, _, fs in os.walk(path))):
-                        continue           # (files in it: unpacking, or not ours to judge)
-                    found.append(path)
+                if not n.startswith(("_FAILED_", "_UNPACK_")) or os.path.islink(path):
+                    continue
+                newest, files = util.tree_state(path)
+                if newest is None or time.time() - newest <= settings.FAILED_AGE:
+                    continue               # (unreadable somewhere, or changed lately)
+                if n.startswith("_UNPACK_") and (not os.path.isdir(path) or files):
+                    continue               # (files in it: unpacking, or not ours to judge)
+                found.append(path)
         return found
 
 

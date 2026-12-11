@@ -1534,14 +1534,44 @@ def t_clients(aw, ver):
         os.makedirs(top + "complete/" + n, exist_ok=True)
     open(top + "complete/_UNPACK_busy/part.mkv", "w").close()
     old = time.time() - aw.FAILED_AGE - 60
-    for n in ("_UNPACK_empty", "_UNPACK_busy"):
+    for n in ("_UNPACK_empty/sub", "_UNPACK_empty", "_UNPACK_busy/part.mkv", "_UNPACK_busy"):
         os.utime(top + "complete/" + n, (old, old))
     _, err, out = run_quiet(aw.cleanup_downloads, apis(aw), {"queue": [], "rqueue": [], "_torrents": []}, {},
                             os.path.join(WORK, ver) + "/", False, "alice", set(), frozenset(), (top,))
     left = sorted(os.listdir(top + "complete"))
     check(ver, "clients: empty old _UNPACK_ folders are removed; one with files, or young, stays",
-          err is None and left == ["_UNPACK_busy", "_UNPACK_young"] and "empty unpack folder" in out,
+          err is None and left == ["_UNPACK_busy", "_UNPACK_young"] and "_UNPACK_empty (empty)" in out,
           f"err={err!r} left={left}\n{out}")
+    # from the review: Finder's files don't count (and go with it); a change deep inside makes it
+    # young; an unreadable one and a link are left alone, and nothing raises
+    top = os.path.join(WORK, ver, "unpack2") + "/"
+    c = top + "complete/"
+    for n in ("_UNPACK_finder", "_UNPACK_deep/a/b", "_UNPACK_locked/x", "real_target"):
+        os.makedirs(c + n, exist_ok=True)
+    open(c + "_UNPACK_finder/.DS_Store", "w").close()
+    open(c + "_UNPACK_finder/._x", "w").close()
+    os.symlink(c + "real_target", c + "_FAILED_link")
+    old = time.time() - aw.FAILED_AGE - 60
+    for n in ("_UNPACK_finder/.DS_Store", "_UNPACK_finder/._x", "_UNPACK_finder", "_UNPACK_deep", "_UNPACK_deep/a",
+              "_UNPACK_locked/x", "_UNPACK_locked", "real_target"):
+        os.utime(c + n, (old, old))
+    os.chmod(c + "_UNPACK_locked", 0)
+    try:
+        _, err, out = run_quiet(aw.cleanup_downloads, apis(aw), {"queue": [], "rqueue": [], "_torrents": []}, {},
+                                os.path.join(WORK, ver) + "/", False, "alice", set(), frozenset(), (top,))
+    finally:
+        os.chmod(c + "_UNPACK_locked", 0o755)
+    left = sorted(os.listdir(c))
+    check(ver, "clients: unpack cleanup: Finder files ignored, recent change deep inside, unreadable and links kept",
+          err is None and left == ["_FAILED_link", "_UNPACK_deep", "_UNPACK_locked", "real_target"],
+          f"err={err!r} left={left}\n{out}")
+    # a folder judged empty that gets a file before it's removed stays (rmdir refuses it)
+    p = c + "_UNPACK_race/sub"
+    os.makedirs(p, exist_ok=True)
+    open(p + "/part.mkv", "w").close()
+    gone, err, _ = run_quiet(aw.remove_empty_tree, c + "_UNPACK_race")
+    check(ver, "clients: removing an empty folder stops at a file written into it meanwhile",
+          err is None and gone is False and os.path.exists(p + "/part.mkv"), f"err={err!r} gone={gone}")
 
 
 # ------------------------------------------------------------------ client adapters (2026-11-29)

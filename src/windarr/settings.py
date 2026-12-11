@@ -120,7 +120,8 @@ GHOST_TRIES = 3                # Manual Import attempts for a ghost download bef
 GHOST_MIN_AGE = 5 * 60         # a ghost added this recently may be a grab Sonarr's queue doesn't show yet:
                                # its space counts, but it's neither removed nor imported before that
 UNSETTLED = ("missingFiles", "error", "checkingUP", "checkingDL", "checkingResumeData", "moving")
-FAILED_AGE = 3600              # _FAILED_ SABnzbd folders must be this old before they're removed
+FAILED_AGE = 3600              # _FAILED_ and empty _UNPACK_ SABnzbd folders must be this old (their newest
+                               # change anywhere in them) before they're removed
 PLAYED_MEMORY = 30 * 86400     # how long a played file is remembered after Jellyfin stops listing it
 DELETED_MAX_BACK = 2 * 86400   # Sonarr's MissingFromDisk history is never read further back than this
 # how often to look up releases for a requested movie that's out but still missing: often right

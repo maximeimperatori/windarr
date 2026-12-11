@@ -70,8 +70,8 @@ unwatched episodes of the seasons requested in Seerr, in order, and keeps a wind
     library hardlinks, and each frees its space when it goes (it stops seeding then; turn it
     off to seed until every one is gone). Only torrents in
     Sonarr's/Radarr's categories or their clients' Directories (never Prowlarr's or manual ones);
-    old _FAILED_ SABnzbd folders in the user's download folders are removed too. (On every volume: a
-    re-grab Sonarr/Radarr won't import, grabbed less than 3 days ago for an episode
+    old _FAILED_ and empty _UNPACK_ SABnzbd folders in the user's download folders are removed
+    too. (On every volume: a re-grab Sonarr/Radarr won't import, grabbed less than 3 days ago for an episode
     or movie with no file on disk and nothing else queued, is kept; a push if it's
     still not imported 3 h after finishing);
   - stalled torrents and fakes (with qBittorrent or Transmission; [downloads]): a queued torrent

@@ -332,7 +332,7 @@ def waiting_grab(A, d, h, managed=frozenset(), kept=frozenset()):
 def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset(), folders=(), mount=True):
     """Free space from download leftovers on a volume: finished torrents whose files are no longer
     hardlinked into the library (watched and deleted by Media Cleaner, or never imported) and old
-    _FAILED_ SABnzbd folders (in `folders`, the user's download folders, or one level down). Only Sonarr's/Radarr's torrents (`categories`: arr_owners(), their
+    _FAILED_ and empty _UNPACK_ SABnzbd folders (in `folders`, the user's download folders, or one level down). Only Sonarr's/Radarr's torrents (`categories`: arr_owners(), their
     categories and their clients' Directories), never manual or Prowlarr ones; None (not known yet): no
     torrent is touched. A torrent that's a re-grab still waiting for its import (waiting_grab) is
     kept: a push once it has been finished for REGRAB_PING_AFTER, removed once its grab is
@@ -407,13 +407,25 @@ def cleanup_downloads(A, d, st, vol, dry, label, categories, managed=frozenset()
         d["_torrents"] = [t for t in d["_torrents"] if t["hash"] not in deleted]
         for t in out:
             (linked or {}).pop(t["hash"].upper(), None)
-    for p in A["usenet"].leftovers(folders) if A.get("usenet") else []:   # failed usenet jobs, empty unpacks
-        size = util.tree_bytes(p)
-        what = "empty unpack folder" if os.path.basename(p).startswith("_UNPACK_") else "failed"
-        util.log(f"{label}: remove {what} {A['usenet'].name} leftover {os.path.basename(p)[8:70]} "
-                 f"({size / 1e9:.1f} GB)", dry)
+    for p in A["usenet"].leftovers(folders) if A.get("usenet") else []:   # failed jobs, empty unpacks
+        try:
+            size = util.tree_bytes(p)
+            empty = os.path.isdir(p) and not os.path.islink(p) and not util.tree_state(p)[1]
+        except OSError:
+            continue                   # (can't be read: left alone, tried again next run)
         if not dry:
-            shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+            try:
+                if empty:              # folder by folder: one the client starts using meanwhile stays
+                    if not util.remove_empty_tree(p):
+                        continue
+                elif os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p)
+                else:
+                    os.remove(p)
+            except OSError:
+                continue
+        util.log(f"{label}: remove {A['usenet'].name} leftover {os.path.basename(p)[:80]}"
+                 f"{' (empty)' if empty else f' ({size / 1e9:.1f} GB)'}", dry)
         freed += size
     return freed
 
