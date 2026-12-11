@@ -1,8 +1,10 @@
 """Small helpers every part of windarr uses: logging, pushes, the API client, paths and users."""
 
+import errno
 import json
 import os
 import shutil
+import stat
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -313,9 +315,10 @@ def junk(name):
     return name in JUNK_FILES or name.startswith("._")
 
 
-def tree_state(path):
-    """(newest mtime anywhere in `path`, whether it holds a file other than macOS's metadata
-    files), without following links. (None, True) when any of it can't be read."""
+def tree_state(path, stop_at_content=False):
+    """(newest mtime anywhere in `path`, whether it holds content: a file other than macOS's
+    metadata files, or a link), without following links. (None, True) when any of it can't be
+    read. stop_at_content: stop walking at the first content (its newest mtime is then partial)."""
     try:
         newest = os.lstat(path).st_mtime
     except OSError:
@@ -323,24 +326,39 @@ def tree_state(path):
     if not os.path.isdir(path) or os.path.islink(path):
         return newest, True
     bad = []
-    files = False
+    content = False
     for root, dirs, fs in os.walk(path, onerror=bad.append):
         for n in dirs + fs:
+            p = os.path.join(root, n)
             try:
-                newest = max(newest, os.lstat(os.path.join(root, n)).st_mtime)
+                newest = max(newest, os.lstat(p).st_mtime)
             except FileNotFoundError:
                 continue
             except OSError:
                 return None, True
-        files = files or any(not junk(f) for f in fs)
-    return (None, True) if bad else (newest, files)
+            if (n in fs and not junk(n)) or os.path.islink(p):
+                content = True
+                if stop_at_content:
+                    return newest, True
+    return (None, True) if bad else (newest, content)
 
 
 def remove_empty_tree(path):
     """Remove a folder holding nothing but folders and macOS metadata files, bottom up with rmdir,
-    which refuses a folder something was written into meanwhile. Returns whether it's gone."""
+    which refuses a folder something was written into meanwhile. Returns True once it's gone, False
+    when there's something in it (a file, a link) or it isn't a plain folder; raises OSError when
+    it can't be removed (permissions, a read-only disk)."""
     try:
-        for root, dirs, fs in os.walk(path, topdown=False):
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    if not stat.S_ISDIR(st.st_mode):
+        return False                   # (a link, or a file: not what was judged empty)
+
+    def fail(e):
+        raise e
+    try:
+        for root, dirs, fs in os.walk(path, topdown=False, onerror=fail):
             for f in fs:
                 if not junk(f):
                     return False
@@ -351,11 +369,13 @@ def remove_empty_tree(path):
                     return False
                 os.rmdir(p)
         os.rmdir(path)
-        return True
     except FileNotFoundError:
-        return not os.path.exists(path)
-    except OSError:
-        return False
+        return not os.path.lexists(path)
+    except OSError as e:
+        if e.errno in (errno.ENOTEMPTY, errno.EEXIST):
+            return False               # (written into meanwhile)
+        raise
+    return True
 
 
 def remove_whole(path):

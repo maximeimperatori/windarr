@@ -86,8 +86,8 @@ downloads comes from their queues. An adapter adds the extras only the client ca
 3. **One adapter per kind is used:** the first (built-ins first) that covers a client Sonarr or
    Radarr use, as the last setup check found. Only that adapter's extras are called: for a
    torrent adapter `torrents()`, `files()`, `delete()` and `resume()`, and for a usenet one
-   `leftovers()`. Clients of another adapter of the same kind are handled like clients without
-   one.
+   `leftovers()` and, when it has one, `remove()`. Clients of another adapter of the same kind
+   are handled like clients without one.
 
 ### Errors
 
@@ -190,7 +190,7 @@ client whose states and fields differ from qBittorrent's.
 
 | member | what it does |
 | --- | --- |
-| `leftovers(folders)` | paths (folders or files) that windarr should remove from a user's download folders: what the client left behind and won't use again, such as failed jobs. `folders` is that user's download folders. Return only what's safe to delete: a job the client may still be working on must not be in the list. windarr logs each one with its size, and removes it with `remove()` when the adapter has one, else whole (a link: just the link). |
+| `leftovers(folders)` | paths (folders or files) that windarr should remove from a user's download folders: what the client left behind and won't use again, such as failed jobs. `folders` is that user's download folders. Return only what's safe to delete: a job the client may still be working on must not be in the list. windarr removes each with `remove()` when the adapter has one, else whole (a link: just the link), and logs each one it removes with its size. |
 | `remove(path)` | optional (0.5.2): remove one of those leftovers. Return `True` once it's gone, or `False` to leave it for now (the client started using it again since `leftovers()` looked). Raise `OSError` when it can't be removed: windarr pushes once and tries again every run. SABnzbd's removes an `_UNPACK_` folder only while it's empty, folder by folder, and a `_FAILED_` one whole. |
 
 ## Notifiers

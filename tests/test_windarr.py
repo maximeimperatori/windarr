@@ -1536,8 +1536,19 @@ def t_clients(aw, ver):
     old = time.time() - aw.FAILED_AGE - 60
     for n in ("_UNPACK_empty/sub", "_UNPACK_empty", "_UNPACK_busy/part.mkv", "_UNPACK_busy"):
         os.utime(top + "complete/" + n, (old, old))
-    _, err, out = run_quiet(aw.cleanup_downloads, apis(aw), {"queue": [], "rqueue": [], "_torrents": []}, {},
-                            os.path.join(WORK, ver) + "/", False, "alice", set(), frozenset(), (top,))
+    saved_idle = aw.sab_idle
+    try:
+        aw.sab_idle = lambda: False    # SABnzbd busy (or can't be asked): no _UNPACK_ folder goes
+        _, err0, _ = run_quiet(aw.cleanup_downloads, apis(aw), {"queue": [], "rqueue": [], "_torrents": []}, {},
+                               os.path.join(WORK, ver) + "/", False, "alice", set(), frozenset(), (top,))
+        busy_left = sorted(os.listdir(top + "complete"))
+        aw.sab_idle = lambda: True
+        _, err, out = run_quiet(aw.cleanup_downloads, apis(aw), {"queue": [], "rqueue": [], "_torrents": []}, {},
+                                os.path.join(WORK, ver) + "/", False, "alice", set(), frozenset(), (top,))
+    finally:
+        aw.sab_idle = saved_idle
+    check(ver, "clients: while SABnzbd is busy (or can't be asked), no _UNPACK_ folder is removed",
+          err0 is None and busy_left == ["_UNPACK_busy", "_UNPACK_empty", "_UNPACK_young"], f"{err0!r} {busy_left}")
     left = sorted(os.listdir(top + "complete"))
     check(ver, "clients: empty old _UNPACK_ folders are removed; one with files, or young, stays",
           err is None and left == ["_UNPACK_busy", "_UNPACK_young"] and "leftover _UNPACK_empty (0.0 GB)" in out,
@@ -1556,11 +1567,13 @@ def t_clients(aw, ver):
               "_UNPACK_locked/x", "_UNPACK_locked", "real_target"):
         os.utime(c + n, (old, old))
     os.chmod(c + "_UNPACK_locked", 0)
+    saved_idle, aw.sab_idle = aw.sab_idle, (lambda: True)
     try:
         _, err, out = run_quiet(aw.cleanup_downloads, apis(aw), {"queue": [], "rqueue": [], "_torrents": []}, {},
                                 os.path.join(WORK, ver) + "/", False, "alice", set(), frozenset(), (top,))
     finally:
         os.chmod(c + "_UNPACK_locked", 0o755)
+        aw.sab_idle = saved_idle
     left = sorted(os.listdir(c))
     check(ver, "clients: unpack cleanup: Finder files ignored, recent change deep inside, unreadable and links kept",
           err is None and left == ["_FAILED_link", "_UNPACK_deep", "_UNPACK_locked", "real_target"],
@@ -1635,6 +1648,30 @@ def t_clients(aw, ver):
           e1 is None and e2 is None and left == ["busy", "stuck", "target"] and f1 == whole_bytes > 0 and len(sent) == 1
           and "busy" not in out1 and "can't remove" in out1 and "can't remove" not in out2,
           f"{e1!r} {e2!r} left={left} f1={f1} sent={sent}\n{out1}\n{out2}")
+    # third review: a _FAILED_ folder that can't be read all the way down is returned (and pushed
+    # once its removal fails), a folder that can't be removed raises rather than looking "in use",
+    # and a link inside an _UNPACK_ folder is content
+    top = os.path.join(WORK, ver, "unread") + "/"
+    os.makedirs(top + "_FAILED_x/locked", exist_ok=True)
+    old = time.time() - aw.FAILED_AGE - 60
+    os.utime(top + "_FAILED_x", (old, old))
+    os.chmod(top + "_FAILED_x/locked", 0)
+    try:
+        found, e5, _ = run_quiet(aw.SABnzbd().leftovers, [top])
+    finally:
+        os.chmod(top + "_FAILED_x/locked", 0o755)
+    os.makedirs(top + "ro/_UNPACK_y", exist_ok=True)
+    os.chmod(top + "ro", 0o555)
+    try:
+        r6, e6, _ = run_quiet(aw.remove_empty_tree, top + "ro/_UNPACK_y")
+    finally:
+        os.chmod(top + "ro", 0o755)
+    os.makedirs(top + "_UNPACK_l", exist_ok=True)
+    os.symlink(top + "ro", top + "_UNPACK_l/sub")
+    st7 = aw.tree_state(top + "_UNPACK_l")
+    check(ver, "clients: an unreadable _FAILED_ is returned; a folder that can't be removed raises; a link is content",
+          e5 is None and found == [os.path.realpath(top + "_FAILED_x")] and isinstance(e6, PermissionError) and st7[1] is True,
+          f"{e5!r} found={found} {e6!r} r6={r6} st7={st7}")
     check(ver, "clients: leftovers: the client down skips the cleanup without failing the run; no remove(): whole",
           e3 is None and f3 == 0 and "not checked this run" in out3 and e4 is None, f"{e3!r} {e4!r}\n{out3}")
 

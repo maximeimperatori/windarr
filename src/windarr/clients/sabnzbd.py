@@ -7,7 +7,7 @@ from .. import settings, util
 
 class SABnzbd:
     """The usenet extras: removing what it leaves behind (failed jobs' _FAILED_ folders, empty
-    _UNPACK_ folders) from the users' download folders (cleanup_downloads); plus a setup check of its category folders, read from
+    _UNPACK_ folders while it's idle) from the users' download folders (cleanup_downloads); plus a setup check of its category folders, read from
     sabnzbd.ini ([clients.Sabnzbd] config: Sonarr/Radarr hide its API key)."""
     kind, name = "usenet", "SABnzbd"
     config_keys = ("config",)          # [clients.Sabnzbd] (read into settings.SAB_INI)
@@ -37,11 +37,13 @@ class SABnzbd:
 
     def leftovers(self, folders):
         """Failed jobs' _FAILED_ folders in `folders`, or one level down (e.g. Downloads/complete),
-        and _UNPACK_ folders with no file in them (Finder's .DS_Store and ._* aside): SABnzbd
-        leaves an empty one behind now and then (a job with nothing to unpack and a very long
-        name). Each must be FAILED_AGE old, judged by the newest change anywhere in it. Links, and
-        folders that can't be read all the way down, are left alone. (windarr removes an empty
-        one folder by folder, util.remove_empty_tree, so one SABnzbd starts using meanwhile stays.)"""
+        once FAILED_AGE old (their newest change anywhere in them; one that can't be read all the
+        way down by its top's age, so removing it fails and is pushed). And _UNPACK_ folders as
+        old with no file in them (Finder's .DS_Store and ._* aside), which SABnzbd leaves behind
+        now and then (a job with nothing to unpack and a very long name), but only while SABnzbd
+        is idle (sab_idle): it reuses an existing _UNPACK_ folder for a job of the same name, and
+        a job must download before it's unpacked, so none can start using one while it goes.
+        Links are left alone."""
         def entries(folder):
             try:
                 return os.listdir(folder)
@@ -52,33 +54,83 @@ class SABnzbd:
             places.append(top.rstrip("/"))
             places += [os.path.join(top, x) for x in entries(top) if not x.startswith((".", "_FAILED_", "_UNPACK_"))
                        and os.path.isdir(os.path.join(top, x))]
-        found = []
+        found, idle = [], None
         for c in dict.fromkeys(os.path.realpath(x) for x in places):   # (each folder once)
             for n in entries(c):
                 path = os.path.join(c, n)
-                if not n.startswith(("_FAILED_", "_UNPACK_")) or os.path.islink(path):
+                unpack = n.startswith("_UNPACK_")
+                if not (unpack or n.startswith("_FAILED_")) or os.path.islink(path):
                     continue
                 try:                       # (young at the top: young, no walk needed)
                     if time.time() - os.lstat(path).st_mtime <= settings.FAILED_AGE:
                         continue
                 except OSError:
                     continue
-                newest, files = util.tree_state(path)
-                if newest is None or time.time() - newest <= settings.FAILED_AGE:
-                    continue               # (unreadable somewhere, or changed lately)
-                if n.startswith("_UNPACK_") and (not os.path.isdir(path) or files):
-                    continue               # (files in it: unpacking, or not ours to judge)
+                if unpack:
+                    if not os.path.isdir(path):
+                        continue
+                    newest, content = util.tree_state(path, stop_at_content=True)
+                    if newest is None or content or time.time() - newest <= settings.FAILED_AGE:
+                        continue           # (unreadable, holds something, or changed lately)
+                    if idle is None:
+                        idle = sab_idle()
+                    if not idle:
+                        continue           # (busy, or can't be asked: next run)
+                else:
+                    newest, _ = util.tree_state(path)
+                    if newest is not None and time.time() - newest <= settings.FAILED_AGE:
+                        continue
                 found.append(path)
         return found
 
-
     def remove(self, path):
-        """Remove one leftover: an _UNPACK_ folder only folder by folder (util.remove_empty_tree), so
-        one SABnzbd started using since leftovers() looked stays; a _FAILED_ one whole. Returns
-        whether it's gone (False: not now); raises OSError when it can't be removed."""
+        """Remove one leftover: an _UNPACK_ folder only folder by folder (util.remove_empty_tree:
+        anything in it now leaves it be), a _FAILED_ one whole. Returns whether it's gone (False:
+        not now); raises OSError when it can't be removed."""
         if os.path.basename(path).startswith("_UNPACK_"):
             return util.remove_empty_tree(path)
         return util.remove_whole(path)
+
+
+def sab_misc():
+    """sabnzbd.ini's [misc] settings ({key: value}); None when it can't be read."""
+    if not settings.SAB_INI:
+        return None
+    try:
+        with open(settings.SAB_INI) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    out, section = {}, None
+    for line in lines:
+        s = line.strip()
+        if s.startswith("[") and not s.startswith("[["):
+            section = s.strip("[]")
+        elif section == "misc" and "=" in s:
+            k, v = (x.strip() for x in s.split("=", 1))
+            out[k] = v.strip('"')
+    return out
+
+
+def sab_idle():
+    """Is SABnzbd idle: nothing in its queue, nothing being verified, repaired or unpacked? Asked
+    through its API on this machine (address and key from sabnzbd.ini). False when it can't be
+    asked."""
+    misc = sab_misc() or {}
+    key, port = misc.get("api_key"), misc.get("port")
+    if not key or not port:
+        return False
+    host = misc.get("host") or "127.0.0.1"
+    host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    host = f"[{host}]" if ":" in host else host
+    base = f"http://{host}:{port}{(misc.get('url_base') or '').rstrip('/')}/api"
+    try:
+        api = util.Api("SABnzbd", base, {})
+        queue = api.get("", mode="queue", output="json", limit=1, apikey=key)["queue"]
+        hist = api.get("", mode="history", output="json", limit=1, apikey=key)["history"]
+        return int(queue.get("noofslots_total") or 0) == 0 and int(hist.get("ppslots") or 0) == 0
+    except Exception:
+        return False
 
 
 def sab_category_dirs():

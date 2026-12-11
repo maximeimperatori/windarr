@@ -415,9 +415,9 @@ def remove_leftovers(A, st, folders, dry, label):
     """What the usenet client left behind in a user's download folders (its adapter's leftovers()):
     each removed by the adapter's remove(path) when it has one (it knows what may only go when
     empty), else whole. One that can't be measured or removed is logged and pushed once
-    (st["stuck_leftovers"]) and tried again every run; one the adapter declines (remove() returns
-    False: the client is using it again) waits quietly. The client being down skips it all for
-    this run. Returns the bytes freed."""
+    (st["stuck_leftovers"][label], remembered while it keeps failing the same way) and tried again
+    every run; one the adapter declines (remove() returns False) waits quietly; one gone
+    meanwhile is fine. The client being down skips it all for this run. Returns the bytes freed."""
     ad = A.get("usenet")
     if ad is None:
         return 0
@@ -426,29 +426,40 @@ def remove_leftovers(A, st, folders, dry, label):
     except util.Outage as e:
         util.log(f"{label}: {ad.name} leftovers not checked this run: {e}", dry)
         return 0
-    stuck = st.setdefault("stuck_leftovers", {})
-    for p in [p for p in stuck if p.startswith(tuple(folders)) and not os.path.lexists(p)]:
-        stuck.pop(p)                   # (gone since)
+    all_stuck = st.setdefault("stuck_leftovers", {})
+    if not isinstance(all_stuck.get(label), dict):
+        all_stuck[label] = {}
+    before, now_stuck = all_stuck[label], {}
     freed = 0
     for p in paths:
         try:
             size = 0 if os.path.islink(p) else util.tree_bytes(p)   # (a link frees nothing)
             if not dry and not (ad.remove(p) if callable(getattr(ad, "remove", None)) else util.remove_whole(p)):
-                continue               # (declined: in use again)
+                continue               # (declined: not now)
         except util.Outage as e:
             util.log(f"{label}: {ad.name} leftovers not removed this run: {e}", dry)
+            now_stuck.update({k: v for k, v in before.items() if k not in now_stuck})
             break
+        except FileNotFoundError:
+            if not os.path.lexists(p):
+                continue               # (gone meanwhile: nothing to do)
+            why = "it can't be read or removed"
         except OSError as e:
             why = f"{type(e).__name__}: {e}"[:200]
-            if stuck.get(p) != why and not dry:
-                stuck[p] = why
-                msg = f"{label}: can't remove {ad.name} leftover {p} ({why}); it keeps its space until it's removed"
-                util.log(msg)
-                util.notify("windarr: a download leftover can't be removed", msg)
+        else:
+            util.log(f"{label}: remove {ad.name} leftover {os.path.basename(p)[:80]} ({size / 1e9:.1f} GB)", dry)
+            freed += size
             continue
-        stuck.pop(p, None)
-        util.log(f"{label}: remove {ad.name} leftover {os.path.basename(p)[:80]} ({size / 1e9:.1f} GB)", dry)
-        freed += size
+        msg = f"{label}: can't remove {ad.name} leftover {p} ({why}); it keeps its space until it's removed"
+        if dry:
+            util.log(msg, dry)
+            continue
+        now_stuck[p] = why
+        if before.get(p) != why:
+            util.log(msg)
+            util.notify("windarr: a download leftover can't be removed", msg)
+    if not dry:
+        all_stuck[label] = now_stuck
     return freed
 
 
